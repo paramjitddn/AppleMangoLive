@@ -1,0 +1,152 @@
+{
+  "risk": {
+    "trigger_pattern_families": {
+      "failure_family": [
+        "CTS1",
+        "CTS1-S",
+        "CTS1-H",
+        "CTS2",
+        "CTS2-S",
+        "CTS2-H",
+        "BSL",
+        "TSL"
+      ],
+      "cts_plain_family": [
+        "CTS1",
+        "CTS2"
+      ],
+      "ctsl_soft_family": [
+        "CTS1-S",
+        "CTS2-S"
+      ],
+      "ctsl_hard_family": [
+        "CTS1-H",
+        "CTS2-H"
+      ],
+      "adverse_family": [
+        "CTS1-S",
+        "CTS1-H",
+        "CTS2-S",
+        "CTS2-H",
+        "BSL"
+      ],
+      "severe_family": [
+        "CTS1-H",
+        "CTS2-H",
+        "BSL"
+      ],
+      "bsl_family": [
+        "BSL"
+      ],
+      "tp_family": [
+        "TP1",
+        "TP2",
+        "TP3"
+      ],
+      "tp2_exhaustion_family": [
+        "TP2",
+        "BSL",
+        "CTS1-H",
+        "CTS2-H"
+      ]
+    },
+    "bsl_trigger_patterns": [
+      {
+        "enabled": false,
+        "label": "FAILURE_CLUSTER_2_OF_3",
+        "pattern_type": "count_in_window",
+        "family": "failure_family",
+        "lookback": 3,
+        "threshold": 2,
+        "priority": 100,
+        "level": 1
+      },
+      {
+        "enabled": false,
+        "label": "FAILURE_CLUSTER_3_OF_4",
+        "pattern_type": "count_in_window",
+        "family": "failure_family",
+        "lookback": 4,
+        "threshold": 3,
+        "priority": 200,
+        "level": 2
+      }
+    ],
+    "pae_trigger_patterns": [
+      {
+        "enabled": true,
+        "label": "FAILURE_CLUSTER_2_OF_4",
+        "pattern_type": "count_in_window",
+        "family": "failure_family",
+        "lookback": 4,
+        "threshold": 2,
+        "priority": 100,
+        "anchor_mode": "max_exit_price"
+      }
+    ],
+    "reentry_trigger_patterns": [
+      {
+        "enabled": true,
+        "label": "REENTRY_FAILURE_CLUSTER_2_OF_3",
+        "pattern_type": "count_in_window",
+        "family": "failure_family",
+        "lookback": 3,
+        "threshold": 2,
+        "priority": 100,
+        "level": 1
+      },
+      {
+        "enabled": true,
+        "label": "REENTRY_ADVERSE_1_OF_2",
+        "pattern_type": "count_in_window",
+        "family": "adverse_family",
+        "lookback": 2,
+        "threshold": 1,
+        "priority": 200,
+        "level": 2
+      },
+      {
+        "enabled": true,
+        "label": "REENTRY_CATASTROPHIC_1_OF_2",
+        "pattern_type": "count_in_window",
+        "family": "bsl_family",
+        "lookback": 2,
+        "threshold": 1,
+        "priority": 300,
+        "level": 3
+      },
+      {
+        "enabled": true,
+        "label": "REENTRY_SEVERE_2_OF_3",
+        "pattern_type": "count_in_window",
+        "family": "severe_family",
+        "lookback": 3,
+        "threshold": 2,
+        "priority": 250,
+        "level": 3
+      }
+    ],
+    "adaptive_stop_loss_trigger_patterns": [
+      {
+        "enabled": true,
+        "label": "ADAPTIVE_SL_FAILURE_CLUSTER_2_OF_5",
+        "pattern_type": "count_in_window",
+        "family": "failure_family",
+        "lookback": 1,
+        "threshold": 1,
+        "priority": 100,
+        "base_sl_override_points": 6.0
+      },
+      {
+        "enabled": true,
+        "label": "ADAPTIVE_SL_FAILURE_CLUSTER_3_OF_5",
+        "pattern_type": "count_in_window",
+        "family": "failure_family",
+        "lookback": 5,
+        "threshold": 3,
+        "priority": 200,
+        "base_sl_override_points": 8.0
+      }
+    ]
+  }
+}

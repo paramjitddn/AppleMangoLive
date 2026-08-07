@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.log
+*.xlsx
+.env
+.env.*
+.git/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+results/
+smartapi/
+tests/
