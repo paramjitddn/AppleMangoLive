@@ -28,5 +28,8 @@ class UnifiedForwardTestRunner:
     def run(self) -> None:
         self.trader.start()
 
-    def stop(self) -> None:
-        self.trader.stop()
+    def stop(self, reason: str = "Service Stop Requested") -> bool:
+        return self.trader.stop(reason=reason)
+
+    def wait_until_stopped(self, timeout: float | None = None) -> bool:
+        return self.trader.wait_until_stopped(timeout=timeout)

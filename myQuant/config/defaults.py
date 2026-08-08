@@ -26,9 +26,14 @@ elif os.name == "nt":
 else:
     RUNTIME_DATA_DIR = Path.home() / ".myQuant"
 
+_LEGACY_SHARED_TRADING_ENV_PATH = (
+    Path(r"C:\Users\user\projects\angelalgo\.env.trading")
+    if os.name == "nt"
+    else Path.home() / ".myQuant" / ".env.trading"
+)
 TRADING_ENV_PATH = os.environ.get(
     "MYQUANT_TRADING_ENV_PATH",
-    str(Path.home() / ".myQuant" / ".env.trading"),
+    os.environ.get("ANGELALGO_ENV_PATH", str(_LEGACY_SHARED_TRADING_ENV_PATH)),
 )
 
 

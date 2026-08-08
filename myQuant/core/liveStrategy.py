@@ -25,6 +25,9 @@ from myQuant.utils.clock import (
 logger = logging.getLogger(__name__)
 analysis_logger = logging.getLogger(f"{__name__}.analysis")
 analysis_logger.setLevel(logging.INFO)
+_FILE_SYMBOL_PLACEHOLDERS = frozenset(
+    {"datafile", "filedata", "file_data", "0"}
+)
 
 
 # Set the module logger to WARNING or ERROR to suppress INFO/DEBUG audit logs
@@ -1451,9 +1454,9 @@ class ModularIntradayStrategy:
         if current_time.time() < buffer_start:
             session_gate_failed = True
             gating_reasons.append(f"Before buffer start ({current_time.time()} < {buffer_start})")
-        if current_time.time() > buffer_end:
+        if current_time.time() >= buffer_end:
             session_gate_failed = True
-            gating_reasons.append(f"After buffer end ({current_time.time()} > {buffer_end})")
+            gating_reasons.append(f"At or after buffer end ({current_time.time()} >= {buffer_end})")
             
         if self.daily_stats['trades_today'] >= self.max_positions_per_day:
             gating_reasons.append(f"Exceeded max trades: {self.daily_stats['trades_today']} >= {self.max_positions_per_day}")
@@ -3664,10 +3667,15 @@ class ModularIntradayStrategy:
         configured_symbol = str(
             self.config_accessor.get_instrument_param("symbol") or ""
         ).strip()
+        file_symbol_placeholder = (
+            tick.source == "FILE"
+            and configured_symbol.casefold() in _FILE_SYMBOL_PLACEHOLDERS
+        )
         if (
             tick_symbol
             and configured_symbol
             and tick_symbol != configured_symbol
+            and not file_symbol_placeholder
         ):
             self._pre_signal_audit["symbol_guard_failed"] += 1
             return None

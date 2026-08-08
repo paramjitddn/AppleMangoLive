@@ -23,6 +23,7 @@ FAIL-FAST APPROACH:
 
 import time
 import logging
+import math
 import pandas as pd
 import threading
 import os
@@ -191,8 +192,15 @@ class BrokerAdapter:
             self.tick_file = tick_log_path.open("w", newline="", encoding="utf-8", buffering=8192)
             self.tick_writer = csv.writer(self.tick_file)
             
-            # Write CSV header
-            self.tick_writer.writerow(["timestamp", "price", "volume", "symbol"])
+            # Persist one canonical, replay-safe price unit. SmartAPI's
+            # websocket LTP is paise; the CSV contract is rupees (INR).
+            # Symbol is file-level metadata and is already present in the
+            # filename, so it is not repeated on every row.
+            self.tick_file.write("# panther_tick_format=2\n")
+            self.tick_file.write(f"# symbol={self.symbol}\n")
+            self.tick_file.write("# price_unit=INR\n")
+            self.tick_file.write("# source_price_unit=PAISE\n")
+            self.tick_writer.writerow(["timestamp", "price", "volume"])
             
             # Track logging state
             self.tick_logging_enabled = True
@@ -203,6 +211,34 @@ class BrokerAdapter:
             self.tick_logging_enabled = False
             self.tick_file = None
             self.tick_writer = None
+
+    @staticmethod
+    def normalize_broker_price(raw_price: Any) -> float:
+        """Convert SmartAPI's integer paise LTP into canonical rupees."""
+        if raw_price is None or raw_price == "":
+            raise ValueError("Broker tick is missing raw_price")
+        try:
+            parsed = float(raw_price)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Broker raw_price is not numeric: {raw_price!r}"
+            ) from exc
+        if not math.isfinite(parsed) or parsed <= 0:
+            raise ValueError(
+                f"Broker raw_price must be finite and positive: {raw_price!r}"
+            )
+        if not math.isclose(parsed, round(parsed), abs_tol=1e-9):
+            raise ValueError(
+                "Broker raw_price must be expressed as whole paise: "
+                f"{raw_price!r}"
+            )
+        normalized = round(parsed / 100.0, 2)
+        if not math.isclose(normalized * 100.0, parsed, abs_tol=1e-7):
+            raise ValueError(
+                "Broker raw_price failed paise-to-rupee round-trip validation: "
+                f"raw={parsed!r}, normalized={normalized!r}"
+            )
+        return normalized
 
     def connect(self):
         """Authenticate and establish live SmartAPI session with WebSocket streaming."""
@@ -601,13 +637,11 @@ class BrokerAdapter:
                 timestamp = tick.get('exchange_timestamp')
                 if timestamp is None:
                     raise ValueError("Raw broker tick is missing exchange_timestamp")
-                price = tick.get('raw_price')
-                if price is None:
-                    raise ValueError(f"Tick missing raw_price field: {tick}")
+                price = self.normalize_broker_price(tick.get('raw_price'))
                 volume = tick.get('raw_volume')
                 
-                # Write row (buffered, non-blocking)
-                self.tick_writer.writerow([timestamp, price, volume, symbol])
+                # Write canonical rupee price (buffered, non-blocking).
+                self.tick_writer.writerow([timestamp, price, volume])
                 
             except Exception as e:
                 # Fail silently to avoid affecting trading performance

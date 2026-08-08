@@ -30,7 +30,7 @@ from myQuant.core.tick_gate import (
 from myQuant.live.feed_health_monitor import FeedHealthMonitor
 from myQuant.live.forward_test_results import ForwardTestResults
 from myQuant.live.runtime_composition import RuntimeComponents
-from myQuant.utils.clock import now as runtime_now
+from myQuant.utils.clock import now as runtime_now, to_market_time
 from myQuant.utils.performance_metrics import PreConvergenceInstrumentor
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 
@@ -154,6 +154,14 @@ class LiveTrader:
         self._last_classified_tick: Optional[ClassifiedTick] = None
         self._critical_health_announced = False
         self._stop_after_flatten = False
+        self._shutdown_requested = False
+        self._shutdown_reason = ""
+        self._shutdown_detail = ""
+        self._shutdown_trigger_time: Optional[datetime] = None
+        self._shutdown_complete = threading.Event()
+        self._finalization_started = False
+        self.last_export_path: Optional[str] = None
+        self.finalization_errors: list[str] = []
         self._recovery_needs_operator = False
         self._recovery_notification_pending = False
         self._recovery_notification_message = ""
@@ -343,6 +351,18 @@ class LiveTrader:
             self._critical_health_announced = True
         elif not health.operator_critical:
             self._critical_health_announced = False
+
+        session_exit_detail = self._get_session_exit_detail(now)
+        if session_exit_detail is not None:
+            self._begin_graceful_shutdown(
+                reason="Session End",
+                trigger_time=now,
+                detail=session_exit_detail,
+            )
+            return
+        if self._shutdown_requested:
+            self._progress_graceful_shutdown()
+            return
 
         # Keep the authoritative engine visibly alive while stream ticks are
         # arriving. The supplied engine time is the only clock used here.
@@ -609,6 +629,18 @@ class LiveTrader:
         if health.price_exit_allowed:
             self._last_classified_tick = tick
 
+        session_exit_detail = self._get_session_exit_detail(event_time)
+        if session_exit_detail is not None:
+            self._begin_graceful_shutdown(
+                reason="Session End",
+                trigger_time=event_time,
+                detail=session_exit_detail,
+            )
+            return
+        if self._shutdown_requested:
+            self._progress_graceful_shutdown()
+            return
+
         self.strategy.observe_classified_tick(tick)
 
         strategy_ready, readiness_reasons = (
@@ -639,14 +671,21 @@ class LiveTrader:
             self.close_position(event.reason)
             return
         if event.command == "STOP":
-            self._stop_after_flatten = True
-            if self.active_position_id:
-                if not self.close_position(event.reason):
-                    logger.critical(
-                        "Stop is waiting to flatten on the next trusted tick"
-                    )
-                    return
-            self.is_running = False
+            trigger_time = (
+                self.last_processed_time
+                or self._last_runtime_now
+            )
+            if (
+                trigger_time is None
+                and self.config["data_source"]["kind"] != "FILE"
+            ):
+                trigger_time = runtime_now()
+                self._last_runtime_now = trigger_time
+            self._begin_graceful_shutdown(
+                reason=event.reason,
+                trigger_time=trigger_time,
+                detail="Operator or lifecycle stop request",
+            )
             return
         if event.command == "ACKNOWLEDGE_RECOVERY":
             if self._recovery_needs_operator:
@@ -664,6 +703,84 @@ class LiveTrader:
             )
             return
         raise ValueError(f"Unknown operator command: {event.command}")
+
+    def _get_session_exit_detail(self, at: datetime) -> Optional[str]:
+        """Return an explanation once the configured end buffer is reached."""
+        market_time = to_market_time(at)
+        _, effective_end = self.strategy.get_effective_session_times()
+        if market_time.time() < effective_end:
+            return None
+        should_exit, detail = self.strategy.should_exit_for_session(
+            market_time
+        )
+        if should_exit:
+            return detail or (
+                "Configured session cutoff reached at "
+                f"{effective_end.strftime('%H:%M')}"
+            )
+        return (
+            "Configured session cutoff reached at "
+            f"{effective_end.strftime('%H:%M')}"
+        )
+
+    def _begin_graceful_shutdown(
+        self,
+        *,
+        reason: str,
+        trigger_time: Optional[datetime],
+        detail: str = "",
+    ) -> None:
+        """Block new entries, flatten safely, and stop the engine loop."""
+        if not self._shutdown_requested:
+            self._shutdown_requested = True
+            self._shutdown_reason = str(reason or "Session Exit")
+            self._shutdown_detail = str(detail or "")
+            self._shutdown_trigger_time = trigger_time
+            self._stop_after_flatten = True
+            logger.warning(
+                "[SESSION EXIT] requested | profile=%s | reason=%s | "
+                "trigger_time=%s | active_position_id=%s | detail=%s",
+                self.config["run_profile"],
+                self._shutdown_reason,
+                trigger_time.isoformat() if trigger_time is not None else "NONE",
+                self.active_position_id,
+                self._shutdown_detail or "NONE",
+            )
+        self._progress_graceful_shutdown()
+
+    def _progress_graceful_shutdown(self) -> None:
+        """Advance a previously requested shutdown using engine-owned state."""
+        if not self._shutdown_requested:
+            return
+
+        position_id = self.active_position_id
+        if (
+            position_id
+            and position_id not in self.position_manager.positions
+        ):
+            self._finalize_position_if_closed("Session Exit")
+            position_id = self.active_position_id
+
+        if position_id:
+            if not self.close_position(
+                self._shutdown_reason,
+                timestamp=self._shutdown_trigger_time,
+            ):
+                logger.critical(
+                    "[SESSION EXIT] waiting for a trusted price to flatten | "
+                    "reason=%s | active_position_id=%s",
+                    self._shutdown_reason,
+                    self.active_position_id,
+                )
+                return
+
+        self.is_running = False
+        logger.info(
+            "[SESSION EXIT] engine loop stopping | reason=%s | "
+            "positions_flat=%s",
+            self._shutdown_reason,
+            not bool(self.active_position_id),
+        )
 
     def _process_engine_event(self, event: EngineEvent) -> None:
         if threading.get_ident() != self._engine_thread_id:
@@ -760,31 +877,150 @@ class LiveTrader:
                     if self.run_once and processed_raw_ticks >= 1:
                         self.is_running = False
         finally:
+            self._finalize_session()
+
+    def _record_finalization_error(
+        self,
+        stage: str,
+        exc: Exception,
+    ) -> None:
+        message = f"{stage}: {exc}"
+        self.finalization_errors.append(message)
+        logger.exception(
+            "[SESSION EXIT] finalization stage failed | stage=%s | error=%s",
+            stage,
+            exc,
+        )
+
+    def _finalize_session(self) -> None:
+        """Run the exactly-once, best-effort session finalization pipeline."""
+        if self._finalization_started:
+            return
+        self._finalization_started = True
+        self.is_running = False
+
+        end_time = (
+            self.last_processed_time
+            or self._last_runtime_now
+            or self._shutdown_trigger_time
+            or self._run_start_time
+        )
+        final_reason = self._shutdown_reason or "Engine Loop Ended"
+        logger.info(
+            "[SESSION EXIT] finalization started | reason=%s | end_time=%s",
+            final_reason,
+            end_time.isoformat() if end_time is not None else "NONE",
+        )
+
+        if self.active_position_id:
+            logger.warning(
+                "[SESSION EXIT] finalizer found an open position; "
+                "attempting one last trusted-price flatten | position=%s",
+                self.active_position_id,
+            )
+            try:
+                if not self.close_position(
+                    f"{final_reason} Finalizer",
+                    timestamp=end_time,
+                ):
+                    error = (
+                        "final_flatten: no trusted price was available; "
+                        f"position {self.active_position_id} remains unresolved"
+                    )
+                    self.finalization_errors.append(error)
+                    logger.critical("[SESSION EXIT] %s", error)
+            except Exception as exc:
+                self._record_finalization_error("final_flatten", exc)
+
+        try:
             self.source.disconnect()
-            if hasattr(self.strategy, "log_entry_funnel"):
+            logger.info("[SESSION EXIT] market data connection closed")
+        except Exception as exc:
+            self._record_finalization_error("disconnect", exc)
+
+        try:
+            if end_time is not None and hasattr(self.strategy, "on_session_end"):
+                self.strategy.on_session_end(end_time)
+            elif hasattr(self.strategy, "log_entry_funnel"):
                 self.strategy.log_entry_funnel()
+        except Exception as exc:
+            self._record_finalization_error("strategy_session_end", exc)
+
+        try:
             if hasattr(self.strategy, "log_entry_source_audit"):
                 self.strategy.log_entry_source_audit()
+        except Exception as exc:
+            self._record_finalization_error("entry_source_audit", exc)
+
+        try:
             self.flush_entry_telemetry(timeout_seconds=5.0)
+        except Exception as exc:
+            self._record_finalization_error("entry_telemetry_flush", exc)
+
+        try:
+            self._generate_performance_report()
+        except Exception as exc:
+            self._record_finalization_error("performance_report", exc)
+
+        try:
             self._log_export_trade_summary(
                 stage="engine_finally_pre_export"
             )
-            if self.results_exporter is not None:
-                end_time = self.last_processed_time or self._last_runtime_now
-                if end_time is not None:
-                    self.results_exporter.finalize(end_time)
-            if not self.skip_excel_export and self.results_exporter is not None:
+        except Exception as exc:
+            self._record_finalization_error("export_summary", exc)
+
+        if self.results_exporter is None:
+            logger.warning(
+                "[SESSION EXIT] no workbook generated because the session "
+                "ended before the first timed market event"
+            )
+        else:
+            if end_time is not None:
                 try:
-                    filename = self.results_exporter.export_to_excel()
-                    logger.info(
-                        "Forward test results exported to: %s",
-                        filename,
-                    )
+                    self.results_exporter.finalize(end_time)
                 except Exception as exc:
-                    logger.error(
-                        "Failed to export results: %s",
+                    self._record_finalization_error(
+                        "results_finalize",
                         exc,
                     )
+            else:
+                self.finalization_errors.append(
+                    "results_finalize: no aware session end time"
+                )
+                logger.error(
+                    "[SESSION EXIT] results cannot be finalized without "
+                    "an aware session end time"
+                )
+
+            if not self.skip_excel_export:
+                try:
+                    self.last_export_path = (
+                        self.results_exporter.export_to_excel()
+                    )
+                    logger.info(
+                        "[SESSION EXIT] workbook exported | path=%s",
+                        self.last_export_path,
+                    )
+                except Exception as exc:
+                    self._record_finalization_error(
+                        "workbook_export",
+                        exc,
+                    )
+            else:
+                logger.info(
+                    "[SESSION EXIT] workbook export skipped by configuration"
+                )
+
+        try:
+            logger.info(
+                "[SESSION EXIT] finalization complete | reason=%s | "
+                "workbook=%s | errors=%d",
+                final_reason,
+                self.last_export_path or "NONE",
+                len(self.finalization_errors),
+            )
+        finally:
+            self._shutdown_complete.set()
 
     def request_flatten(self, reason: str = "Manual") -> None:
         self._engine_events.put(
@@ -1163,16 +1399,26 @@ class LiveTrader:
             total_trades,
             self.active_position_id,
         )
-    def stop(self) -> None:
-        """Enqueue a stop request; only the engine thread mutates trading state."""
-        if not self.is_running:
-            return
+
+    def stop(self, reason: str = "Manual Session Exit") -> bool:
+        """Enqueue a graceful stop; only the engine thread mutates state."""
+        if self._shutdown_complete.is_set():
+            return False
         self._engine_events.put(
             OperatorEngineEvent(
                 command="STOP",
-                reason="Stop Requested",
+                reason=str(reason),
             )
         )
+        logger.info(
+            "[SESSION EXIT] stop command queued | reason=%s",
+            reason,
+        )
+        return True
+
+    def wait_until_stopped(self, timeout: Optional[float] = None) -> bool:
+        """Wait for disconnect, telemetry flush, and workbook finalization."""
+        return self._shutdown_complete.wait(timeout=timeout)
 
     def start(
         self,
@@ -1183,11 +1429,15 @@ class LiveTrader:
         """Run the one authoritative trading-engine event loop."""
         self.executor.preflight()
         self._engine_thread_id = threading.get_ident()
-        if self.config["run_profile"] == "STREAM_LIVE":
-            recovery_now = runtime_now()
-            self._last_runtime_now = recovery_now
-            recovery = self.position_manager.initialize_recovery(recovery_now)
-            self._reconcile_recovery(recovery)
+        self._shutdown_requested = False
+        self._shutdown_reason = ""
+        self._shutdown_detail = ""
+        self._shutdown_trigger_time = None
+        self._shutdown_complete.clear()
+        self._finalization_started = False
+        self.last_export_path = None
+        self.finalization_errors.clear()
+        self._stop_after_flatten = False
         self.is_running = True
         self.performance_callback = performance_callback
         self.nan_streak = 0
@@ -1196,27 +1446,37 @@ class LiveTrader:
         self.consecutive_valid_ticks = 0
         self.result_box = result_box
         self.run_once = run_once
-
-        self.source.on_tick_callback = self._enqueue_raw_tick_event
-        self.source.on_connection_event = self._enqueue_connection_event
-        if self.config["data_source"]["kind"] == "FILE":
-            self.source.connect()
-        else:
-            connection_now = runtime_now()
-            self._last_runtime_now = connection_now
-            self.source.connect(connection_now)
+        try:
             if self.config["run_profile"] == "STREAM_LIVE":
-                self.capital.bind_connection(
-                    self.source.get_account_connection()
+                recovery_now = runtime_now()
+                self._last_runtime_now = recovery_now
+                recovery = self.position_manager.initialize_recovery(
+                    recovery_now
                 )
-                self._refresh_live_account_health(
-                    connection_now,
-                    force_reconciliation=True,
-                )
-        logger.info(
-            "Trading session started with one authoritative engine loop"
-        )
-        self._run_engine_loop()
+                self._reconcile_recovery(recovery)
+
+            self.source.on_tick_callback = self._enqueue_raw_tick_event
+            self.source.on_connection_event = self._enqueue_connection_event
+            if self.config["data_source"]["kind"] == "FILE":
+                self.source.connect()
+            else:
+                connection_now = runtime_now()
+                self._last_runtime_now = connection_now
+                self.source.connect(connection_now)
+                if self.config["run_profile"] == "STREAM_LIVE":
+                    self.capital.bind_connection(
+                        self.source.get_account_connection()
+                    )
+                    self._refresh_live_account_health(
+                        connection_now,
+                        force_reconciliation=True,
+                    )
+            logger.info(
+                "Trading session started with one authoritative engine loop"
+            )
+            self._run_engine_loop()
+        finally:
+            self._finalize_session()
     
     def _run_polling_loop(
         self,
@@ -1748,8 +2008,16 @@ class LiveTrader:
             trusted_tick.price,
             reason,
         )
-        self.strategy.on_position_closed(position_id, reason)
         self.active_position_id = None
+        try:
+            self.strategy.on_position_closed(position_id, reason)
+        except Exception as exc:
+            logger.warning(
+                "Strategy close notification failed after position %s "
+                "was flattened: %s",
+                position_id,
+                exc,
+            )
 
         if self.performance_callback:
             try:

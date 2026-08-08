@@ -4407,14 +4407,35 @@ class UnifiedTradingGUI(tk.Tk):
         # We place the Start Button at the bottom, spanning both columns
         btn_frame = ttk.Frame(frame)
         btn_frame.pack(fill="x", pady=20, padx=50)
+        paper_action_frame = ttk.Frame(btn_frame)
+        paper_action_frame.pack(fill="x")
 
         self.btn_paper_start = ttk.Button(
-            btn_frame,
+            paper_action_frame,
             text="START PAPER TEST",
             command=self._on_paper_start,
             style="RunBacktest.TButton",
         )
-        self.btn_paper_start.pack(fill="x", ipady=10)
+        self.btn_paper_start.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=(0, 5),
+            ipady=10,
+        )
+        self.btn_paper_exit = ttk.Button(
+            paper_action_frame,
+            text="EXIT PAPER SESSION",
+            command=self._on_paper_exit,
+            state="disabled",
+        )
+        self.btn_paper_exit.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=(5, 0),
+            ipady=10,
+        )
 
         ttk.Label(
             btn_frame,
@@ -4447,17 +4468,86 @@ class UnifiedTradingGUI(tk.Tk):
         ttk.Label(gate_frame, text="⚠️ Warning: This will execute REAL TRADES on the Cloud VPS.", 
                  style='Live.TLabel', foreground="red").pack(pady=(0,15))
         
-        # 3. Live Button (Initially Disabled)
-        self.btn_live_start = ttk.Button(gate_frame, text="☁️ START CLOUD LIVE", 
-                                       command=lambda: self._trigger_execution("LIVE"),
-                                       state='disabled')
-        self.btn_live_start.pack(fill='x', padx=50, pady=10, ipady=10)
+        # 3. Live start/exit controls (start is initially disabled)
+        live_action_frame = ttk.Frame(gate_frame, style="Live.TFrame")
+        live_action_frame.pack(fill="x", padx=50, pady=10)
+        self.btn_live_start = ttk.Button(
+            live_action_frame,
+            text="START CLOUD LIVE",
+            command=lambda: self._trigger_execution("LIVE"),
+            state="disabled",
+        )
+        self.btn_live_start.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=(0, 5),
+            ipady=10,
+        )
+        self.btn_live_exit = ttk.Button(
+            live_action_frame,
+            text="EXIT LIVE SESSION",
+            command=self._on_live_exit,
+            state="disabled",
+        )
+        self.btn_live_exit.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=(5, 0),
+            ipady=10,
+        )
 
     def _toggle_live_button(self):
-        if self.live_trading_enabled_var.get():
-            self.btn_live_start.config(state='normal')
-        else:
-            self.btn_live_start.config(state='disabled')
+        self._set_session_control_state()
+
+    def _set_session_control_state(self) -> None:
+        """Keep start/exit controls aligned with the one active session."""
+        trader = getattr(self, "active_trader", None)
+        is_active = trader is not None
+        profile = trader.config["run_profile"] if is_active else None
+        paper_profiles = {
+            RunProfile.FILE_PAPER.value,
+            RunProfile.STREAM_PAPER.value,
+        }
+
+        if hasattr(self, "btn_paper_start"):
+            self.btn_paper_start.configure(
+                state="disabled" if is_active else "normal"
+            )
+        if hasattr(self, "btn_paper_exit"):
+            self.btn_paper_exit.configure(
+                state="normal" if profile in paper_profiles else "disabled"
+            )
+        if hasattr(self, "btn_live_start"):
+            live_armed = bool(
+                hasattr(self, "live_trading_enabled_var")
+                and self.live_trading_enabled_var.get()
+            )
+            self.btn_live_start.configure(
+                state="normal" if live_armed and not is_active else "disabled"
+            )
+        if hasattr(self, "btn_live_exit"):
+            self.btn_live_exit.configure(
+                state=(
+                    "normal"
+                    if profile == RunProfile.STREAM_LIVE.value
+                    else "disabled"
+                )
+            )
+
+    def _on_paper_exit(self) -> None:
+        self._request_active_session_exit(
+            expected_profiles={
+                RunProfile.FILE_PAPER.value,
+                RunProfile.STREAM_PAPER.value,
+            }
+        )
+
+    def _on_live_exit(self) -> None:
+        self._request_active_session_exit(
+            expected_profiles={RunProfile.STREAM_LIVE.value}
+        )
 
     def _trigger_execution(self, mode):
         """
@@ -4516,11 +4606,36 @@ class UnifiedTradingGUI(tk.Tk):
                 PRODUCTION_FACTORIES,
             )
             self.active_trader = LiveTrader(config, components)
-            threading.Thread(
-                target=self.active_trader.start,
+            trader = self.active_trader
+
+            def run_triggered_session():
+                try:
+                    self.after(0, self._set_session_control_state)
+                    trader.start()
+                except Exception as exc:
+                    logger.exception("Trading session failed: %s", exc)
+                    self.after(
+                        0,
+                        lambda error=exc: messagebox.showerror(
+                            "Runtime Error",
+                            str(error),
+                        ),
+                    )
+                finally:
+                    self.after(
+                        0,
+                        lambda: self._on_trading_session_finished(trader),
+                    )
+
+            self.active_thread = threading.Thread(
+                target=run_triggered_session,
                 daemon=True,
-            ).start()
+            )
+            self.active_thread.start()
         except Exception as e:
+            self.active_trader = None
+            self.active_thread = None
+            self._set_session_control_state()
             messagebox.showerror("Runtime Error", str(e))
 
     def _build_optional_indicators_group(self, parent):
@@ -6187,6 +6302,14 @@ class UnifiedTradingGUI(tk.Tk):
 
     def ftrunforwardtest(self):
         """Run forward test with current configuration using frozen config"""
+        if getattr(self, "active_trader", None) is not None:
+            messagebox.showerror(
+                "Session Already Active",
+                "A trading session is already active or stopping. "
+                "Wait for its exit to complete before starting another.",
+            )
+            return
+
         # ===== CHECK FOR SERIAL SIMULATION MODE FIRST =====
         if self.ft_serial_enabled.get():
             self._run_serial_simulation()
@@ -6348,38 +6471,39 @@ class UnifiedTradingGUI(tk.Tk):
                 try:
                     logger.info(f"Starting forward test for {self.ft_symbol.get()} with frozen configuration")
                     
-                    # Update status to show connection in progress
+                    # The engine owns the full lifecycle until this call returns.
                     self.after(0, lambda: self._update_ft_status(
-                        connection="🟡 Connecting...",
-                        trading="🔄 Starting..."
+                        connection="Connected",
+                        trading="Active"
                     ))
+                    self.after(0, self._set_session_control_state)
                     
                     # Start the trader with performance callback
                     performance_callback = lambda trader: self.after(0, lambda: self._update_performance_summary(trader))
                     trader.start(run_once=False, result_box=self.ft_result_box, performance_callback=performance_callback)
                     
-                    # Initial performance summary
+                    # Final performance summary after the blocking engine loop exits.
                     self.after(0, lambda: self._update_performance_summary(trader))
-                    
-                    # Update status to show active trading
-                    self.after(0, lambda: self._update_ft_status(
-                        connection="🟢 Connected",
-                        trading="▶️ Active"
-                    ))
                     
                 except Exception as e:
                     logger.exception(f"Forward test thread failed: {e}")
                     # Update GUI from thread safely
-                    self.after(0, lambda: self._update_ft_result_box(f"❌ ERROR: Forward test failed: {e}\n", "live"))
+                    self.after(0, lambda error=e: self._update_ft_result_box(f"ERROR: Forward test failed: {error}\n", "live"))
                     self.after(0, lambda: self._update_ft_status(
-                        connection="🔴 Disconnected",
-                        trading="❌ Failed"
+                        connection="Disconnected",
+                        trading="Failed"
                     ))
+                finally:
+                    self.after(
+                        0,
+                        lambda: self._on_trading_session_finished(trader),
+                    )
             
             # Store trader and thread references for proper cleanup
             self.active_trader = trader
             self.active_thread = threading.Thread(target=run_forward_test, daemon=True)
             self.active_thread.start()
+            self._set_session_control_state()
             
             logger.info(f"Forward test initiated for {self.ft_symbol.get()} with frozen MappingProxyType config")
             
@@ -6832,95 +6956,104 @@ class UnifiedTradingGUI(tk.Tk):
             "live",
         )
 
-    def _ft_stop_forward_test(self):
-        """Stop running forward test with proper thread cleanup - requires user confirmation"""
-        try:
-            if hasattr(self, 'active_trader') and self.active_trader:
-                # CRITICAL: Ask for user confirmation before stopping
-                # Robustness priority - avoid accidental disconnection
-                confirm = messagebox.askyesno(
-                    "⚠️ Confirm Stop",
-                    "Are you sure you want to stop the live data stream?\n\n"
-                    "⚠️ WARNING: This will disconnect from live market data.\n"
-                    "✓ Stream will auto-reconnect if network recovers.\n"
-                    "✓ Position will be force-closed safely.\n\n"
-                    "Stop forward test?",
-                    icon='warning'
+    def _request_active_session_exit(
+        self,
+        *,
+        expected_profiles=None,
+        confirm: bool = True,
+    ) -> bool:
+        """Request an engine-owned exit without exporting on the GUI thread."""
+        trader = getattr(self, "active_trader", None)
+        if trader is None:
+            if confirm:
+                messagebox.showinfo(
+                    "No Active Session",
+                    "No trading session is currently running.",
                 )
-                
-                if not confirm:
-                    logger.info("❌ Stop cancelled by user - stream continues")
-                    return
-                
-                logger.info("🛑 User confirmed stop - stopping forward test...")
-                
-                # Update status displays
-                self._update_ft_status(
-                    connection="🟡 Disconnecting...",
-                    trading="⏹️ Stopping..."
-                )
-                
-                # Stop the trader (sets is_running = False)
-                self.active_trader.stop()
-                
-                # Export results if available
-                if hasattr(self, 'forward_test_results') and self.forward_test_results:
-                    try:
-                        end_time = (
-                            self.active_trader.last_processed_time
-                            or self.active_trader._last_runtime_now
-                        )
-                        if end_time is None:
-                            raise ValueError("Cannot finalize results before the first timed event")
-                        self.forward_test_results.finalize(end_time)
-                        excel_file = self.forward_test_results.export_to_excel()
+            return False
 
-                        self._update_ft_result_box(f"📄 Results exported:\n", "live")
-                        self._update_ft_result_box(f"  Excel: {os.path.basename(excel_file)}\n", "live")
-                        logger.info(f"Forward test results exported successfully")
-                    except (AttributeError, Exception) as e:
-                            logger.warning(f"Failed to export results: {e}")
-                            self._update_ft_result_box(f"⚠️ Results export failed: {e}\n", "live")
-
-                # Wait for thread to finish (with timeout to prevent hanging)
-                if self.active_thread and self.active_thread.is_alive():
-                    logger.info("Waiting for trading thread to finish...")
-                    self.active_thread.join(timeout=10.0)  # 10 second timeout (increased)
-                    
-                    if self.active_thread.is_alive():
-                        logger.warning("Trading thread did not finish within timeout - forcing cleanup")
-                        # Force thread cleanup - this should not happen in normal operation
-                        logger.warning("Thread may be stuck - GUI will continue but thread resources may not be fully cleaned")
-                    else:
-                        logger.info("Trading thread finished cleanly")
-                
-                # Clear references
-                self.active_trader = None
-                self.active_thread = None
-                self.forward_test_results = None
-                
-                # Add stop message to results
-                self._update_ft_result_box("⏹️ Forward test stopped by user.\n", "live")
-                
-                # Final status update
-                self._update_ft_status(
-                    connection="🔴 Disconnected",
-                    trading="⏸️ Stopped"
-                )
-                
-                logger.info("✅ Forward test stopped successfully")
-                messagebox.showinfo("Forward Test Stopped", "Forward test has been stopped successfully.")
-            else:
-                messagebox.showinfo("No Active Test", "No forward test is currently running")
-        except Exception as e:
-            logger.exception(f"Failed to stop forward test: {e}")
-            messagebox.showerror("Stop Error", f"Failed to stop forward test: {e}")
-            
-            # Update status to show error
-            self._update_ft_status(
-                connection="🔴 Error",
-                trading="❌ Stop Failed"
+        profile = trader.config["run_profile"]
+        if expected_profiles is not None and profile not in expected_profiles:
+            messagebox.showerror(
+                "Different Session Active",
+                f"The active session is {profile}; use its matching exit control.",
             )
+            return False
+
+        mode_label = "Live" if profile == RunProfile.STREAM_LIVE.value else "Paper"
+        if confirm and not messagebox.askyesno(
+            f"Confirm {mode_label} Exit",
+            f"Exit the {mode_label.lower()} session?\n\n"
+            "The bot will block new entries, flatten any open position using "
+            "a trusted price, disconnect the feed, flush telemetry, and export "
+            "the workbook before reporting completion.",
+            icon="warning",
+        ):
+            logger.info("Session exit cancelled by the user")
+            return False
+
+        reason = f"Manual {mode_label} Session Exit"
+        self._update_ft_status(
+            connection="Disconnecting...",
+            trading="Stopping safely...",
+        )
+        self._update_ft_result_box(
+            f"{reason} requested; waiting for graceful completion.\n",
+            "live",
+        )
+        queued = trader.stop(reason=reason)
+        if not queued and not trader.wait_until_stopped(timeout=0):
+            logger.warning(
+                "Session exit could not be queued because the engine is not running"
+            )
+        self._set_session_control_state()
+        return queued
+
+    def _on_trading_session_finished(self, trader: LiveTrader) -> None:
+        """Publish the engine's final result and then release GUI references."""
+        if getattr(self, "active_trader", None) is not trader:
+            return
+
+        if trader.last_export_path:
+            self._update_ft_result_box(
+                "Workbook exported:\n"
+                f"  {trader.last_export_path}\n",
+                "live",
+            )
+        elif trader.finalization_errors:
+            self._update_ft_result_box(
+                "Session ended with finalization errors:\n"
+                + "\n".join(f"  {error}" for error in trader.finalization_errors)
+                + "\n",
+                "live",
+            )
+        else:
+            self._update_ft_result_box(
+                "Session ended before a workbook could be created.\n",
+                "live",
+            )
+
+        self._update_ft_status(
+            connection="Disconnected",
+            trading="Stopped",
+        )
+        self.active_trader = None
+        self.active_thread = None
+        self.forward_test_results = None
+        self._set_session_control_state()
+        logger.info(
+            "Trading session lifecycle completed | workbook=%s | errors=%d",
+            trader.last_export_path or "NONE",
+            len(trader.finalization_errors),
+        )
+
+        if getattr(self, "_close_after_session_stop", False):
+            self.save_user_preferences()
+            self.destroy()
+
+    def _ft_stop_forward_test(self):
+        """Compatibility exit control used by the strategy tab."""
+        return self._request_active_session_exit()
     
     def _ft_export_results(self):
         """Export current forward test results using background thread for GUI responsiveness"""
@@ -7382,14 +7515,15 @@ class UnifiedTradingGUI(tk.Tk):
             )
             
             if response:
-                # User confirmed - stop the bot first
-                logger.info("User confirmed GUI closure - stopping active trader")
-                try:
-                    self._ft_stop_forward_test()
-                except Exception as e:
-                    logger.error(f"Error stopping forward test during closure: {e}")
-                # Proceed with closing
-                self.destroy()
+                # Keep the window alive until flatten, disconnect, and export finish.
+                logger.info(
+                    "User confirmed GUI closure - requesting graceful session exit"
+                )
+                self._close_after_session_stop = True
+                if not self._request_active_session_exit(confirm=False):
+                    trader = getattr(self, "active_trader", None)
+                    if trader is None or trader.wait_until_stopped(timeout=0):
+                        self.destroy()
             else:
                 # User cancelled - do nothing
                 logger.info("User cancelled GUI closure - keeping bot running")

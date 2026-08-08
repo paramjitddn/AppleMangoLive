@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from typing import Any, Callable, Dict, Mapping, Optional
+
+
+logger = logging.getLogger(__name__)
 
 
 class FileTickSource:
@@ -9,7 +13,13 @@ class FileTickSource:
         from myQuant.live.data_simulator import DataSimulator
 
         self._config = config
-        self.file_simulator = DataSimulator(config["data_source"]["filepath"])
+        configured_symbol = str(
+            config["instrument"].get("symbol", "") or ""
+        ).strip()
+        self.file_simulator = DataSimulator(
+            config["data_source"]["filepath"],
+            expected_symbol=configured_symbol,
+        )
         self.on_tick_callback: Optional[
             Callable[[Dict[str, Any], str], None]
         ] = None
@@ -23,7 +33,17 @@ class FileTickSource:
     def connect(self) -> None:
         if not self.file_simulator.load_data():
             raise RuntimeError(
-                "FILE_PAPER could not load data_source.filepath"
+                "FILE_PAPER could not load data_source.filepath: "
+                f"{self.file_simulator.load_error or 'unknown ingestion error'}"
+            )
+        if self.file_simulator.detected_symbol:
+            logger.info(
+                "FILE_PAPER input validated: detected_symbol=%s | "
+                "ticks=%d",
+                self.file_simulator.detected_symbol,
+                len(self.file_simulator.data)
+                if self.file_simulator.data is not None
+                else 0,
             )
         self.connection_generation = 1
 

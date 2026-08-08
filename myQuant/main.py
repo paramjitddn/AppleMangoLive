@@ -82,7 +82,11 @@ class TradingState:
         self.strategy_instance = None
         self.is_running = False
         self.thread: Optional[threading.Thread] = None
+        self.runner: Optional[UnifiedForwardTestRunner] = None
         self.current_params = {}
+        self.lifecycle_status = "inactive"
+        self.stop_requested = False
+        self.lock = threading.Lock()
 
 
 state = TradingState()
@@ -96,16 +100,31 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
         logger.info(f"Initializing Strategy for {config['instrument']['symbol']}")
 
         runner = UnifiedForwardTestRunner(config)
-        state.strategy_instance = runner.trader.strategy
-
-        state.is_running = True
+        with state.lock:
+            state.runner = runner
+            state.strategy_instance = runner.trader.strategy
+            stop_before_start = state.stop_requested
+            state.lifecycle_status = (
+                "stopping" if stop_before_start else "running"
+            )
+        if stop_before_start:
+            logger.warning(
+                "Stop was requested while the strategy was starting; "
+                "the engine will not enter its market loop"
+            )
+            return
         runner.run()
 
     except Exception as e:
-        logger.error(f"Execution Error: {e}")
+        with state.lock:
+            state.lifecycle_status = "failed"
+        logger.exception("Execution Error: %s", e)
     finally:
-        state.is_running = False
-        logger.info("Strategy Loop Terminated")
+        with state.lock:
+            state.is_running = False
+            if state.lifecycle_status != "failed":
+                state.lifecycle_status = "stopped"
+        logger.info("Strategy Loop Terminated after lifecycle finalization")
 
 
 # --- API ENDPOINTS ---
@@ -113,25 +132,38 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
 @app.get("/status")
 async def get_status():
     if not state.strategy_instance:
-        return {"status": "inactive", "message": "Bot not initialized"}
+        return {
+            "status": state.lifecycle_status,
+            "message": "Bot is not yet initialized",
+        }
 
     # Access PositionManager through the active strategy instance
     pos_summary = state.strategy_instance.position_manager.get_summary() if hasattr(state.strategy_instance,
                                                                                     'position_manager') else {}
 
+    runner = state.runner
     return {
-        "status": "running" if state.is_running else "stopped",
+        "status": state.lifecycle_status,
         "active_trade": pos_summary.get('has_position', False),
         "pnl": pos_summary.get('unrealized_pnl', 0.0),
-        "params": state.current_params
+        "params": state.current_params,
+        "workbook": (
+            runner.trader.last_export_path if runner is not None else None
+        ),
+        "finalization_errors": (
+            list(runner.trader.finalization_errors)
+            if runner is not None
+            else []
+        ),
     }
 
 
 @app.post("/start")
 async def start_bot(config: Dict[str, Any]):
     """Triggers the trading engine in the background."""
-    if state.is_running:
-        raise HTTPException(status_code=400, detail="Bot is already running")
+    with state.lock:
+        if state.is_running:
+            raise HTTPException(status_code=400, detail="Bot is already running")
 
     config_dict = dict(config)
     frozen_config = validate_and_freeze_config(config_dict)
@@ -140,13 +172,30 @@ async def start_bot(config: Dict[str, Any]):
             f"freeze_config must return MappingProxyType, got {type(frozen_config)}"
         )
 
-    # Keep a copy of the (mutable) params for status/telemetry display only.
-    state.current_params = config_dict
-
-    # Start thread with IMMUTABLE config
-    state.thread = threading.Thread(target=run_strategy_loop, args=(frozen_config,))
-    state.thread.daemon = True
-    state.thread.start()
+    # Reserve the single engine slot before starting the background thread.
+    with state.lock:
+        if state.is_running:
+            raise HTTPException(status_code=400, detail="Bot is already running")
+        state.current_params = config_dict
+        state.runner = None
+        state.strategy_instance = None
+        state.stop_requested = False
+        state.lifecycle_status = "starting"
+        state.is_running = True
+        state.thread = threading.Thread(
+            target=run_strategy_loop,
+            args=(frozen_config,),
+            name="PantherTradingEngine",
+            daemon=True,
+        )
+        thread = state.thread
+    try:
+        thread.start()
+    except Exception:
+        with state.lock:
+            state.is_running = False
+            state.lifecycle_status = "failed"
+        raise
 
     symbol = frozen_config["instrument"]["symbol"]
     logger.info(f"API: Start command received for {symbol}")
@@ -155,16 +204,60 @@ async def start_bot(config: Dict[str, Any]):
 
 @app.post("/stop")
 async def stop_bot():
-    if not state.is_running:
-        return {"message": "Bot is already idle"}
+    with state.lock:
+        if not state.is_running:
+            return {
+                "message": "Bot is already idle",
+                "status": state.lifecycle_status,
+            }
+        logger.warning("API: graceful stop signal received")
+        state.stop_requested = True
+        state.lifecycle_status = "stopping"
+        runner = state.runner
+        thread = state.thread
 
-    logger.warning("API: Stop signal received.")
+    if runner is not None:
+        runner.stop(reason="Cloud API Session Exit")
+    if thread is not None:
+        await asyncio.to_thread(thread.join, 30.0)
 
-    if state.strategy_instance:
-        state.strategy_instance.stop_requested = True
+    still_running = bool(thread is not None and thread.is_alive())
+    return {
+        "message": (
+            "Graceful exit is still in progress"
+            if still_running
+            else "Panther Engine stopped and finalized"
+        ),
+        "status": "stopping" if still_running else state.lifecycle_status,
+        "workbook": (
+            runner.trader.last_export_path
+            if runner is not None and not still_running
+            else None
+        ),
+    }
 
-    state.is_running = False
-    return {"message": "Stop signal sent to Panther Engine"}
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Give the trading engine time to flatten and export on service stop."""
+    with state.lock:
+        runner = state.runner
+        thread = state.thread
+        active = state.is_running
+        if active:
+            state.stop_requested = True
+            state.lifecycle_status = "stopping"
+    if not active:
+        return
+    logger.warning("Service shutdown requested; finalizing trading session")
+    if runner is not None:
+        runner.stop(reason="Cloud Service Shutdown")
+    if thread is not None:
+        await asyncio.to_thread(thread.join, 30.0)
+        if thread.is_alive():
+            logger.critical(
+                "Service shutdown timeout: engine finalization is still in progress"
+            )
 
 
 @app.websocket("/logs")
