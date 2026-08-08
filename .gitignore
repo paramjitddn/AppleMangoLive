@@ -1,0 +1,7 @@
+# Generated runtime artifacts
+/logs/
+*.log
+*.xlsx
+
+# Local Codex inspection workspace
+/myQuant/.codex-work/

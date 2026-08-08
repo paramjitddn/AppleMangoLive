@@ -15,3 +15,6 @@ console_only.log
 
 smartapi/
 runtime_data/
+
+# Codex inspection and generated analysis artifacts
+.codex-work/
