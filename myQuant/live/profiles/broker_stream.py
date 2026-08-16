@@ -48,6 +48,12 @@ class BrokerStreamSource:
         if self._adapter is not None:
             self._adapter.disconnect()
 
+    def get_tick_capture_status(self) -> Optional[Dict[str, Any]]:
+        """Expose broker-side CSV capture health to session finalization."""
+        if self._adapter is None:
+            return None
+        return self._adapter.get_tick_capture_status()
+
     def get_next_tick(self) -> Optional[Dict[str, Any]]:
         if self._adapter is None:
             raise RuntimeError("Broker stream source is not connected")

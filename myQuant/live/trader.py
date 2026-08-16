@@ -29,6 +29,7 @@ from myQuant.core.tick_gate import (
 )
 from myQuant.live.feed_health_monitor import FeedHealthMonitor
 from myQuant.live.forward_test_results import ForwardTestResults
+from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.live.runtime_composition import RuntimeComponents
 from myQuant.utils.clock import now as runtime_now, to_market_time
 from myQuant.utils.performance_metrics import PreConvergenceInstrumentor
@@ -120,6 +121,9 @@ class LiveTrader:
 
         config = frozen_config
         self.config = config
+        # Snapshot the exact enabled rule rows before ticks advance.  Result
+        # workbooks use this immutable copy even if a CSV is edited mid-session.
+        self.rules_snapshot = capture_enabled_rules(config)
         self.source = components.source
         self.executor = components.executor
         self.capital = components.capital
@@ -548,6 +552,72 @@ class LiveTrader:
                     f"state={getattr(signal, 'state', getattr(self.strategy, 'current_reentry_state', 'UNKNOWN'))} | "
                     f"reason={signal.reason}"
                 )
+        elif signal.action == "CLOSE_PARTIAL" and self.active_position_id:
+            current_health = self.feed_health_monitor.get_snapshot()
+            if (
+                not current_health.price_exit_allowed
+                or current_health.snapshot_sequence
+                != health.snapshot_sequence
+                or tick.price is None
+                or tick.exchange_ts is None
+                or tick.connection_generation
+                != current_health.connection_generation
+            ):
+                logger.critical(
+                    "Price-dependent partial CLOSE withheld: %s",
+                    current_health.entry_reason,
+                )
+                logger.warning(
+                    "[SIGNAL REJECTED] action=CLOSE_PARTIAL | stage=commitment | "
+                    "reason=%s",
+                    current_health.entry_reason or "EXIT_HEALTH_CHANGED",
+                )
+                return
+
+            position = self.position_manager.positions.get(
+                self.active_position_id
+            )
+            if position is None:
+                return
+            try:
+                close_fraction = float(
+                    (signal.metadata or {}).get("close_fraction", 0.5)
+                )
+            except (TypeError, ValueError):
+                close_fraction = 0.5
+            close_fraction = max(0.0, min(1.0, close_fraction))
+            available_quantity = int(position.current_quantity)
+            lot_size = max(1, int(position.lot_size))
+            available_lots = available_quantity // lot_size
+            requested_lots = max(
+                1,
+                int(available_lots * close_fraction),
+            )
+            requested_quantity = min(
+                available_quantity,
+                requested_lots * lot_size,
+            )
+            logger.info(
+                "[SIGNAL ACCEPTED] action=CLOSE_PARTIAL | ts=%s | "
+                "price=%s | qty=%s/%s | fraction=%.3f | reason=%s",
+                trade_ts.isoformat(),
+                tick.price,
+                requested_quantity,
+                available_quantity,
+                close_fraction,
+                signal.reason,
+            )
+            self.position_manager.close_position_partial(
+                self.active_position_id,
+                float(tick.price),
+                requested_quantity,
+                tick.exchange_ts,
+                signal.reason,
+                tick.ingest_ts,
+            )
+            self._finalize_position_if_closed(
+                "Early CTS failure management"
+            )
         elif signal.action == "CLOSE" and self.active_position_id:
             current_health = self.feed_health_monitor.get_snapshot()
             if (
@@ -616,6 +686,7 @@ class LiveTrader:
                 event_time,
                 dialog_text=self._results_dialog_text,
                 customfilename=self._results_customfilename,
+                rules_snapshot=self.rules_snapshot,
             )
             if self._results_gui_instance is not None:
                 self.results_exporter.gui_instance = self._results_gui_instance
@@ -892,6 +963,24 @@ class LiveTrader:
             exc,
         )
 
+    def _record_incomplete_tick_capture(self) -> None:
+        """Turn a broker capture defect into an explicit session failure."""
+        get_status = getattr(self.source, "get_tick_capture_status", None)
+        if not callable(get_status):
+            return
+        status = get_status()
+        if status is None or bool(status.get("complete", True)):
+            return
+        error = (
+            "tick_capture: incomplete "
+            f"(attempted={status.get('attempted', 0)}, "
+            f"written={status.get('written', 0)}, "
+            f"failures={status.get('failures', 0)}, "
+            f"last_error={status.get('last_error') or 'unknown'})"
+        )
+        self.finalization_errors.append(error)
+        logger.critical("[SESSION EXIT] %s", error)
+
     def _finalize_session(self) -> None:
         """Run the exactly-once, best-effort session finalization pipeline."""
         if self._finalization_started:
@@ -937,6 +1026,11 @@ class LiveTrader:
             logger.info("[SESSION EXIT] market data connection closed")
         except Exception as exc:
             self._record_finalization_error("disconnect", exc)
+
+        try:
+            self._record_incomplete_tick_capture()
+        except Exception as exc:
+            self._record_finalization_error("tick_capture_status", exc)
 
         try:
             if end_time is not None and hasattr(self.strategy, "on_session_end"):
@@ -1012,9 +1106,13 @@ class LiveTrader:
                 )
 
         try:
+            finalization_status = (
+                "COMPLETED" if not self.finalization_errors else "COMPLETED_WITH_ERRORS"
+            )
             logger.info(
-                "[SESSION EXIT] finalization complete | reason=%s | "
+                "[SESSION EXIT] finalization %s | reason=%s | "
                 "workbook=%s | errors=%d",
+                finalization_status,
                 final_reason,
                 self.last_export_path or "NONE",
                 len(self.finalization_errors),
@@ -1447,7 +1545,7 @@ class LiveTrader:
         self.result_box = result_box
         self.run_once = run_once
         try:
-            if self.config["run_profile"] == "STREAM_LIVE":
+            if self.config["run_profile"] in {"STREAM_LIVE", "STREAM_PAPER"}:
                 recovery_now = runtime_now()
                 self._last_runtime_now = recovery_now
                 recovery = self.position_manager.initialize_recovery(

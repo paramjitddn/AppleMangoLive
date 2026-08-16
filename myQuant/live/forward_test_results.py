@@ -18,6 +18,10 @@ import logging
 from threading import Thread
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import calculate_config_hash
+from myQuant.live.rules_sheet import (
+    append_rules_worksheet,
+    capture_enabled_rules,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +59,7 @@ class ForwardTestResults:
 
     
 
-    def __init__(self, config: Dict[str, Any], position_manager, start_time: datetime, dialog_text: Optional[str] = None, customfilename: Optional[str] = None):
+    def __init__(self, config: Dict[str, Any], position_manager, start_time: datetime, dialog_text: Optional[str] = None, customfilename: Optional[str] = None, rules_snapshot: Optional[Dict[str, Any]] = None):
 
         """
 
@@ -74,9 +78,16 @@ class ForwardTestResults:
         """
 
         self.config = config
+        self.rules_snapshot = (
+            dict(rules_snapshot)
+            if rules_snapshot is not None
+            else capture_enabled_rules(config)
+        )
         self.artifact_metadata = {
             "run_profile": config["run_profile"],
             "config_hash": calculate_config_hash(config),
+            "entry_rules_sha256": self.rules_snapshot["entry"].get("sha256"),
+            "avoid_rules_sha256": self.rules_snapshot["avoid"].get("sha256"),
         }
 
         self.position_manager = position_manager
@@ -262,6 +273,7 @@ class ForwardTestResults:
 
         # Use new dashboard-based export
         self._create_dashboard_export(ws, detected_mode)
+        append_rules_worksheet(wb, self.rules_snapshot)
         
         # Save main dashboard sheet
         wb.save(filename)
@@ -271,6 +283,8 @@ class ForwardTestResults:
                 {
                     "run_profile": self.artifact_metadata["run_profile"],
                     "config_hash": self.artifact_metadata["config_hash"],
+                    "entry_rules_sha256": self.artifact_metadata["entry_rules_sha256"],
+                    "avoid_rules_sha256": self.artifact_metadata["avoid_rules_sha256"],
                 }
             ]
         )
@@ -411,12 +425,12 @@ class ForwardTestResults:
         logger.info(f"Results folder: {results_dir}")
         logger.info(f"Full file path: {filename}")
         logger.info(f"File size: {os.path.getsize(filename)} bytes")
-        logger.info("File contains: Enhanced Excel report with dashboard + Config + SessionLog + StateOutcomeScorecard")
+        logger.info("File contains: Enhanced Excel report with dashboard + Rules + Config + SessionLog + StateOutcomeScorecard")
         logger.info("=" * 80)
         
         print(f"✅ Enhanced Excel results saved: {filename}")
         print(f"📁 Results folder: {results_dir}")
-        print(f"📋 Sheets: Dashboard + Config + SessionLog + StateOutcomeScorecard")
+        print(f"📋 Sheets: Dashboard + Rules + Config + SessionLog + StateOutcomeScorecard")
         return filename
 
     

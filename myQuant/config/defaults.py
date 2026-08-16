@@ -131,7 +131,7 @@ COMMON_CONFIG: Dict[str, Any] = {
     # Any future recovery sizing must be implemented as a separate explicit
     # sizing module, not as an overlay hidden inside empirical entry permission.
     "empirical_entry_permission": {
-        "enabled": False,
+        "enabled": True,
         "engine_version": "csv_live_v1",
 
         # Ownership contract:
@@ -144,18 +144,32 @@ COMMON_CONFIG: Dict[str, Any] = {
         # Single source of truth for positive entry classifications.
         # CSV is loaded and validated only when enabled=True.
         "rules_csv_path": (
-            "MyQuant/config/empirical_entry_rules/"
+            "myQuant/config/empirical_entry_rules/"
             "EntryRules.csv"
         ),
 
         # Separate CSV-backed avoid/veto overlay. In CLASSIFY_ONLY mode this is
         # evaluated for every baseline BUY candidate, whether or not an EntryRule
         # classification matched.
-        "avoid_rules_enabled": False,
+        "avoid_rules_enabled": True,
         "avoid_rules_csv_path": (
-            "MyQuant/config/empirical_entry_rules/"
+            "myQuant/config/empirical_entry_rules/"
             "AvoidRules.csv"
         ),
+
+        # Observational research filters. These are evaluated and recorded on
+        # entry decisions, but never block, resize, or otherwise alter a trade.
+        # Keep this separate from EntryRules/AvoidRules so a research threshold
+        # cannot accidentally become executable permission logic.
+        "shadow_filters": {
+            "momentum_lt_minus_10": {
+                "enabled": True,
+                "feature": "momentum_delta_last3",
+                "operator": "LT",
+                "threshold": -10.0,
+                "label": "MOMENTUM_LT_MINUS10",
+            },
+        },
 
         # Fail-fast config and CSV validation. In CLASSIFY_ONLY mode, optional
         # EntryRules dimensions do not pause baseline scanning; missing optional
@@ -174,7 +188,7 @@ COMMON_CONFIG: Dict[str, Any] = {
         # first_entry_max_lots is retained for legacy ALLOW_LIST mode only and is
         # ignored in CLASSIFY_ONLY mode; baseline lots pass through unchanged.
         "first_entry_ignore_time_space": True,
-        "first_entry_max_lots": 1,
+        "first_entry_max_lots": 5,
 
         # Expiry handling. Current classification rows use expiry_mode=ANY.
         "expiry_day_awareness_enabled": True,
@@ -187,7 +201,7 @@ COMMON_CONFIG: Dict[str, Any] = {
         "log_file": "console_only.log",  # Legacy alias
         "log_progress": False,
         "max_signal_reasons": 5,
-        "log_to_file": True,  # Disabled - Excel results capture everything
+        "log_to_file": False,  # Console-only by default; opt in to file logging explicitly
         "console_output": True,  # Keep console for development
         "verbosity": "INFO",
         "tick_log_interval": 2500,
@@ -201,6 +215,9 @@ COMMON_CONFIG: Dict[str, Any] = {
         "async_queue_maxsize": 10000,  # Fail-first threshold for queue overflow
         "measure_logging_overhead": True,  # Enable detailed logging measurement
         "bsl_precursor_audit_enabled": False,  # Emit entry/exit audit logs for BSL precursor sizing
+        # Keep repeated avoid denials auditable without writing the same
+        # decision snapshot on every tick.
+        "avoid_rule_block_log_dedupe_seconds": 30.0,
     },
     "debug": {
         # Environment-aware error handling configuration
@@ -275,6 +292,42 @@ COMMON_CONFIG: Dict[str, Any] = {
         "cts_timers_seconds": [75, 75],
         "cts_soft_threshold_points": 2.0,  # Early adverse warning (2 points)
         "cts_hard_threshold_points": 3.0,  # Severe adverse confirmation (3 points)
+
+        # Early handling for positions that have not reached TP1.  The
+        # policy is intentionally selective: the entry ATR class is only a
+        # risk modifier, while the actual action also requires live time,
+        # price-progress and ATR deterioration evidence.
+        "early_failure_management_enabled": True,
+        # execute=False implicitly means shadow mode: the rule continues
+        # through evaluation, state persistence and logging, but no early-
+        # failure signal is sent to the execution layer.
+        "early_failure_execute": False,
+        "early_failure_stage1_seconds": 45.0,
+        "early_failure_stage2_seconds": 60.0,
+        "early_failure_reduce_fraction": 0.50,
+        "early_failure_stagnation_lookback_seconds": 10.0,
+        "early_failure_stagnation_tolerance_points": 0.05,
+        "early_failure_reduce_velocearly_failureity_threshold": -15.0,
+        "early_failure_exit_velocity_threshold": -30.0,
+        "early_failure_stage1_exit_r": -0.25,
+        "early_failure_stage2_exit_r": -0.35,
+        "early_failure_atr_filter_enabled": True,
+        "early_failure_atr_pct_change_min": -15.0,
+        "early_failure_atr_pct_change_max": 0.0,
+        "early_failure_atr_require_negative_entry_rule": True,
+        # Late no-TP1 safeguard.  This is deliberately a partial reduction:
+        # it only applies to a negative entry rule when live momentum is
+        # negative, live ATR slope is weakening, and price movement is low
+        # energy.  The remaining quantity stays eligible for TP1/TP2.
+        "early_failure_late_selective_enabled": True,
+        "early_failure_late_selective_min_seconds": 60.0,
+        "early_failure_late_selective_max_seconds": 75.0,
+        "early_failure_late_selective_momentum_delta_max": 0.0,
+        "early_failure_late_selective_atr_slope_max": -0.025,
+        "early_failure_late_selective_low_energy_velocity_min": -15.0,
+        "early_failure_late_selective_require_negative_entry_rule": True,
+        "early_failure_late_selective_reduce_fraction": 0.50,
+        "early_failure_log_state": True,
 
         # CTS-H trigger replay / enriched logging.
         # This does not change exit behavior; it records whether trades recover
@@ -354,15 +407,21 @@ COMMON_CONFIG: Dict[str, Any] = {
         "tp2_ratchet_high_vol_cap_points": 5.0,
         "tp2_ratchet_high_vol_min_duration_sec": 5.0,
         
-        # --- NEW: ASL (Adaptive Stop Loss) Ratchet Settings ---
-        "asl_ratchet_enabled": False,
-        "asl_tp1_risk_reduction_pct": 50.0,  # Cuts initial risk by 50% upon hitting TP1
+        # --- ASL (Adaptive Stop Loss) Ratchet Settings ---
+        # TP1 pays the first leg and moves the remaining risk to entry. This
+        # prevents a CTS1/CTS2 exit from giving back the whole initial risk
+        # after the trade has already proved itself.
+        "asl_ratchet_enabled": True,
+        "asl_tp1_risk_reduction_pct": 100.0,  # Move the remaining stop to breakeven at TP1
         "asl_tp2_breakeven_buffer": 0.5,     # Points above entry to secure at TP2 (covers brokerage/STT)
         
         "use_trail_stop": True,
         "trail_activation_points": 3.0,
         "trail_distance_points": 8.0,
         "risk_per_trade_percent": 5.0,
+        # Safety baseline: the first entry of each trading date is always
+        # limited to one lot, independent of entry-rule classification.
+        "first_trade_lots": 6,
         "commission_percent": 0.03,
         "commission_per_trade": 0.0,
         "tick_size": 0.05,
@@ -597,11 +656,11 @@ COMMON_CONFIG: Dict[str, Any] = {
     # Session Loss Limit - stops new entries when session losses exceed limit
     "session_loss_limit_enabled": False,
     "session_loss_limit": 10000,
-        "bsl_precursor_sizing_enabled": False,
-        "bsl_precursor_level1_enabled": False,
+        "bsl_precursor_sizing_enabled": True,
+        "bsl_precursor_level1_enabled": True,
         "bsl_precursor_level1_trigger_bucket": "MEDIUM",
         "bsl_precursor_level1_keep_size_pct": 50.0,
-        "bsl_precursor_level2_enabled": False,
+        "bsl_precursor_level2_enabled": True,
         "bsl_precursor_level2_trigger_bucket": "HIGH",
         "bsl_precursor_level2_keep_size_pct": 20.0,
             # Dynamic Intra-Day Regime Filter (blocks trades during choppy conditions)

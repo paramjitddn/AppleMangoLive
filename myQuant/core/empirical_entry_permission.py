@@ -7,6 +7,8 @@ Live rules CSV schema is executable and supports optional market-state bounds:
     enabled,priority,rule_id,lot_multiplier,expiry_mode,allow_first_entry,
     entry_atr_slope_min,entry_atr_slope_max,
     entry_ema_gap_signed_min,entry_ema_gap_signed_max,
+    momentum_delta_last3_min,momentum_delta_last3_max,
+    ema_gap_slope_points_min,ema_gap_slope_points_max,
     seconds_since_last_entry_min,seconds_since_last_entry_max,
     entry_atr_min,entry_atr_max,
     adverse_recent_velocity_min,adverse_recent_velocity_max,
@@ -36,7 +38,8 @@ Contract:
   condition results are embedded as avoid_rule_funnel telemetry. Funnels are
   observational only and never change rule priority, sizing, or permission.
 - EPE accepts only canonical runtime feature names: entry_atr_slope,
-  entry_ema_gap_signed, entry_atr, adverse_recent_velocity,
+  entry_ema_gap_signed, momentum_delta_last3, ema_gap_slope_points, entry_atr, adverse_recent_velocity,
+  adverse_per_minute_last10,
   adverse_points_recent_high, adverse_points_session_high, and entry_time.
   No aliases and no fallbacks.
 - Blank numeric bounds are wildcards. A populated rule bound requires the
@@ -51,6 +54,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -159,12 +163,15 @@ def _coerce_required_float(value: Any, *, field_name: str) -> float:
 class EmpiricalEntryFeatures:
     entry_atr_slope: Optional[float]
     entry_ema_gap_signed: Optional[float]
+    momentum_delta_last3: Optional[float]
+    ema_gap_slope_points: Optional[float]
     seconds_since_last_entry: Optional[int]
     entry_atr: Optional[float]
     is_first_entry: bool
     is_expiry_day: bool
     entry_time_seconds: Optional[int] = None
     adverse_recent_velocity: Optional[float] = None
+    adverse_per_minute_last10: Optional[float] = None
     adverse_points_session_high: Optional[float] = None
     adverse_points_recent_high: Optional[float] = None
     side: Optional[str] = None
@@ -182,6 +189,10 @@ class EmpiricalRuleRow:
     entry_atr_slope_max: Optional[float]
     entry_ema_gap_signed_min: Optional[float]
     entry_ema_gap_signed_max: Optional[float]
+    momentum_delta_last3_min: Optional[float]
+    momentum_delta_last3_max: Optional[float]
+    ema_gap_slope_points_min: Optional[float]
+    ema_gap_slope_points_max: Optional[float]
     seconds_since_last_entry_min: Optional[int]
     seconds_since_last_entry_max: Optional[int]
     entry_time_min: Optional[int]
@@ -223,6 +234,10 @@ class CsvEmpiricalRuleSet:
         "adverse_points_recent_high_max",
         "adverse_points_session_high_min",
         "adverse_points_session_high_max",
+        "momentum_delta_last3_min",
+        "momentum_delta_last3_max",
+        "ema_gap_slope_points_min",
+        "ema_gap_slope_points_max",
     }
 
     def __init__(
@@ -285,6 +300,10 @@ class CsvEmpiricalRuleSet:
                         entry_atr_slope_max=_parse_optional_float(raw["entry_atr_slope_max"], field_name=f"line {line_no}.entry_atr_slope_max"),
                         entry_ema_gap_signed_min=_parse_optional_float(raw["entry_ema_gap_signed_min"], field_name=f"line {line_no}.entry_ema_gap_signed_min"),
                         entry_ema_gap_signed_max=_parse_optional_float(raw["entry_ema_gap_signed_max"], field_name=f"line {line_no}.entry_ema_gap_signed_max"),
+                        momentum_delta_last3_min=_parse_optional_float(raw.get("momentum_delta_last3_min"), field_name=f"line {line_no}.momentum_delta_last3_min"),
+                        momentum_delta_last3_max=_parse_optional_float(raw.get("momentum_delta_last3_max"), field_name=f"line {line_no}.momentum_delta_last3_max"),
+                        ema_gap_slope_points_min=_parse_optional_float(raw.get("ema_gap_slope_points_min"), field_name=f"line {line_no}.ema_gap_slope_points_min"),
+                        ema_gap_slope_points_max=_parse_optional_float(raw.get("ema_gap_slope_points_max"), field_name=f"line {line_no}.ema_gap_slope_points_max"),
                         seconds_since_last_entry_min=(
                             None if str(raw["seconds_since_last_entry_min"] or "").strip() == ""
                             else _parse_int(raw["seconds_since_last_entry_min"], field_name=f"line {line_no}.seconds_since_last_entry_min")
@@ -335,6 +354,8 @@ class CsvEmpiricalRuleSet:
                 raise ValueError(f"{row.rule_id}: expiry_mode must be ANY, EXPIRY, or NON_EXPIRY")
             self._validate_optional_range(row.rule_id, "entry_atr_slope", row.entry_atr_slope_min, row.entry_atr_slope_max)
             self._validate_optional_range(row.rule_id, "entry_ema_gap_signed", row.entry_ema_gap_signed_min, row.entry_ema_gap_signed_max)
+            self._validate_optional_range(row.rule_id, "momentum_delta_last3", row.momentum_delta_last3_min, row.momentum_delta_last3_max)
+            self._validate_optional_range(row.rule_id, "ema_gap_slope_points", row.ema_gap_slope_points_min, row.ema_gap_slope_points_max)
             self._validate_optional_range(row.rule_id, "seconds_since_last_entry", row.seconds_since_last_entry_min, row.seconds_since_last_entry_max)
             self._validate_optional_range(row.rule_id, "entry_time", row.entry_time_min, row.entry_time_max)
             self._validate_optional_range(row.rule_id, "entry_atr", row.entry_atr_min, row.entry_atr_max)
@@ -436,6 +457,10 @@ class CsvEmpiricalRuleSet:
             return False
         if not self._ranges_overlap(left.entry_ema_gap_signed_min, left.entry_ema_gap_signed_max, right.entry_ema_gap_signed_min, right.entry_ema_gap_signed_max):
             return False
+        if not self._ranges_overlap(left.momentum_delta_last3_min, left.momentum_delta_last3_max, right.momentum_delta_last3_min, right.momentum_delta_last3_max):
+            return False
+        if not self._ranges_overlap(left.ema_gap_slope_points_min, left.ema_gap_slope_points_max, right.ema_gap_slope_points_min, right.ema_gap_slope_points_max):
+            return False
         if include_time and not self._ranges_overlap(
             left.seconds_since_last_entry_min,
             left.seconds_since_last_entry_max,
@@ -502,6 +527,10 @@ class CsvEmpiricalRuleSet:
             row_required = set()
             if row.entry_atr_min is not None or row.entry_atr_max is not None:
                 row_required.add("entry_atr")
+            if row.momentum_delta_last3_min is not None or row.momentum_delta_last3_max is not None:
+                row_required.add("momentum_delta_last3")
+            if row.ema_gap_slope_points_min is not None or row.ema_gap_slope_points_max is not None:
+                row_required.add("ema_gap_slope_points")
             if row.adverse_recent_velocity_min is not None or row.adverse_recent_velocity_max is not None:
                 row_required.add("adverse_recent_velocity")
             if row.adverse_points_recent_high_min is not None or row.adverse_points_recent_high_max is not None:
@@ -531,6 +560,10 @@ class CsvEmpiricalRuleSet:
         for row in self.active_rows:
             if row.entry_atr_min is not None or row.entry_atr_max is not None:
                 required.add("entry_atr")
+            if row.momentum_delta_last3_min is not None or row.momentum_delta_last3_max is not None:
+                required.add("momentum_delta_last3")
+            if row.ema_gap_slope_points_min is not None or row.ema_gap_slope_points_max is not None:
+                required.add("ema_gap_slope_points")
             if row.adverse_recent_velocity_min is not None or row.adverse_recent_velocity_max is not None:
                 required.add("adverse_recent_velocity")
             if row.adverse_points_recent_high_min is not None or row.adverse_points_recent_high_max is not None:
@@ -545,6 +578,8 @@ class CsvEmpiricalRuleSet:
         "expiry_mode",
         "entry_atr_slope",
         "entry_ema_gap_signed",
+        "momentum_delta_last3",
+        "ema_gap_slope_points",
         "seconds_since_last_entry",
         "entry_atr",
         "adverse_recent_velocity",
@@ -613,6 +648,26 @@ class CsvEmpiricalRuleSet:
                     row.entry_ema_gap_signed_max,
                 ),
                 "RANGE" if self._range_is_applied(row.entry_ema_gap_signed_min, row.entry_ema_gap_signed_max) else "WILDCARD",
+            ),
+            (
+                "momentum_delta_last3",
+                self._range_is_applied(row.momentum_delta_last3_min, row.momentum_delta_last3_max),
+                self._value_in_range(
+                    features.momentum_delta_last3,
+                    row.momentum_delta_last3_min,
+                    row.momentum_delta_last3_max,
+                ),
+                "RANGE" if self._range_is_applied(row.momentum_delta_last3_min, row.momentum_delta_last3_max) else "WILDCARD",
+            ),
+            (
+                "ema_gap_slope_points",
+                self._range_is_applied(row.ema_gap_slope_points_min, row.ema_gap_slope_points_max),
+                self._value_in_range(
+                    features.ema_gap_slope_points,
+                    row.ema_gap_slope_points_min,
+                    row.ema_gap_slope_points_max,
+                ),
+                "RANGE" if self._range_is_applied(row.ema_gap_slope_points_min, row.ema_gap_slope_points_max) else "WILDCARD",
             ),
             (
                 "seconds_since_last_entry",
@@ -772,6 +827,10 @@ class AvoidRuleRow:
     entry_atr_max: Optional[float]
     adverse_recent_velocity_min: Optional[float]
     adverse_recent_velocity_max: Optional[float]
+    momentum_delta_last3_min: Optional[float]
+    momentum_delta_last3_max: Optional[float]
+    adverse_per_minute_last10_min: Optional[float]
+    adverse_per_minute_last10_max: Optional[float]
     adverse_points_session_high_min: Optional[float]
     adverse_points_session_high_max: Optional[float]
     adverse_points_recent_high_min: Optional[float]
@@ -853,6 +912,10 @@ class CsvAvoidRuleSet:
         "entry_time_max",
         "entry_atr_min",
         "entry_atr_max",
+        "momentum_delta_last3_min",
+        "momentum_delta_last3_max",
+        "adverse_per_minute_last10_min",
+        "adverse_per_minute_last10_max",
     }
 
     ACTIONS = {"BLOCK", "REDUCE_SIZE", "WARN_ONLY"}
@@ -918,6 +981,10 @@ class CsvAvoidRuleSet:
                         entry_atr_max=_parse_optional_float(raw.get("entry_atr_max"), field_name=f"line {line_no}.entry_atr_max"),
                         adverse_recent_velocity_min=_parse_optional_float(raw["adverse_recent_velocity_min"], field_name=f"line {line_no}.adverse_recent_velocity_min"),
                         adverse_recent_velocity_max=_parse_optional_float(raw["adverse_recent_velocity_max"], field_name=f"line {line_no}.adverse_recent_velocity_max"),
+                        momentum_delta_last3_min=_parse_optional_float(raw.get("momentum_delta_last3_min"), field_name=f"line {line_no}.momentum_delta_last3_min"),
+                        momentum_delta_last3_max=_parse_optional_float(raw.get("momentum_delta_last3_max"), field_name=f"line {line_no}.momentum_delta_last3_max"),
+                        adverse_per_minute_last10_min=_parse_optional_float(raw.get("adverse_per_minute_last10_min"), field_name=f"line {line_no}.adverse_per_minute_last10_min"),
+                        adverse_per_minute_last10_max=_parse_optional_float(raw.get("adverse_per_minute_last10_max"), field_name=f"line {line_no}.adverse_per_minute_last10_max"),
                         adverse_points_session_high_min=_parse_optional_float(raw["adverse_points_session_high_min"], field_name=f"line {line_no}.adverse_points_session_high_min"),
                         adverse_points_session_high_max=_parse_optional_float(raw["adverse_points_session_high_max"], field_name=f"line {line_no}.adverse_points_session_high_max"),
                         adverse_points_recent_high_min=_parse_optional_float(raw["adverse_points_recent_high_min"], field_name=f"line {line_no}.adverse_points_recent_high_min"),
@@ -962,6 +1029,8 @@ class CsvAvoidRuleSet:
                 "seconds_since_last_entry",
                 "entry_atr",
                 "adverse_recent_velocity",
+                "momentum_delta_last3",
+                "adverse_per_minute_last10",
                 "adverse_points_session_high",
                 "adverse_points_recent_high",
             ]:
@@ -1039,9 +1108,11 @@ class CsvAvoidRuleSet:
         "entry_time",
         "entry_atr_slope",
         "entry_ema_gap_signed",
+        "momentum_delta_last3",
         "seconds_since_last_entry",
         "entry_atr",
         "adverse_recent_velocity",
+        "adverse_per_minute_last10",
         "adverse_points_session_high",
         "adverse_points_recent_high",
     )
@@ -1091,6 +1162,12 @@ class CsvAvoidRuleSet:
                 "RANGE" if self._range_uses(row, "entry_ema_gap_signed") else "WILDCARD",
             ),
             (
+                "momentum_delta_last3",
+                self._range_uses(row, "momentum_delta_last3"),
+                self._value_in_optional_range(features.momentum_delta_last3, row.momentum_delta_last3_min, row.momentum_delta_last3_max),
+                "RANGE" if self._range_uses(row, "momentum_delta_last3") else "WILDCARD",
+            ),
+            (
                 "seconds_since_last_entry",
                 self._range_uses(row, "seconds_since_last_entry"),
                 self._int_in_optional_range(features.seconds_since_last_entry, row.seconds_since_last_entry_min, row.seconds_since_last_entry_max),
@@ -1107,6 +1184,12 @@ class CsvAvoidRuleSet:
                 self._range_uses(row, "adverse_recent_velocity"),
                 self._value_in_optional_range(features.adverse_recent_velocity, row.adverse_recent_velocity_min, row.adverse_recent_velocity_max),
                 "RANGE" if self._range_uses(row, "adverse_recent_velocity") else "WILDCARD",
+            ),
+            (
+                "adverse_per_minute_last10",
+                self._range_uses(row, "adverse_per_minute_last10"),
+                self._value_in_optional_range(features.adverse_per_minute_last10, row.adverse_per_minute_last10_min, row.adverse_per_minute_last10_max),
+                "RANGE" if self._range_uses(row, "adverse_per_minute_last10") else "WILDCARD",
             ),
             (
                 "adverse_points_session_high",
@@ -1430,6 +1513,9 @@ class EmpiricalEntryPermission:
         if self.first_entry_max_lots < 1:
             raise ValueError("first_entry_max_lots must be >= 1")
 
+        self.shadow_filters = dict(self.cfg.get("shadow_filters") or {})
+        self._validate_shadow_filters()
+
         self.expiry_day_awareness_enabled = bool(self.cfg["expiry_day_awareness_enabled"])
         self.expiry_day_type = _norm(self.cfg["expiry_day_type"])
         if self.expiry_day_type not in {"NON_EXPIRY", "EXPIRY", "UNKNOWN"}:
@@ -1463,6 +1549,10 @@ class EmpiricalEntryPermission:
                     "entry_atr_slope_max",
                     "entry_ema_gap_signed_min",
                     "entry_ema_gap_signed_max",
+                    "momentum_delta_last3_min",
+                    "momentum_delta_last3_max",
+                    "ema_gap_slope_points_min",
+                    "ema_gap_slope_points_max",
                     "seconds_since_last_entry_min",
                     "seconds_since_last_entry_max",
                     "entry_time_min",
@@ -1495,6 +1585,35 @@ class EmpiricalEntryPermission:
             if not avoid_csv_path:
                 raise ValueError("empirical_entry_permission.avoid_rules_csv_path cannot be blank when avoid_rules_enabled=True")
             self.avoid_rule_set = CsvAvoidRuleSet(csv_path=avoid_csv_path)
+            enabled_entry_rule_ids = {
+                row.rule_id
+                for row in (
+                    self.rule_set.active_rows
+                    if self.rule_set is not None
+                    else []
+                )
+            }
+            permitted_non_entry_targets = {
+                "*",
+                "ANY",
+                "BASELINE_UNCLASSIFIED",
+            }
+            incompatible_targets = [
+                {
+                    "avoid_rule_id": row.avoid_rule_id,
+                    "applies_to_entry_rule": row.applies_to_entry_rule,
+                }
+                for row in self.avoid_rule_set.active_rows
+                if row.applies_to_entry_rule
+                not in permitted_non_entry_targets
+                and row.applies_to_entry_rule not in enabled_entry_rule_ids
+            ]
+            if incompatible_targets:
+                raise ValueError(
+                    "Enabled AvoidRules reference EntryRule IDs that are not "
+                    "enabled in EntryRules.csv: "
+                    f"{incompatible_targets}"
+                )
             if self.entry_rules_mode == "CLASSIFY_ONLY":
                 reduce_rows = [
                     row.avoid_rule_id
@@ -1510,8 +1629,11 @@ class EmpiricalEntryPermission:
         self.market_features: Dict[str, Any] = {
             "entry_atr_slope": None,
             "entry_ema_gap_signed": None,
+            "momentum_delta_last3": None,
+            "ema_gap_slope_points": None,
             "entry_atr": None,
             "adverse_recent_velocity": None,
+            "adverse_per_minute_last10": None,
             "adverse_points_session_high": None,
             "adverse_points_recent_high": None,
             "side": None,
@@ -1522,6 +1644,83 @@ class EmpiricalEntryPermission:
         self.last_entry_time: Optional[datetime] = None
         self.last_entry_price: Optional[float] = None
         self._reset_rule_match_funnel()
+
+    def _validate_shadow_filters(self) -> None:
+        """Validate non-blocking research filters without loading them as rules."""
+        supported = {"momentum_lt_minus_10"}
+        unknown = sorted(set(self.shadow_filters) - supported)
+        if unknown:
+            raise ValueError(f"Unsupported empirical shadow filter(s): {unknown}")
+
+        for filter_id, raw_spec in self.shadow_filters.items():
+            if not isinstance(raw_spec, Mapping):
+                raise ValueError(f"Shadow filter {filter_id} must be a mapping")
+            if not bool(raw_spec.get("enabled", False)):
+                continue
+            if filter_id != "momentum_lt_minus_10":
+                continue
+            if str(raw_spec.get("feature", "")).strip() != "momentum_delta_last3":
+                raise ValueError(
+                    "Shadow filter momentum_lt_minus_10 must use "
+                    "feature=momentum_delta_last3"
+                )
+            if _norm(raw_spec.get("operator", "")) != "LT":
+                raise ValueError(
+                    "Shadow filter momentum_lt_minus_10 must use operator=LT"
+                )
+            threshold = _parse_float(
+                raw_spec.get("threshold"),
+                field_name="shadow_filters.momentum_lt_minus_10.threshold",
+            )
+            if not math.isclose(threshold, -10.0, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    "Shadow filter momentum_lt_minus_10 threshold must be -10.0"
+                )
+
+    def _shadow_filter_telemetry(
+        self,
+        features: EmpiricalEntryFeatures,
+    ) -> Dict[str, Any]:
+        """Return explicit, non-blocking shadow-filter observations."""
+        spec = self.shadow_filters.get("momentum_lt_minus_10") or {}
+        enabled = bool(spec.get("enabled", False))
+        threshold = float(spec.get("threshold", -10.0))
+        value = features.momentum_delta_last3
+
+        if not enabled:
+            status = "DISABLED"
+            matched = None
+        elif value is None:
+            status = "UNRESOLVED"
+            matched = None
+        else:
+            matched = bool(float(value) < threshold)
+            status = "MATCH" if matched else "NO_MATCH"
+
+        observation = {
+            "enabled": enabled,
+            "feature": "momentum_delta_last3",
+            "operator": "LT",
+            "threshold": threshold,
+            "value": value,
+            "matched": matched,
+            "status": status,
+            "effect": "OBSERVE_ONLY",
+            "blocking": False,
+        }
+        return {
+            "shadow_filters_enabled": enabled,
+            "shadow_filter_execution_effect": "OBSERVE_ONLY",
+            "shadow_filters": {
+                "MOMENTUM_LT_MINUS10": observation,
+            },
+            # Flat fields make workbook/log analysis straightforward while the
+            # nested record remains extensible for future shadow candidates.
+            "shadow_momentum_lt_minus_10": matched,
+            "shadow_momentum_lt_minus_10_value": value,
+            "shadow_momentum_lt_minus_10_threshold": threshold,
+            "shadow_momentum_lt_minus_10_status": status,
+        }
 
     @staticmethod
     def _new_funnel_rule_counter(stage_order: Tuple[str, ...]) -> Dict[str, Any]:
@@ -1645,8 +1844,11 @@ class EmpiricalEntryPermission:
         self.last_context = None
         self.market_features["entry_atr_slope"] = None
         self.market_features["entry_ema_gap_signed"] = None
+        self.market_features["momentum_delta_last3"] = None
+        self.market_features["ema_gap_slope_points"] = None
         self.market_features["entry_atr"] = None
         self.market_features["adverse_recent_velocity"] = None
+        self.market_features["adverse_per_minute_last10"] = None
         self.market_features["adverse_points_session_high"] = None
         self.market_features["adverse_points_recent_high"] = None
         self.market_features["side"] = None
@@ -1708,8 +1910,11 @@ class EmpiricalEntryPermission:
         for key in (
             "entry_atr_slope",
             "entry_ema_gap_signed",
+            "momentum_delta_last3",
+            "ema_gap_slope_points",
             "entry_atr",
             "adverse_recent_velocity",
+            "adverse_per_minute_last10",
             "adverse_points_session_high",
             "adverse_points_recent_high",
         ):
@@ -1722,8 +1927,11 @@ class EmpiricalEntryPermission:
         *,
         entry_atr_slope: Any,
         entry_ema_gap_signed: Any,
+        momentum_delta_last3: Any = None,
+        ema_gap_slope_points: Any = None,
         entry_atr: Any = None,
         adverse_recent_velocity: Any = None,
+        adverse_per_minute_last10: Any = None,
         adverse_points_session_high: Any = None,
         adverse_points_recent_high: Any = None,
         side: Any = None,
@@ -1735,8 +1943,11 @@ class EmpiricalEntryPermission:
         for key in (
             "entry_atr_slope",
             "entry_ema_gap_signed",
+            "momentum_delta_last3",
+            "ema_gap_slope_points",
             "entry_atr",
             "adverse_recent_velocity",
+            "adverse_per_minute_last10",
             "adverse_points_session_high",
             "adverse_points_recent_high",
         ):
@@ -1751,6 +1962,14 @@ class EmpiricalEntryPermission:
             entry_ema_gap_signed,
             field_name="entry_ema_gap_signed",
         )
+        parsed_momentum_delta_last3 = _parse_optional_float(
+            momentum_delta_last3,
+            field_name="momentum_delta_last3",
+        )
+        parsed_ema_gap_slope_points = _parse_optional_float(
+            ema_gap_slope_points,
+            field_name="ema_gap_slope_points",
+        )
         parsed_entry_atr = _parse_optional_float(
             entry_atr,
             field_name="entry_atr",
@@ -1758,6 +1977,10 @@ class EmpiricalEntryPermission:
         parsed_adverse_recent_velocity = _parse_optional_float(
             adverse_recent_velocity,
             field_name="adverse_recent_velocity",
+        )
+        parsed_adverse_per_minute_last10 = _parse_optional_float(
+            adverse_per_minute_last10,
+            field_name="adverse_per_minute_last10",
         )
         parsed_adverse_points_session_high = _parse_optional_float(
             adverse_points_session_high,
@@ -1770,8 +1993,11 @@ class EmpiricalEntryPermission:
 
         self.market_features["entry_atr_slope"] = parsed_atr_slope
         self.market_features["entry_ema_gap_signed"] = parsed_ema_gap_signed
+        self.market_features["momentum_delta_last3"] = parsed_momentum_delta_last3
+        self.market_features["ema_gap_slope_points"] = parsed_ema_gap_slope_points
         self.market_features["entry_atr"] = parsed_entry_atr
         self.market_features["adverse_recent_velocity"] = parsed_adverse_recent_velocity
+        self.market_features["adverse_per_minute_last10"] = parsed_adverse_per_minute_last10
         self.market_features["adverse_points_session_high"] = parsed_adverse_points_session_high
         self.market_features["adverse_points_recent_high"] = parsed_adverse_points_recent_high
         if side is not None and str(side).strip():
@@ -1845,12 +2071,15 @@ class EmpiricalEntryPermission:
         return EmpiricalEntryFeatures(
             entry_atr_slope=None if atr_slope is None else float(atr_slope),
             entry_ema_gap_signed=None if ema_gap_signed is None else float(ema_gap_signed),
+            momentum_delta_last3=self.market_features.get("momentum_delta_last3"),
+            ema_gap_slope_points=self.market_features.get("ema_gap_slope_points"),
             seconds_since_last_entry=seconds_since_last_entry,
             entry_atr=self.market_features.get("entry_atr"),
             is_first_entry=is_first_entry,
             is_expiry_day=self._is_expiry_day(),
             entry_time_seconds=entry_time_seconds,
             adverse_recent_velocity=self.market_features.get("adverse_recent_velocity"),
+            adverse_per_minute_last10=self.market_features.get("adverse_per_minute_last10"),
             adverse_points_session_high=self.market_features.get("adverse_points_session_high"),
             adverse_points_recent_high=self.market_features.get("adverse_points_recent_high"),
             side=self.market_features.get("side"),
@@ -1924,8 +2153,11 @@ class EmpiricalEntryPermission:
             "entry_time_seconds": entry_time_seconds,
             "entry_atr_slope": self.market_features.get("entry_atr_slope"),
             "entry_ema_gap_signed": self.market_features.get("entry_ema_gap_signed"),
+            "momentum_delta_last3": self.market_features.get("momentum_delta_last3"),
+            "ema_gap_slope_points": self.market_features.get("ema_gap_slope_points"),
             "entry_atr": self.market_features.get("entry_atr"),
             "adverse_recent_velocity": self.market_features.get("adverse_recent_velocity"),
+            "adverse_per_minute_last10": self.market_features.get("adverse_per_minute_last10"),
             "adverse_points_session_high": self.market_features.get("adverse_points_session_high"),
             "adverse_points_recent_high": self.market_features.get("adverse_points_recent_high"),
             "side": self.market_features.get("side"),
@@ -2064,8 +2296,11 @@ class EmpiricalEntryPermission:
                     "first_entry_ignore_time_space": bool(self.first_entry_ignore_time_space),
                     "entry_atr_slope": self.market_features.get("entry_atr_slope"),
                     "entry_ema_gap_signed": self.market_features.get("entry_ema_gap_signed"),
+                    "momentum_delta_last3": self.market_features.get("momentum_delta_last3"),
+                    "ema_gap_slope_points": self.market_features.get("ema_gap_slope_points"),
                     "entry_atr": self.market_features.get("entry_atr"),
                     "adverse_recent_velocity": self.market_features.get("adverse_recent_velocity"),
+                    "adverse_per_minute_last10": self.market_features.get("adverse_per_minute_last10"),
                     "adverse_points_session_high": self.market_features.get("adverse_points_session_high"),
                     "adverse_points_recent_high": self.market_features.get("adverse_points_recent_high"),
                     "side": self.market_features.get("side"),
@@ -2107,8 +2342,11 @@ class EmpiricalEntryPermission:
                     "market_features_updated": self._market_features_updated,
                     "entry_atr_slope": self.market_features.get("entry_atr_slope"),
                     "entry_ema_gap_signed": self.market_features.get("entry_ema_gap_signed"),
+                    "momentum_delta_last3": self.market_features.get("momentum_delta_last3"),
+                    "ema_gap_slope_points": self.market_features.get("ema_gap_slope_points"),
                     "entry_atr": self.market_features.get("entry_atr"),
                     "adverse_recent_velocity": self.market_features.get("adverse_recent_velocity"),
+                    "adverse_per_minute_last10": self.market_features.get("adverse_per_minute_last10"),
                     "adverse_points_session_high": self.market_features.get("adverse_points_session_high"),
                     "adverse_points_recent_high": self.market_features.get("adverse_points_recent_high"),
                     "side": self.market_features.get("side"),
@@ -2152,8 +2390,11 @@ class EmpiricalEntryPermission:
             "entry_time_seconds": features.entry_time_seconds,
             "entry_atr_slope": features.entry_atr_slope,
             "entry_ema_gap_signed": features.entry_ema_gap_signed,
+            "momentum_delta_last3": features.momentum_delta_last3,
+            "ema_gap_slope_points": features.ema_gap_slope_points,
             "entry_atr": features.entry_atr,
             "adverse_recent_velocity": features.adverse_recent_velocity,
+            "adverse_per_minute_last10": features.adverse_per_minute_last10,
             "adverse_points_session_high": features.adverse_points_session_high,
             "adverse_points_recent_high": features.adverse_points_recent_high,
             "side": features.side,
@@ -2163,6 +2404,7 @@ class EmpiricalEntryPermission:
             "rule_match_funnel": rule_match_funnel,
             "classification_unresolved": bool(strict_failure),
             "telemetry_warnings": [] if strict_failure is None else [strict_failure],
+            **self._shadow_filter_telemetry(features),
         }
 
         matched_rule_id = matched.rule_id if matched is not None else None

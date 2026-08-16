@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import pytz
 
@@ -60,6 +61,56 @@ class DataSimulatorIngestionTests(unittest.TestCase):
 
         self.assertEqual(normalized, 231.50)
         self.assertEqual(round(normalized * 100), 23150)
+
+    def test_tick_capture_failure_is_nonfatal_and_recorded(self) -> None:
+        adapter = object.__new__(BrokerAdapter)
+        adapter._initialize_tick_capture_state()
+        adapter.tick_logging_enabled = True
+        adapter.tick_writer = Mock()
+        adapter.tick_writer.writerow.side_effect = OSError("disk full")
+
+        adapter._log_tick_to_csv(
+            {
+                "exchange_timestamp": "2026-08-07 09:15:00+05:30",
+                "raw_price": 23150,
+                "raw_volume": 100,
+            },
+            "NIFTY11AUG2624400CE",
+        )
+
+        status = adapter.get_tick_capture_status()
+        self.assertFalse(status["complete"])
+        self.assertEqual(status["attempted"], 1)
+        self.assertEqual(status["written"], 0)
+        self.assertEqual(status["failures"], 1)
+        self.assertIn("disk full", status["last_error"])
+
+    def test_broker_tick_log_displays_normalized_rupees(self) -> None:
+        adapter = object.__new__(BrokerAdapter)
+        adapter._connection_subscribed = True
+        adapter.connection_generation = 1
+        adapter.no_tick_count = 0
+        adapter.stale_warning_sent = False
+        adapter.feed_frozen_warning_sent = False
+        adapter._broker_tick_count = 0
+        adapter.on_tick_callback = Mock()
+        adapter._log_tick_to_csv = Mock()
+
+        with patch.object(broker_adapter_module.logger, "info") as log_info:
+            adapter._handle_websocket_tick(
+                {
+                    "exchange_timestamp": "2026-08-07 09:15:00+05:30",
+                    "raw_price": 23150,
+                    "raw_volume": 100,
+                },
+                "NIFTY11AUG2624400CE",
+            )
+
+        messages = "\n".join(
+            str(call.args[0]) for call in log_info.call_args_list
+        )
+        self.assertIn("price: ₹231.50", messages)
+        self.assertNotIn("price: ₹23150", messages)
 
     def test_recorded_csv_round_trip_is_canonical_rupees(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

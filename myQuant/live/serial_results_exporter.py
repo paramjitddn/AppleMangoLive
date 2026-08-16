@@ -18,10 +18,14 @@ import pandas as pd
 
 from datetime import datetime
 
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 import logging
 from myQuant.utils.config_helper import calculate_config_hash
+from myQuant.live.rules_sheet import (
+    append_rules_worksheet,
+    capture_enabled_rules,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +63,7 @@ def export_serial_results(
 
     dialog_text: str,
     event_time: datetime,
+    rules_snapshot: Optional[Dict[str, Any]] = None,
 
 ) -> str:
 
@@ -134,6 +139,11 @@ def export_serial_results(
         raise ValueError("Could not get active worksheet from new workbook.")
 
     ws.title = "Serial Simulation"
+    run_rules_snapshot = (
+        dict(rules_snapshot)
+        if rules_snapshot is not None
+        else capture_enabled_rules(config)
+    )
 
     # Create styles
 
@@ -516,6 +526,8 @@ def export_serial_results(
 
     # Save main results sheet
 
+    append_rules_worksheet(wb, run_rules_snapshot)
+
     wb.save(output_path)
 
     # ========== ADD CONFIG SHEET (WORKSHEET 2) ==========
@@ -574,7 +586,7 @@ def export_serial_results(
 
         logger.info("✅ Config sheet font: 22pt bold for better readability")
 
-        logger.info("✅ Serial simulation now has Results + Config sheets")
+        logger.info("✅ Serial simulation now has Results + Rules + Config sheets")
 
     except Exception as e:
 

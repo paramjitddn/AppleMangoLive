@@ -41,6 +41,7 @@ from myQuant.utils.time_utils import apply_buffer_to_time
 logger = logging.getLogger(__name__)
 
 CHECKPOINT_SCHEMA_VERSION = 3
+CHECKPOINT_ENABLED_RUN_PROFILES = frozenset({"STREAM_LIVE", "STREAM_PAPER"})
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,12 @@ class Position:
     cts_current_leg_index: int = 0
     cts_leg_start_time: Optional[datetime] = field(default=None)
     cts_leg_expiry_time: Optional[datetime] = field(default=None)
+
+    # Entry-time context and durable state for selective pre-CTS failure
+    # management.  Values are JSON-safe so the policy survives checkpoints.
+    early_failure_context: Dict[str, Any] = field(default_factory=dict)
+    early_failure_stage: int = 0
+    early_failure_reduce_applied: bool = False
 
     trailing_enabled: bool = False
     trailing_activation_points: float = 0.0
@@ -379,6 +386,17 @@ class PositionManager:
             # Load max lots cap (optional)
             self.max_lots_enabled = self.config_accessor.get_risk_param("max_lots_enabled")
             self.max_lots = self.config_accessor.get_risk_param("max_lots")
+
+            # This is a central sizing safeguard, not an entry-rule setting.
+            # It applies to the first position opened on each trading date,
+            # including entries that arrive with a permission-layer override.
+            self.first_trade_lots = int(
+                self.config_accessor.get_risk_param("first_trade_lots", 6)
+            )
+            if self.first_trade_lots < 6:
+                raise ValueError(
+                    f"risk.first_trade_lots must be >= 6, got {self.first_trade_lots}"
+                )
             
             # Max Lots Cap on Loss (new feature - conditional capping based on negative PnL)
             self.max_lots_cap_on_loss_enabled = self.config_accessor.get_risk_param("max_lots_cap_on_loss_enabled")
@@ -605,8 +623,11 @@ class PositionManager:
         return cls._require_aware(datetime.fromisoformat(value), field_name)
 
     def _save_checkpoint(self, checkpoint_time: datetime) -> None:
-        """Persist STREAM_LIVE state at one explicit engine instant."""
-        if self.shadow_mode or self.config["run_profile"] != "STREAM_LIVE":
+        """Persist state for a restart-safe streaming session."""
+        if (
+            self.shadow_mode
+            or self.config["run_profile"] not in CHECKPOINT_ENABLED_RUN_PROFILES
+        ):
             return
         checkpoint_time = self._require_aware(
             checkpoint_time,
@@ -657,8 +678,11 @@ class PositionManager:
             raise
 
     def initialize_recovery(self, now: datetime) -> RecoveryOutcome:
-        """Initialize STREAM_LIVE recovery from one explicit engine instant."""
-        if self.shadow_mode or self.config["run_profile"] != "STREAM_LIVE":
+        """Initialize recovery for a restart-safe streaming session."""
+        if (
+            self.shadow_mode
+            or self.config["run_profile"] not in CHECKPOINT_ENABLED_RUN_PROFILES
+        ):
             self.recovery_outcome = RecoveryOutcome()
             return self.recovery_outcome
         now = self._require_aware(now, "recovery_now")
@@ -674,6 +698,13 @@ class PositionManager:
         try:
             with open(path, 'r', encoding='utf-8') as checkpoint_file:
                 state = json.load(checkpoint_file)
+
+            stale_empty_recovery = self._ignore_stale_empty_checkpoint(
+                state,
+                now,
+            )
+            if stale_empty_recovery is not None:
+                return stale_empty_recovery
 
             if state.get('schema_version') != CHECKPOINT_SCHEMA_VERSION:
                 logger.critical(
@@ -789,6 +820,63 @@ class PositionManager:
                 reason="CHECKPOINT_LOAD_FAILED",
             )
 
+    def _ignore_stale_empty_checkpoint(
+        self,
+        state: Any,
+        now: datetime,
+    ) -> Optional[RecoveryOutcome]:
+        """Ignore an old checkpoint only when it proves there is no position.
+
+        Intraday sessions must not inherit an empty checkpoint from another
+        run profile or an earlier trading date.  This check intentionally runs
+        before schema validation so an unrelated empty checkpoint cannot pause
+        a fresh session.  Any checkpoint with positions, a missing/invalid
+        timestamp, or a current-profile/current-date timestamp continues
+        through strict validation and operator review as before.
+        """
+        if not isinstance(state, dict) or state.get("positions") != {}:
+            return None
+
+        checkpoint_profile = state.get("run_profile")
+        current_profile = self.config["run_profile"]
+        if checkpoint_profile != current_profile:
+            logger.warning(
+                "Ignoring empty checkpoint from run profile %r; "
+                "current run profile is %r",
+                checkpoint_profile,
+                current_profile,
+            )
+            return RecoveryOutcome()
+
+        raw_timestamp = state.get("timestamp")
+        if not isinstance(raw_timestamp, str):
+            return None
+        try:
+            parsed_timestamp = datetime.fromisoformat(raw_timestamp)
+        except ValueError:
+            return None
+
+        if parsed_timestamp.tzinfo is None:
+            # Legacy checkpoints may contain a naive local timestamp.  Its
+            # date is still sufficient for deciding whether an empty file is
+            # stale; it is not returned as a recovery timestamp.
+            checkpoint_date = parsed_timestamp.date()
+            checkpoint_time = None
+        else:
+            checkpoint_date = trading_date(parsed_timestamp)
+            checkpoint_time = parsed_timestamp
+
+        if checkpoint_date == trading_date(now):
+            return None
+
+        logger.warning(
+            "Ignoring stale empty checkpoint from trading date %s; "
+            "current trading date is %s",
+            checkpoint_date,
+            trading_date(now),
+        )
+        return RecoveryOutcome(checkpoint_time=checkpoint_time)
+
     def _ensure_timezone(self, dt: datetime) -> datetime:
         """Compatibility name for strict aware-datetime validation."""
         return self._require_aware(dt, "event_time")
@@ -877,6 +965,28 @@ class PositionManager:
             lots = self.max_lots_on_loss
         return int(lots)
 
+    def _apply_first_trade_lot_cap(
+        self,
+        lots: int,
+        timestamp: datetime,
+        entry_price: float,
+    ) -> int:
+        """Limit the first entry of the trading date to the default lot cap."""
+        if self.entries_opened_on(timestamp) != 0:
+            return int(lots)
+
+        capped_lots = min(int(lots), self.first_trade_lots)
+        if capped_lots < int(lots):
+            logger.info(
+                "[FIRST TRADE LOT CAP] Position sizing reduced: "
+                "%s lots -> %s lots (cap=%s, price=%.2f)",
+                lots,
+                capped_lots,
+                self.first_trade_lots,
+                entry_price,
+            )
+        return capped_lots
+
     def _derive_position_size(
         self,
         entry_price: float,
@@ -958,7 +1068,8 @@ class PositionManager:
                       order_type: OrderType = OrderType.MARKET,
                       base_sl_points_override: Optional[float] = None,
                       lots_override: Optional[int] = None,
-                      entry_decision_id: Optional[str] = None) -> Optional[str]:
+                      entry_decision_id: Optional[str] = None,
+                      early_failure_context: Optional[Dict[str, Any]] = None) -> Optional[str]:
         """
         Open a new long position.
         
@@ -1033,6 +1144,12 @@ class PositionManager:
                     lots,
                 )
 
+            lots = self._apply_first_trade_lot_cap(
+                lots,
+                timestamp,
+                actual_entry_price,
+            )
+
             quantity = int(lots) * int(lot_size) if int(lot_size) > 0 else int(lots)
 
             if lots <= 0 or quantity <= 0:
@@ -1043,6 +1160,13 @@ class PositionManager:
                 actual_entry_price, stop_loss_price if stop_loss_price is not None else 0.0)
             
             lot_size = lot_size_calc # ensure lot_size is consistent
+
+            lots = self._apply_first_trade_lot_cap(
+                lots,
+                timestamp,
+                actual_entry_price,
+            )
+            quantity = int(lots) * int(lot_size) if int(lot_size) > 0 else int(lots)
 
             if lots <= 0 or quantity <= 0:
                 logger.warning("Cannot open position: invalid lot size calculated")
@@ -1093,7 +1217,8 @@ class PositionManager:
             entry_cost_allocated=0.0,
             original_reserved_capital=required_capital,
             cascading_cts_enabled=self.cascading_cts_enabled,
-            cts_timers_seconds=self.cts_timers_seconds
+            cts_timers_seconds=self.cts_timers_seconds,
+            early_failure_context=dict(early_failure_context or {}),
         )
         # EQUITY ACCOUNTING FIX:
         # Do NOT deduct capital on entry. Capital represents "Account Value" (Equity).
@@ -1280,11 +1405,39 @@ class PositionManager:
                 'exit_price': exit_price,
                 'entry_price': position.entry_price,  # MFP: HWM anchor
                 'quantity': quantity_to_close,
+                'quantity_before': quantity_before_close,
+                'quantity_after': quantity_after_close,
+                'remaining_qty': quantity_after_close,
+                'is_final_exit': quantity_after_close <= 0,
+                'is_partial_exit': quantity_after_close > 0,
                 'pnl': net_pnl,
                 'timestamp': timestamp
             }
             self.strategy_callback(exit_info)
         
+        return True
+
+    def update_early_failure_state(
+        self,
+        position_id: str,
+        *,
+        stage: Optional[int] = None,
+        reduce_applied: Optional[bool] = None,
+        checkpoint_time: Optional[datetime] = None,
+    ) -> bool:
+        """Persist the durable state of the pre-CTS failure policy."""
+        position = self.positions.get(position_id)
+        if position is None:
+            return False
+        if stage is not None:
+            position.early_failure_stage = max(
+                int(position.early_failure_stage),
+                int(stage),
+            )
+        if reduce_applied is not None:
+            position.early_failure_reduce_applied = bool(reduce_applied)
+        if checkpoint_time is not None:
+            self._save_checkpoint(checkpoint_time)
         return True
 
     def close_position_full(self, position_id: str, exit_price: float,

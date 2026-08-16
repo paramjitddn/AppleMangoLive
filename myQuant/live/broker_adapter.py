@@ -154,6 +154,7 @@ class BrokerAdapter:
         self.feed_frozen_warning_sent = False
         self.no_tick_count = 0
         self._broker_tick_count = 0
+        self._initialize_tick_capture_state()
         
         # Initialize tick CSV log for this session (performance-optimized)
         self._init_tick_logging(config, runtime_start)
@@ -176,6 +177,8 @@ class BrokerAdapter:
 
     def _init_tick_logging(self, config, runtime_start: datetime):
         """Initialize session-specific CSV tick logging for LIVE data only (no redundancy with historical files)"""
+        if not hasattr(self, "tick_capture_complete"):
+            self._initialize_tick_capture_state()
         try:
             TICK_LOG_DIR.mkdir(parents=True, exist_ok=True)
             # Generate session-based filename with symbol and session end time
@@ -189,6 +192,7 @@ class BrokerAdapter:
             
             # Open file with buffered I/O for performance
             tick_log_path = TICK_LOG_DIR / fname
+            self.tick_capture_path = tick_log_path
             self.tick_file = tick_log_path.open("w", newline="", encoding="utf-8", buffering=8192)
             self.tick_writer = csv.writer(self.tick_file)
             
@@ -211,6 +215,46 @@ class BrokerAdapter:
             self.tick_logging_enabled = False
             self.tick_file = None
             self.tick_writer = None
+            self._record_tick_capture_failure("initialization", e)
+
+    def _initialize_tick_capture_state(self) -> None:
+        """Set the durable capture-health state used by finalization."""
+        self.tick_capture_path: Optional[Path] = None
+        self.tick_capture_complete = True
+        self.tick_capture_attempted = 0
+        self.tick_capture_written = 0
+        self.tick_capture_failures = 0
+        self.tick_capture_first_error: Optional[str] = None
+        self.tick_capture_last_error: Optional[str] = None
+
+    def _record_tick_capture_failure(self, stage: str, exc: Exception) -> None:
+        """Mark capture incomplete and repeatedly surface the non-fatal failure."""
+        message = f"{stage}: {type(exc).__name__}: {exc}"
+        self.tick_capture_complete = False
+        self.tick_capture_failures += 1
+        self.tick_capture_first_error = self.tick_capture_first_error or message
+        self.tick_capture_last_error = message
+        failure_count = self.tick_capture_failures
+        if failure_count <= 3 or failure_count in {10, 100} or failure_count % 1000 == 0:
+            logger.error(
+                "[TICK CAPTURE] INCOMPLETE | stage=%s | failures=%d | "
+                "error=%s | streaming continues but finalization will fail",
+                stage,
+                failure_count,
+                message,
+            )
+
+    def get_tick_capture_status(self) -> Dict[str, Any]:
+        """Return a machine-readable capture outcome after stream shutdown."""
+        return {
+            "complete": bool(self.tick_capture_complete),
+            "path": str(self.tick_capture_path) if self.tick_capture_path else None,
+            "attempted": int(self.tick_capture_attempted),
+            "written": int(self.tick_capture_written),
+            "failures": int(self.tick_capture_failures),
+            "first_error": self.tick_capture_first_error,
+            "last_error": self.tick_capture_last_error,
+        }
 
     @staticmethod
     def normalize_broker_price(raw_price: Any) -> float:
@@ -566,9 +610,15 @@ class BrokerAdapter:
             
             # Log outside of measurement to avoid polluting metrics
             if should_log:
+                try:
+                    display_price = (
+                        f"₹{self.normalize_broker_price(tick.get('raw_price')):.2f}"
+                    )
+                except Exception:
+                    display_price = "INVALID"
                 logger.info(
                     f"🌐 [BROKER] WebSocket tick #{self._broker_tick_count} received, "
-                    f"price: ₹{tick.get('raw_price', tick.get('price', 'N/A'))}"
+                    f"price: {display_price}"
                 )
             
             # Phase 1.5: Measure CSV logging
@@ -630,24 +680,28 @@ class BrokerAdapter:
                 _pre_convergence_instrumentor.end_broker_tick() # type: ignore
 
     def _log_tick_to_csv(self, tick, symbol):
-        """Log tick to CSV with minimal performance impact (buffered I/O)"""
-        if self.tick_logging_enabled and self.tick_writer:
-            try:
-                # Extract essential tick data efficiently
-                timestamp = tick.get('exchange_timestamp')
-                if timestamp is None:
-                    raise ValueError("Raw broker tick is missing exchange_timestamp")
-                price = self.normalize_broker_price(tick.get('raw_price'))
-                volume = tick.get('raw_volume')
-                
-                # Write canonical rupee price (buffered, non-blocking).
-                self.tick_writer.writerow([timestamp, price, volume])
-                
-            except Exception as e:
-                # Fail silently to avoid affecting trading performance
-                if not hasattr(self, '_tick_log_error_logged'):
-                    logger.warning(f"Tick logging error (will not repeat): {e}")
-                    self._tick_log_error_logged = True
+        """Attempt capture without ever interrupting broker tick delivery."""
+        if not hasattr(self, "tick_capture_complete"):
+            self._initialize_tick_capture_state()
+        self.tick_capture_attempted += 1
+        if not self.tick_logging_enabled or self.tick_writer is None:
+            self._record_tick_capture_failure(
+                "write",
+                RuntimeError("tick CSV writer is unavailable"),
+            )
+            return
+        try:
+            timestamp = tick.get('exchange_timestamp')
+            if timestamp is None:
+                raise ValueError("Raw broker tick is missing exchange_timestamp")
+            price = self.normalize_broker_price(tick.get('raw_price'))
+            volume = tick.get('raw_volume')
+
+            # Write canonical rupee price (buffered, non-blocking).
+            self.tick_writer.writerow([timestamp, price, volume])
+            self.tick_capture_written += 1
+        except Exception as e:
+            self._record_tick_capture_failure("write", e)
 
     def _close_tick_logging(self):
         """Close tick logging file and save session data"""
@@ -656,10 +710,11 @@ class BrokerAdapter:
                 self.tick_file.flush()  # EXPLICIT FLUSH to ensure buffer is written
                 self.tick_file.close()
                 self.tick_file = None
+                self.tick_writer = None
                 self.tick_logging_enabled = False
                 logger.info("📊 Tick log saved and session ended")
             except Exception as e:
-                logger.warning(f"Error closing tick log file: {e}")
+                self._record_tick_capture_failure("close", e)
     
     def stop_session(self, reason: str):
         """Stop trading session with reason and clean shutdown

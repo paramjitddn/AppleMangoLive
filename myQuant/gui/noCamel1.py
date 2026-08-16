@@ -762,10 +762,11 @@ class UnifiedTradingGUI(tk.Tk):
         # Serial Simulation variables (multiple CSV files)
         self.ft_serial_enabled = tk.BooleanVar(value=False)
         self.ft_serial_folder = tk.StringVar(value="")
-        self.ft_serial_max_files = tk.StringVar(value="10")
+        self.ft_serial_max_files = tk.StringVar(value="30")
         self.ft_serial_phase_name = tk.StringVar(value="Serial Simulation")
         self.ft_serial_filename = tk.StringVar(value="")
-        self.ft_serial_attach_logs = tk.BooleanVar(value= True)  # Set to False by default for performance
+        # Development invariant: Excel serial runs always retain evidence logs.
+        self.ft_serial_attach_logs = tk.BooleanVar(value=True)
                 # CSV‑only mode (skip Excel, produce only consolidated CSV)
         self.ft_serial_csv_only = tk.BooleanVar(value=False)
         
@@ -4504,8 +4505,13 @@ class UnifiedTradingGUI(tk.Tk):
     def _set_session_control_state(self) -> None:
         """Keep start/exit controls aligned with the one active session."""
         trader = getattr(self, "active_trader", None)
-        is_active = trader is not None
-        profile = trader.config["run_profile"] if is_active else None
+        serial_active = bool(getattr(self, "_serial_simulation_active", False))
+        is_active = trader is not None or serial_active
+        profile = (
+            trader.config["run_profile"]
+            if trader is not None
+            else RunProfile.FILE_PAPER.value if serial_active else None
+        )
         paper_profiles = {
             RunProfile.FILE_PAPER.value,
             RunProfile.STREAM_PAPER.value,
@@ -4537,6 +4543,23 @@ class UnifiedTradingGUI(tk.Tk):
             )
 
     def _on_paper_exit(self) -> None:
+        if getattr(self, "_serial_simulation_active", False):
+            if not messagebox.askyesno(
+                "Confirm Paper Exit",
+                "Stop the serial simulation after the current file completes?",
+                icon="warning",
+            ):
+                return
+            self._serial_stop_event.set()
+            self._update_ft_status(
+                connection="Disconnecting...",
+                trading="Stopping after current file...",
+            )
+            self._update_ft_result_box(
+                "Manual Paper Session Exit requested; finishing the current file.\n",
+                "live",
+            )
+            return
         self._request_active_session_exit(
             expected_profiles={
                 RunProfile.FILE_PAPER.value,
@@ -6302,7 +6325,10 @@ class UnifiedTradingGUI(tk.Tk):
 
     def ftrunforwardtest(self):
         """Run forward test with current configuration using frozen config"""
-        if getattr(self, "active_trader", None) is not None:
+        if (
+            getattr(self, "active_trader", None) is not None
+            or getattr(self, "_serial_simulation_active", False)
+        ):
             messagebox.showerror(
                 "Session Already Active",
                 "A trading session is already active or stopping. "
@@ -6600,6 +6626,10 @@ class UnifiedTradingGUI(tk.Tk):
         custom_filename = self.ft_serial_filename.get().strip() if self.ft_serial_filename.get().strip() else None
         logger.info(f"Custom filename: {custom_filename if custom_filename else 'Auto-generated'}")
 
+        import threading
+        self._serial_stop_event = threading.Event()
+        self._serial_simulation_active = True
+
         def run_simulation():
             """Run simulation in background thread."""
             try:
@@ -6618,16 +6648,32 @@ class UnifiedTradingGUI(tk.Tk):
             output_dir=r"C:\Users\user\Desktop\BotResults\SerialSimulation",
             trader_output_dir=r"C:\Users\user\Desktop\BotResults\results\Forward Test\data\Analysis",
             csv_only=self.ft_serial_csv_only.get(),
-            attach_logs=self.ft_serial_attach_logs.get(),
-            custom_filename=custom_filename
+            attach_logs=True,
+            custom_filename=custom_filename,
+            stop_event=self._serial_stop_event,
         )
             except Exception as e:
                 logger.exception(f"Serial simulation failed: {e}")
+            finally:
+                self.after(0, self._on_serial_simulation_finished)
 
         # Run in background thread
-        import threading
         sim_thread = threading.Thread(target=run_simulation, daemon=True)
+        self.active_thread = sim_thread
+        self._set_session_control_state()
         sim_thread.start()
+
+    def _on_serial_simulation_finished(self) -> None:
+        """Release the Paper controls when the selected serial run ends."""
+        if not getattr(self, "_serial_simulation_active", False):
+            return
+        self._serial_simulation_active = False
+        self.active_thread = None
+        self._update_ft_status(
+            connection="Disconnected",
+            trading="Stopped",
+        )
+        self._set_session_control_state()
     
     def _update_ft_result_box(self, message, tab="live"):
         """Thread-safe update of forward test result boxes"""

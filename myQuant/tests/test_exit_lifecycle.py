@@ -1,5 +1,5 @@
 from collections import defaultdict
-from datetime import datetime, time
+from datetime import date, datetime, time
 import queue
 import threading
 from types import SimpleNamespace
@@ -8,7 +8,9 @@ from unittest.mock import Mock
 
 import pytz
 
+from myQuant.core.events import EntryDecision
 from myQuant.core.liveStrategy import ModularIntradayStrategy
+from myQuant.core.position_manager import Position, PositionManager
 from myQuant.live.server_runner import UnifiedForwardTestRunner
 from myQuant.live.trader import LiveTrader, OperatorEngineEvent
 from myQuant.utils.clock import configure_market_timezone
@@ -61,6 +63,66 @@ class ExitLifecycleTests(unittest.TestCase):
             "Session end buffer reached",
         )
 
+    def test_tp1_ratchet_moves_remaining_risk_to_breakeven(self) -> None:
+        manager = PositionManager.__new__(PositionManager)
+        manager.asl_ratchet_enabled = True
+        manager.asl_tp1_risk_reduction_pct = 100.0
+        manager.asl_tp2_breakeven_buffer = 0.5
+        manager.positions = {}
+
+        position = Position(
+            position_id="tp1-ratchet-test",
+            symbol="TEST",
+            entry_time=aware_at(10, 0),
+            entry_price=100.0,
+            initial_quantity=10,
+            current_quantity=5,
+            lot_size=1,
+            tick_size=0.05,
+            stop_loss_price=88.0,
+            tp_levels=[102.0, 105.0],
+            tp_percentages=[0.5, 0.5],
+            tp_executed=[False, False],
+        )
+
+        manager._commit_take_profit_state(
+            position=position,
+            tp_index=0,
+            timestamp=aware_at(10, 1),
+            exit_quantity=5,
+            quantity_before_close=10,
+            checkpoint_time=aware_at(10, 1),
+        )
+
+        self.assertTrue(position.tp_executed[0])
+        self.assertEqual(position.stop_loss_price, 100.0)
+
+    def test_cts1_density_reduces_next_authorized_entry_size(self) -> None:
+        strategy = ModularIntradayStrategy.__new__(ModularIntradayStrategy)
+        strategy.bsl_precursor_sizing_enabled = True
+        strategy.current_bsl_size_keep_pct = 50.0
+        strategy.current_bsl_intervention_level = 1
+        strategy.current_bsl_trigger_reason = "CTS1_DENSITY_WARNING"
+        decision = EntryDecision(
+            allowed=True,
+            lots=6,
+            bsl_points=12.0,
+            state="STANDARD",
+            reason="ENTRY_ALLOWED",
+            telemetry={"entry_decision_id": "size-down-test"},
+            size_scalar=1.0,
+        )
+
+        reduced = strategy._apply_bsl_precursor_sizing_to_decision(decision)
+
+        self.assertEqual(reduced.lots, 3)
+        self.assertEqual(reduced.state, "SIZE_DOWN")
+        self.assertEqual(reduced.size_scalar, 0.5)
+        self.assertEqual(
+            reduced.telemetry["bsl_precursor_trigger_reason"],
+            "CTS1_DENSITY_WARNING",
+        )
+
     def test_strategy_rejects_entry_at_exact_cutoff(self) -> None:
         strategy = SimpleNamespace(
             entry_pause_reason=None,
@@ -100,6 +162,39 @@ class ExitLifecycleTests(unittest.TestCase):
             "At or after buffer end",
             strategy.perf_logger.entry_blocked.call_args.args[0],
         )
+
+    def test_session_end_skips_regime_persistence_when_disabled(self) -> None:
+        strategy = ModularIntradayStrategy.__new__(ModularIntradayStrategy)
+        strategy.log_entry_funnel = Mock()
+        strategy.regime_enabled = False
+        strategy.position_entry_decision_id = "decision-1"
+        strategy.vr_tracker = Mock()
+        strategy.regime_storage = Mock()
+
+        strategy.on_session_end(aware_at(15, 10))
+
+        self.assertIsNone(strategy.position_entry_decision_id)
+        strategy.vr_tracker.save_for_next_session.assert_not_called()
+        strategy.regime_storage.save_session_data.assert_not_called()
+
+    def test_session_end_propagates_regime_persistence_failure(self) -> None:
+        strategy = ModularIntradayStrategy.__new__(ModularIntradayStrategy)
+        strategy.log_entry_funnel = Mock()
+        strategy.regime_enabled = True
+        strategy.position_entry_decision_id = None
+        strategy.session_date = date(2026, 8, 7)
+        strategy.vr_use_previous_session = False
+        strategy.current_regime = "TRENDING"
+        strategy.vr_tracker = SimpleNamespace(
+            save_for_next_session=Mock(return_value=[1.0, 2.0]),
+            calculate_vr=Mock(return_value=1.5),
+        )
+        strategy.regime_storage = SimpleNamespace(
+            save_session_data=Mock(side_effect=OSError("storage unavailable"))
+        )
+
+        with self.assertRaisesRegex(OSError, "storage unavailable"):
+            strategy.on_session_end(aware_at(15, 10))
 
     def test_shutdown_waits_for_trusted_price_then_stops(self) -> None:
         trader = LiveTrader.__new__(LiveTrader)
@@ -179,6 +274,87 @@ class ExitLifecycleTests(unittest.TestCase):
             "C:/results/session.xlsx",
         )
         self.assertTrue(trader.wait_until_stopped(timeout=0))
+
+    def test_finalization_records_strategy_session_end_failure(self) -> None:
+        trader = LiveTrader.__new__(LiveTrader)
+        end_time = aware_at(15, 10)
+        trader._finalization_started = False
+        trader.is_running = True
+        trader.last_processed_time = end_time
+        trader._last_runtime_now = None
+        trader._shutdown_trigger_time = end_time
+        trader._run_start_time = aware_at(9, 1)
+        trader._shutdown_reason = "Session End"
+        trader.active_position_id = None
+        trader.source = SimpleNamespace(disconnect=Mock())
+        trader.strategy = SimpleNamespace(
+            on_session_end=Mock(side_effect=OSError("regime storage unavailable")),
+            log_entry_source_audit=Mock(),
+        )
+        trader.finalization_errors = []
+        trader.results_exporter = FakeExporter()
+        trader.skip_excel_export = False
+        trader.last_export_path = None
+        trader._shutdown_complete = threading.Event()
+        trader.flush_entry_telemetry = Mock()
+        trader._generate_performance_report = Mock()
+        trader._log_export_trade_summary = Mock()
+
+        trader._finalize_session()
+
+        self.assertIn(
+            "strategy_session_end: regime storage unavailable",
+            trader.finalization_errors,
+        )
+
+    def test_finalization_records_incomplete_tick_capture(self) -> None:
+        trader = LiveTrader.__new__(LiveTrader)
+        end_time = aware_at(15, 10)
+        trader._finalization_started = False
+        trader.is_running = True
+        trader.last_processed_time = end_time
+        trader._last_runtime_now = None
+        trader._shutdown_trigger_time = end_time
+        trader._run_start_time = aware_at(9, 1)
+        trader._shutdown_reason = "Session End"
+        trader.active_position_id = None
+        trader.source = SimpleNamespace(
+            disconnect=Mock(),
+            get_tick_capture_status=Mock(
+                return_value={
+                    "complete": False,
+                    "attempted": 100,
+                    "written": 99,
+                    "failures": 1,
+                    "last_error": "write: OSError: disk full",
+                }
+            ),
+        )
+        trader.strategy = SimpleNamespace(
+            on_session_end=Mock(),
+            log_entry_source_audit=Mock(),
+        )
+        trader.finalization_errors = []
+        trader.results_exporter = FakeExporter()
+        trader.skip_excel_export = False
+        trader.last_export_path = None
+        trader._shutdown_complete = threading.Event()
+        trader.flush_entry_telemetry = Mock()
+        trader._generate_performance_report = Mock()
+        trader._log_export_trade_summary = Mock()
+
+        with self.assertLogs("myQuant.live.trader", level="INFO") as logs:
+            trader._finalize_session()
+
+        self.assertTrue(
+            any(
+                error.startswith("tick_capture: incomplete")
+                for error in trader.finalization_errors
+            )
+        )
+        self.assertTrue(
+            any("finalization COMPLETED_WITH_ERRORS" in line for line in logs.output)
+        )
 
     def test_stop_command_preserves_the_requested_reason(self) -> None:
         trader = LiveTrader.__new__(LiveTrader)

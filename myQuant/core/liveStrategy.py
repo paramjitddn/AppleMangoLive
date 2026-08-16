@@ -9,10 +9,12 @@ import pandas as pd
 import numpy as np
 import logging
 import json
+import math
 import re
 from typing import Dict, Any, Optional, List, Tuple, Deque, Set, Sequence, cast
 from datetime import datetime, time, timedelta
 from collections import deque
+from dataclasses import replace
 import time as systime
 import threading
 import uuid
@@ -125,6 +127,9 @@ class ModularIntradayStrategy:
         self.position_entry_price = None
         self.entry_pause_reason: Optional[str] = None
         self.position_manager = None
+        self._pending_position_management_context: Dict[str, Any] = {}
+        self._active_position_management: Dict[str, Any] = {}
+        self._early_management_price_history: Deque[Tuple[datetime, float]] = deque(maxlen=512)
         # Tracks the last position ID whose state was reset by on_position_exit.
         # on_position_closed uses this to recognize already-handled closures
         # (e.g. when the trader fires a second closure notification after
@@ -178,8 +183,145 @@ class ModularIntradayStrategy:
         # TP2 or any terminal risk exit closes the remaining quantity.
         self._exit_analysis_position_qty_by_id: Dict[str, Dict[str, Any]] = {}
 
+        # Pre-CTS failure management.  These controls act only while TP1 has
+        # not been reached; TP1/TP2/CTS2 handling remains owned by the normal
+        # position-manager path.
+        self.early_failure_management_enabled: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_management_enabled", True
+            )
+        )
+        # execute=False implicitly means shadow mode.  The early-failure
+        # workflow still evaluates, persists state and logs candidates; the
+        # final signal is emitted only when this toggle is True.
+        self.early_failure_execute: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_execute", False
+            )
+        )
+        self.early_failure_stage1_seconds: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_stage1_seconds", 45.0
+            )
+        )
+        self.early_failure_stage2_seconds: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_stage2_seconds", 60.0
+            )
+        )
+        self.early_failure_reduce_fraction: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_reduce_fraction", 0.50
+            )
+        )
+        self.early_failure_stagnation_lookback_seconds: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_stagnation_lookback_seconds", 10.0
+            )
+        )
+        self.early_failure_stagnation_tolerance_points: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_stagnation_tolerance_points", 0.05
+            )
+        )
+        self.early_failure_reduce_velocity_threshold: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_reduce_velocity_threshold", -15.0
+            )
+        )
+        self.early_failure_exit_velocity_threshold: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_exit_velocity_threshold", -30.0
+            )
+        )
+        self.early_failure_stage1_exit_r: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_stage1_exit_r", -0.25
+            )
+        )
+        self.early_failure_stage2_exit_r: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_stage2_exit_r", -0.35
+            )
+        )
+        self.early_failure_atr_filter_enabled: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_atr_filter_enabled", True
+            )
+        )
+        self.early_failure_atr_pct_change_min: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_atr_pct_change_min", -15.0
+            )
+        )
+        self.early_failure_atr_pct_change_max: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_atr_pct_change_max", 0.0
+            )
+        )
+        self.early_failure_atr_require_negative_entry_rule: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_atr_require_negative_entry_rule", True
+            )
+        )
+        self.early_failure_late_selective_enabled: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_enabled", True
+            )
+        )
+        self.early_failure_late_selective_min_seconds: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_min_seconds", 60.0
+            )
+        )
+        self.early_failure_late_selective_max_seconds: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_max_seconds", 75.0
+            )
+        )
+        self.early_failure_late_selective_momentum_delta_max: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_momentum_delta_max", 0.0
+            )
+        )
+        self.early_failure_late_selective_atr_slope_max: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_atr_slope_max", -0.025
+            )
+        )
+        self.early_failure_late_selective_low_energy_velocity_min: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_low_energy_velocity_min", -15.0
+            )
+        )
+        self.early_failure_late_selective_require_negative_entry_rule: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_require_negative_entry_rule", True
+            )
+        )
+        self.early_failure_late_selective_reduce_fraction: float = float(
+            self.config_accessor.get_risk_param(
+                "early_failure_late_selective_reduce_fraction", 0.50
+            )
+        )
+        self.early_failure_log_state: bool = bool(
+            self.config_accessor.get_risk_param(
+                "early_failure_log_state", True
+            )
+        )
+
         self._dev_entry_log_counter: int = 0
         self._dev_entry_block_log_counter: int = 0
+        self.avoid_rule_block_log_dedupe_seconds: float = max(
+            0.0,
+            float(
+                self.config_accessor.get_logging_param(
+                    "avoid_rule_block_log_dedupe_seconds",
+                    30.0,
+                )
+            ),
+        )
+        self._avoid_rule_block_log_cache: Dict[str, datetime] = {}
         self.raw_entry_trigger_count = 0
         self.epe_entry_call_count = 0
         self.entry_rule_match_count = 0
@@ -1252,6 +1394,65 @@ class ModularIntradayStrategy:
 
         return refresh_info
 
+    def _apply_bsl_precursor_sizing_to_decision(
+        self,
+        decision: EntryDecision,
+    ) -> EntryDecision:
+        """Apply the configured CTS1-density size reduction authoritatively.
+
+        The empirical permission engine owns entry permission and the strategy
+        owns only the independent, post-exit risk overlay.  Returning a new
+        frozen ``EntryDecision`` keeps the executor contract intact: execution
+        still receives one final lot count and PositionManager remains the only
+        component that converts lots to broker quantity.
+        """
+        if not bool(getattr(decision, "allowed", False)):
+            return decision
+        if not bool(getattr(self, "bsl_precursor_sizing_enabled", False)):
+            return decision
+
+        keep_pct = float(getattr(self, "current_bsl_size_keep_pct", 100.0) or 100.0)
+        keep_pct = max(1.0, min(100.0, keep_pct))
+        requested_lots = max(0, int(getattr(decision, "lots", 0) or 0))
+        if requested_lots <= 0 or keep_pct >= 100.0:
+            return decision
+
+        reduced_lots = max(1, int(math.floor(requested_lots * keep_pct / 100.0)))
+        if reduced_lots >= requested_lots:
+            return decision
+
+        telemetry = dict(getattr(decision, "telemetry", {}) or {})
+        telemetry.update(
+            {
+                "bsl_precursor_intervention": True,
+                "bsl_precursor_intervention_level": int(
+                    getattr(self, "current_bsl_intervention_level", 0) or 0
+                ),
+                "bsl_precursor_trigger_reason": str(
+                    getattr(self, "current_bsl_trigger_reason", "NONE")
+                ),
+                "bsl_precursor_size_keep_pct": keep_pct,
+                "bsl_precursor_requested_lots": requested_lots,
+                "bsl_precursor_approved_lots": reduced_lots,
+            }
+        )
+        base_scalar = float(getattr(decision, "size_scalar", 1.0) or 1.0)
+        effective_scalar = base_scalar * (reduced_lots / requested_lots)
+        reason = str(getattr(decision, "reason", "") or "").strip()
+        reason = (
+            f"{reason} | BSL_PRECURSOR_SIZE_DOWN: "
+            f"{requested_lots}->{reduced_lots} lots "
+            f"({keep_pct:.1f}% keep)"
+        )
+        return replace(
+            decision,
+            lots=reduced_lots,
+            state="SIZE_DOWN",
+            reason=reason,
+            telemetry=telemetry,
+            size_scalar=effective_scalar,
+        )
+
     def _evaluate_authoritative_entry_permission(
         self,
         timestamp: datetime,
@@ -1276,6 +1477,8 @@ class ModularIntradayStrategy:
                 decision.telemetry["entry_decision_id"] = entry_decision_id
         except Exception:
             logger.exception("Failed to attach entry_decision_id to EntryDecision")
+
+        decision = self._apply_bsl_precursor_sizing_to_decision(decision)
 
         telemetry = dict(getattr(decision, "telemetry", {}) or {})
         if bool(telemetry.get("entry_rule_matched")):
@@ -2897,11 +3100,22 @@ class ModularIntradayStrategy:
                 self.position_entry_time = None
                 self.position_entry_price = None
                 self.position_entry_decision_id = None
+                self._active_position_management = {}
+                self._early_management_price_history.clear()
                 if position_id is not None:
                     self._exit_analysis_position_qty_by_id.pop(str(position_id), None)
                 self._last_exit_handled_position_id = position_id
                 logger.debug(f"Position state reset after final exit: {position_id}")
             elif not is_final_exit:
+                if self._active_position_management:
+                    self._active_position_management["reduce_applied"] = (
+                        str(exit_reason).upper().startswith("CTS1-EARLY-REDUCE")
+                        or bool(
+                            self._active_position_management.get(
+                                "reduce_applied", False
+                            )
+                        )
+                    )
                 logger.debug(
                     "Partial exit leg handled without clearing active position: "
                     f"position={position_id} closed_qty={closed_qty_for_exit} "
@@ -3126,6 +3340,15 @@ class ModularIntradayStrategy:
         if level <= 0:
             return
 
+        # The master switch and level switches are deliberately enforced at
+        # the trigger boundary.  This keeps the detector observable when the
+        # feature is disabled and prevents a stale pattern from silently
+        # changing entry size.
+        if level >= 2 and not self.bsl_precursor_level2_enabled:
+            level = 1
+        if level == 1 and not self.bsl_precursor_level1_enabled:
+            return
+
         keep_pct = float(self.bsl_precursor_level2_keep_size_pct if level >= 2 else self.bsl_precursor_level1_keep_size_pct)
         self._bsl_active_reduction_level = level
         self._bsl_active_reduction_keep_pct = keep_pct
@@ -3338,17 +3561,28 @@ class ModularIntradayStrategy:
 
         # --- NEW: Density Gate Sizing Override ---
         recent_exits = list(self.exit_pattern_history)[-5:]
-        cts_family_count = sum(1 for e in recent_exits if e.normalized_outcome in ["CTS1-S", "CTS1-H", "CTS2-S", "CTS2-H"])
+        # The concentrated failure family is the first CTS leg.  CTS2 exits
+        # occur after TP1 and are already protected by the ASL ratchet, so they
+        # should not reduce the size of a later, otherwise valid entry.
+        cts_first_leg_count = sum(
+            1
+            for e in recent_exits
+            if e.normalized_outcome in {"CTS1-S", "CTS1-H"}
+        )
 
         if self.bsl_precursor_audit_enabled:
             logger.warning(
                 f"[BSL EXIT DEBUG] trigger_pattern_eval={trigger_reason}/{trigger_level} | "
-                f"tp2_count_last3={tp2_count_last3} | ts={event.exit_time} | cts_density={cts_family_count}/5"
+                f"tp2_count_last3={tp2_count_last3} | ts={event.exit_time} | cts1_density={cts_first_leg_count}/5"
             )
 
-        if cts_family_count == 2:
+        if cts_first_leg_count >= 2:
             # Force Level 1 reduction as a precursor warning
-            self._apply_bsl_reduction_trigger(level=1, trigger_reason="CTS_DENSITY_WARNING", timestamp=event.exit_time)
+            self._apply_bsl_reduction_trigger(
+                level=1,
+                trigger_reason="CTS1_DENSITY_WARNING",
+                timestamp=event.exit_time,
+            )
         elif trigger_level > 0:
             self._apply_bsl_reduction_trigger(trigger_level, trigger_reason, event.exit_time)
         else:
@@ -3455,6 +3689,13 @@ class ModularIntradayStrategy:
         except Exception:
             logger.exception("Failed to read entry_decision_id from EntryDecision telemetry")
 
+        management_context = dict(
+            getattr(self, "_pending_position_management_context", {}) or {}
+        )
+        management_context["high_atr_risk"] = self._early_failure_is_high_atr_risk(
+            management_context
+        )
+
         position_id = position_manager.open_position(
             symbol=symbol,
             entry_price=entry_price,
@@ -3463,6 +3704,7 @@ class ModularIntradayStrategy:
             lots_override=decision.lots,
             base_sl_points_override=decision.bsl_points,
             entry_decision_id=str(entry_decision_id) if entry_decision_id is not None else None,
+            early_failure_context=management_context,
         )
 
         if position_id:
@@ -3471,13 +3713,27 @@ class ModularIntradayStrategy:
             self.position_id = position_id
             self.position_entry_time = now
             self.position_entry_price = entry_price
+            opened_position = position_manager.positions.get(position_id)
             self.entry_permission_engine.set_last_entry_reference(
                 entry_time=self.position_entry_time,
                 entry_price=self.position_entry_price,
             )
             self.position_entry_decision_id = str(entry_decision_id) if entry_decision_id is not None else None
+            self._active_position_management = {
+                **management_context,
+                "position_id": str(position_id),
+                "entry_time": now,
+                "entry_price": float(entry_price),
+                "stage": int(
+                    getattr(opened_position, "early_failure_stage", 0) or 0
+                ),
+                "reduce_applied": bool(
+                    getattr(opened_position, "early_failure_reduce_applied", False)
+                ),
+                "last_action": None,
+            }
+            self._early_management_price_history.clear()
             self._reset_exit_tool_history()
-            opened_position = position_manager.positions.get(position_id)
             entry_quantity = int(opened_position.initial_quantity) if opened_position is not None else 0
             self._initialize_exit_analysis_position_qty_state(
                 position_id=position_id,
@@ -3513,6 +3769,7 @@ class ModularIntradayStrategy:
             )
 
         self._pending_decision = None
+        self._pending_position_management_context = {}
         return position_id
 
 
@@ -3640,6 +3897,27 @@ class ModularIntradayStrategy:
             entry_price=float(position.entry_price),
         )
         self._reset_exit_tool_history()
+        recovered_context = dict(
+            getattr(position, "early_failure_context", {}) or {}
+        )
+        self._active_position_management = {
+            **recovered_context,
+            "position_id": str(position.position_id),
+            "entry_time": position.entry_time,
+            "entry_price": float(position.entry_price),
+            "stage": int(getattr(position, "early_failure_stage", 0) or 0),
+            "reduce_applied": bool(
+                getattr(position, "early_failure_reduce_applied", False)
+            ),
+            "last_action": None,
+        }
+        self._active_position_management["high_atr_risk"] = bool(
+            recovered_context.get("high_atr_risk", False)
+            or self._early_failure_is_high_atr_risk(
+                self._active_position_management
+            )
+        )
+        self._early_management_price_history.clear()
         self._initialize_exit_analysis_position_qty_state(
             position_id=str(position.position_id),
             entry_qty=int(position.initial_quantity),
@@ -4422,9 +4700,448 @@ class ModularIntradayStrategy:
             "exit_momentum_quality": self._tool_float(momentum_quality),
             "exit_momentum_delta_last3": momentum_delta_last3,
             "exit_momentum_slope_last3": momentum_slope_last3,
+            "early_failure_stage": int(
+                (getattr(self, "_active_position_management", {}) or {}).get(
+                    "stage", 0
+                )
+                or 0
+            ),
+            "early_failure_high_atr_risk": bool(
+                (getattr(self, "_active_position_management", {}) or {}).get(
+                    "high_atr_risk", False
+                )
+            ),
+            "early_failure_reduce_applied": bool(
+                (getattr(self, "_active_position_management", {}) or {}).get(
+                    "reduce_applied", False
+                )
+            ),
         }
         self._latest_exit_market_snapshot = snapshot
         return snapshot
+
+    def _early_failure_is_high_atr_risk(self, state: Dict[str, Any]) -> bool:
+        """Return whether the entry belongs to the selective ATR risk class."""
+        if not self.early_failure_atr_filter_enabled:
+            return False
+
+        rule_id = str(state.get("entry_rule_id") or "").upper()
+        is_negative_rule = bool(re.search(r"(?:^|[_-])NEG(?:[_-]|$)", rule_id))
+        if (
+            self.early_failure_atr_require_negative_entry_rule
+            and not is_negative_rule
+        ):
+            return False
+
+        atr_change = self._tool_float(
+            state.get("entry_atr_pct_change_last3")
+        )
+        if atr_change is None:
+            return False
+        return (
+            self.early_failure_atr_pct_change_min
+            <= atr_change
+            < self.early_failure_atr_pct_change_max
+        )
+
+    def _early_failure_price_state(
+        self,
+        *,
+        timestamp: datetime,
+        current_price: float,
+    ) -> Tuple[Optional[float], bool]:
+        """Return recent price velocity and whether price progress is stalled."""
+        self._early_management_price_history.append(
+            (timestamp, float(current_price))
+        )
+        lookback = max(1.0, self.early_failure_stagnation_lookback_seconds)
+        prior = None
+        for prior_timestamp, prior_price in reversed(self._early_management_price_history):
+            elapsed = (timestamp - prior_timestamp).total_seconds()
+            if elapsed >= lookback:
+                prior = (prior_timestamp, prior_price, elapsed)
+                break
+        if prior is None:
+            return None, False
+        _, prior_price, elapsed_seconds = prior
+        if elapsed_seconds <= 0.0:
+            return None, False
+        velocity_per_minute = (
+            (float(current_price) - float(prior_price))
+            / (elapsed_seconds / 60.0)
+        )
+        price_change = float(current_price) - float(prior_price)
+        stalled = price_change <= self.early_failure_stagnation_tolerance_points
+        return velocity_per_minute, stalled
+
+    def _persist_early_failure_state(
+        self,
+        *,
+        stage: int,
+        reduce_applied: Optional[bool] = None,
+        checkpoint_time: Optional[datetime] = None,
+    ) -> None:
+        state = self._active_position_management
+        if not state:
+            return
+        state["stage"] = max(int(state.get("stage", 0) or 0), int(stage))
+        if reduce_applied is not None:
+            state["reduce_applied"] = bool(reduce_applied)
+        position_id = state.get("position_id")
+        manager = getattr(self, "position_manager", None)
+        updater = getattr(manager, "update_early_failure_state", None)
+        if callable(updater) and position_id is not None:
+            try:
+                updater(
+                    str(position_id),
+                    stage=int(stage),
+                    reduce_applied=reduce_applied,
+                    checkpoint_time=checkpoint_time,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist early failure state for %s",
+                    position_id,
+                )
+
+    def _log_early_failure_state(
+        self,
+        *,
+        timestamp: datetime,
+        current_price: float,
+        elapsed_seconds: float,
+        stage: int,
+        action: str,
+        reason: str,
+        velocity_per_minute: Optional[float],
+        stalled: bool,
+        unrealized_r: Optional[float],
+        live_atr_weakening: bool,
+        high_atr_risk: bool,
+        live_momentum_delta_last3: Optional[float] = None,
+        live_atr_slope_points: Optional[float] = None,
+        low_energy: bool = False,
+        selective_late_weakening: bool = False,
+    ) -> None:
+        if not self.early_failure_log_state:
+            return
+        try:
+            analysis_logger.info(
+                "[EARLY_FAILURE_STATE] %s",
+                json.dumps(
+                    {
+                        "event": "EARLY_FAILURE_STATE",
+                        "timestamp": timestamp.isoformat(),
+                        "position_id": self._active_position_management.get("position_id"),
+                        "entry_decision_id": self.position_entry_decision_id,
+                        "elapsed_seconds": round(float(elapsed_seconds), 3),
+                        "stage": int(stage),
+                        "current_price": round(float(current_price), 4),
+                        "price_velocity_per_minute": (
+                            round(float(velocity_per_minute), 4)
+                            if velocity_per_minute is not None
+                            else None
+                        ),
+                        "price_progress_stalled": bool(stalled),
+                        "unrealized_r": (
+                            round(float(unrealized_r), 4)
+                            if unrealized_r is not None
+                            else None
+                        ),
+                        "high_atr_risk": bool(high_atr_risk),
+                        "live_atr_weakening": bool(live_atr_weakening),
+                        "live_momentum_delta_last3": (
+                            round(float(live_momentum_delta_last3), 4)
+                            if live_momentum_delta_last3 is not None
+                            else None
+                        ),
+                        "live_atr_slope_points": (
+                            round(float(live_atr_slope_points), 4)
+                            if live_atr_slope_points is not None
+                            else None
+                        ),
+                        "low_energy": bool(low_energy),
+                        "selective_late_weakening": bool(selective_late_weakening),
+                        "action": str(action),
+                        "reason": str(reason),
+                        "execute": bool(self.early_failure_execute),
+                        "execution_mode": (
+                            "ACTIVE" if self.early_failure_execute else "SHADOW"
+                        ),
+                    },
+                    default=str,
+                    separators=(",", ":"),
+                ),
+            )
+        except Exception:
+            logger.exception("Early failure state logging failed")
+
+    def _check_early_failure_management(
+        self,
+        *,
+        timestamp: datetime,
+        current_price: float,
+        updated_tick: Optional[Dict[str, Any]] = None,
+    ) -> Optional[TradingSignal]:
+        """Apply the 45/60-second non-TP1 management sequence.
+
+        The policy deliberately uses entry ATR only as a selective risk class.
+        A live price-progress failure and live ATR weakening are still required
+        before the 45-second reduction.  This avoids turning the historical
+        entry metric into a broad entry veto.
+        """
+        if not self.early_failure_management_enabled:
+            return None
+
+        state = getattr(self, "_active_position_management", None)
+        if not state:
+            return None
+        entry_time = state.get("entry_time") or self.position_entry_time
+        entry_price = state.get("entry_price") or self.position_entry_price
+        if entry_time is None or entry_price is None:
+            return None
+
+        try:
+            elapsed_seconds = (timestamp - entry_time).total_seconds()
+            entry_price_f = float(entry_price)
+            current_price_f = float(current_price)
+        except Exception:
+            return None
+        if elapsed_seconds < 0.0:
+            return None
+
+        manager = getattr(self, "position_manager", None)
+        position = None
+        if manager is not None:
+            positions = getattr(manager, "positions", {})
+            position = positions.get(str(state.get("position_id")))
+        if position is None:
+            return None
+
+        tp_levels = list(getattr(position, "tp_levels", []) or [])
+        tp_executed = list(getattr(position, "tp_executed", []) or [])
+        tp1_price = float(tp_levels[0]) if tp_levels else None
+        if (
+            (tp_executed and bool(tp_executed[0]))
+            or (tp1_price is not None and current_price_f >= tp1_price)
+        ):
+            state["tp1_seen"] = True
+            return None
+
+        velocity_per_minute, stalled = self._early_failure_price_state(
+            timestamp=timestamp,
+            current_price=current_price_f,
+        )
+        if velocity_per_minute is None:
+            return None
+
+        stop_loss_price = self._tool_float(
+            getattr(position, "stop_loss_price", None)
+        )
+        risk_points = (
+            entry_price_f - stop_loss_price
+            if stop_loss_price is not None
+            else None
+        )
+        unrealized_r = None
+        if risk_points is not None and risk_points > 0.0:
+            unrealized_r = (current_price_f - entry_price_f) / risk_points
+
+        live_snapshot = dict(getattr(self, "_latest_exit_market_snapshot", {}) or {})
+        live_atr_pct = self._tool_float(
+            live_snapshot.get("exit_atr_pct_change_last3")
+        )
+        live_atr_weakening = (
+            live_atr_pct is not None
+            and self.early_failure_atr_pct_change_min
+            <= live_atr_pct
+            < self.early_failure_atr_pct_change_max
+        )
+        live_momentum_delta_last3 = self._tool_float(
+            live_snapshot.get("exit_momentum_delta_last3")
+        )
+        live_atr_slope_points = self._tool_float(
+            live_snapshot.get("exit_atr_slope_points")
+        )
+        entry_rule_id = str(state.get("entry_rule_id") or "").upper()
+        negative_entry_rule = bool(
+            re.search(r"(?:^|[_-])NEG(?:[_-]|$)", entry_rule_id)
+        )
+        high_atr_risk = bool(state.get("high_atr_risk", False))
+        severe_adverse = (
+            velocity_per_minute <= self.early_failure_exit_velocity_threshold
+        )
+        adverse = velocity_per_minute <= self.early_failure_reduce_velocity_threshold
+        losing = unrealized_r is None or unrealized_r <= 0.0
+        low_energy = velocity_per_minute > (
+            self.early_failure_late_selective_low_energy_velocity_min
+        )
+        selective_late_weakening = (
+            self.early_failure_late_selective_enabled
+            and self.early_failure_late_selective_min_seconds
+            <= elapsed_seconds
+            <= self.early_failure_late_selective_max_seconds
+            and (
+                not self.early_failure_late_selective_require_negative_entry_rule
+                or negative_entry_rule
+            )
+            and live_momentum_delta_last3 is not None
+            and live_momentum_delta_last3
+            < self.early_failure_late_selective_momentum_delta_max
+            and live_atr_slope_points is not None
+            and live_atr_slope_points
+            <= self.early_failure_late_selective_atr_slope_max
+            and low_energy
+            and stalled
+            and losing
+        )
+
+        stage = int(state.get("stage", 0) or 0)
+        action = "HOLD"
+        reason = "CHECKPOINT_NOT_TRIGGERED"
+        signal: Optional[TradingSignal] = None
+
+        if stage < 1 and elapsed_seconds >= self.early_failure_stage1_seconds:
+            stage = 1
+            reason = "45S_NO_TP1_RECOVERING_OR_NOT_SELECTIVE"
+            if (
+                severe_adverse
+                and stalled
+                and losing
+                and (
+                    unrealized_r is None
+                    or unrealized_r <= self.early_failure_stage1_exit_r
+                )
+            ):
+                action = "EXIT"
+                reason = "45S_NO_TP1_SEVERE_ADVERSE"
+                if self.early_failure_execute:
+                    signal = TradingSignal(
+                        action="CLOSE",
+                        timestamp=timestamp,
+                        price=current_price_f,
+                        reason=f"CTS1-EARLY-EXIT | {reason}",
+                        metadata={"early_failure_stage": 1},
+                    )
+            elif (
+                high_atr_risk
+                and live_atr_weakening
+                and adverse
+                and stalled
+                and losing
+            ):
+                action = "REDUCE"
+                reason = "45S_NO_TP1_SELECTIVE_ATR_ADVERSE"
+                if self.early_failure_execute:
+                    state["reduce_applied"] = True
+                    self._persist_early_failure_state(
+                        stage=stage,
+                        reduce_applied=True,
+                        checkpoint_time=timestamp,
+                    )
+                    signal = TradingSignal(
+                        action="CLOSE_PARTIAL",
+                        timestamp=timestamp,
+                        price=current_price_f,
+                        reason=f"CTS1-EARLY-REDUCE | {reason}",
+                        metadata={
+                            "early_failure_stage": 1,
+                            "close_fraction": self.early_failure_reduce_fraction,
+                        },
+                    )
+            self._persist_early_failure_state(
+                stage=stage,
+                reduce_applied=state.get("reduce_applied"),
+                checkpoint_time=timestamp,
+            )
+            self._log_early_failure_state(
+                timestamp=timestamp,
+                current_price=current_price_f,
+                elapsed_seconds=elapsed_seconds,
+                stage=stage,
+                action=action,
+                reason=reason,
+                velocity_per_minute=velocity_per_minute,
+                stalled=stalled,
+                unrealized_r=unrealized_r,
+                live_atr_weakening=live_atr_weakening,
+                high_atr_risk=high_atr_risk,
+            )
+            if signal is not None:
+                return signal
+
+        if stage < 2 and elapsed_seconds >= self.early_failure_stage2_seconds:
+            stage = 2
+            reason = "60S_NO_TP1_RECOVERING_OR_NOT_SELECTIVE"
+            hard_damage = (
+                stalled
+                and losing
+                and (
+                    (
+                        unrealized_r is not None
+                        and unrealized_r <= self.early_failure_stage2_exit_r
+                    )
+                    or severe_adverse
+                )
+            )
+            if hard_damage:
+                action = "EXIT"
+                reason = "60S_NO_TP1_NO_RECOVERY"
+                if self.early_failure_execute:
+                    signal = TradingSignal(
+                        action="CLOSE",
+                        timestamp=timestamp,
+                        price=current_price_f,
+                        reason=f"CTS1-EARLY-EXIT | {reason}",
+                        metadata={"early_failure_stage": 2},
+                    )
+            elif selective_late_weakening and not state.get("reduce_applied"):
+                action = "REDUCE"
+                reason = "60S_NO_TP1_NEG_MOM_WEAK_ATR_LOW_ENERGY"
+                if self.early_failure_execute:
+                    state["reduce_applied"] = True
+                    self._persist_early_failure_state(
+                        stage=stage,
+                        reduce_applied=True,
+                        checkpoint_time=timestamp,
+                    )
+                    signal = TradingSignal(
+                        action="CLOSE_PARTIAL",
+                        timestamp=timestamp,
+                        price=current_price_f,
+                        reason=f"CTS1-EARLY-REDUCE | {reason}",
+                        metadata={
+                            "early_failure_stage": stage,
+                            "close_fraction": self.early_failure_late_selective_reduce_fraction,
+                            "selective_late_weakening": True,
+                        },
+                    )
+            self._persist_early_failure_state(
+                stage=stage,
+                reduce_applied=state.get("reduce_applied"),
+                checkpoint_time=timestamp,
+            )
+            self._log_early_failure_state(
+                timestamp=timestamp,
+                current_price=current_price_f,
+                elapsed_seconds=elapsed_seconds,
+                stage=stage,
+                action=action,
+                reason=reason,
+                velocity_per_minute=velocity_per_minute,
+                stalled=stalled,
+                unrealized_r=unrealized_r,
+                live_atr_weakening=live_atr_weakening,
+                high_atr_risk=high_atr_risk,
+                live_momentum_delta_last3=live_momentum_delta_last3,
+                live_atr_slope_points=live_atr_slope_points,
+                low_energy=low_energy,
+                selective_late_weakening=selective_late_weakening,
+            )
+            if signal is not None:
+                return signal
+
+        return None
 
     def _exit_info_float_any(self, exit_info: Dict[str, Any], keys: Sequence[str]) -> Optional[float]:
         """Return the first numeric value found in exit_info for partial/final detection."""
@@ -4591,9 +5308,31 @@ class ModularIntradayStrategy:
             state["remaining_qty"] = 0.0
             return True, closed_qty, remaining_qty, "TP2_FINAL_REMAINDER_CURRENT_DEFAULT", entry_qty, tp1_closed_qty
 
-        # Any non-TP1 exit is terminal for the active position_id in the current
-        # two-leg default. If TP1 has already closed 50%, this closes the same
-        # remainder; if TP1 has not occurred, this closes the full entry qty.
+        # Non-TP exits are normally terminal in the current two-leg default,
+        # but the early CTS policy deliberately supports a non-TP partial
+        # reduction.  PositionManager supplies remaining_qty after the close;
+        # honor it so strategy ownership remains active for the remainder.
+        explicit_remaining_qty = self._exit_info_float_any(exit_info, [
+            "remaining_qty", "remaining_quantity", "remaining_after_request",
+            "remaining_position_qty", "open_qty", "available_qty_after",
+        ])
+        if explicit_remaining_qty is not None and explicit_remaining_qty > 0.0:
+            if closed_qty is None and entry_qty is not None:
+                closed_qty = max(
+                    0.0,
+                    float(entry_qty) - float(explicit_remaining_qty),
+                )
+            remaining_qty = float(explicit_remaining_qty)
+            state["remaining_qty"] = remaining_qty
+            return (
+                False,
+                closed_qty,
+                remaining_qty,
+                "NON_TP_PARTIAL_REMAINING_POSITION",
+                entry_qty,
+                tp1_closed_qty,
+            )
+
         if closed_qty is None and entry_qty is not None:
             closed_qty = max(0.0, float(entry_qty) - float(tp1_closed_qty or 0.0))
         remaining_qty = 0.0
@@ -4893,8 +5632,11 @@ class ModularIntradayStrategy:
         self.entry_permission_engine.update_market_features(
             entry_atr_slope=snapshot.get("entry_atr_slope"),
             entry_ema_gap_signed=snapshot.get("entry_ema_gap_signed"),
+            momentum_delta_last3=snapshot.get("momentum_delta_last3"),
+            ema_gap_slope_points=snapshot.get("ema_gap_slope_points"),
             entry_atr=snapshot.get("entry_atr"),
             adverse_recent_velocity=snapshot.get("adverse_recent_velocity"),
+            adverse_per_minute_last10=snapshot.get("adverse_per_minute_last10"),
             adverse_points_session_high=snapshot.get("adverse_points_session_high"),
             adverse_points_recent_high=snapshot.get("adverse_points_recent_high"),
             side=self._canonical_entry_side(),
@@ -5065,6 +5807,31 @@ class ModularIntradayStrategy:
             "green_required": int(self.current_green_tick_threshold),
         }
 
+        decision_telemetry = dict(decision.telemetry or {})
+        matched_entry_rule_id = (
+            decision_telemetry.get("matched_entry_rule_id")
+            or decision_telemetry.get("rule_id")
+        )
+        self._pending_position_management_context = {
+            "entry_rule_id": str(matched_entry_rule_id or ""),
+            "entry_classification": str(
+                decision_telemetry.get("entry_classification") or ""
+            ),
+            "entry_atr_pct_change_last3": fnum(
+                tool_snapshot.get("atr_pct_change_last3")
+            ),
+            "entry_atr_slope": fnum(
+                decision_telemetry.get("entry_atr_slope")
+            ),
+            "entry_atr": fnum(decision_telemetry.get("entry_atr")),
+            "entry_momentum_delta_last3": fnum(
+                tool_snapshot.get("momentum_delta_last3")
+            ),
+            "entry_adverse_per_minute_last10": fnum(
+                tool_snapshot.get("adverse_per_minute_last10")
+            ),
+        }
+
         # Preserve exact runtime numbers. Rounding belongs only in presentation.
         self.entry_funnel["pending_entries_created"] += 1
         self._pending_entry_analysis_event = {
@@ -5096,6 +5863,7 @@ class ModularIntradayStrategy:
     def cancel_pending_entry(self, reason: str) -> None:
         self._pending_decision = None
         self._pending_entry_analysis_event = None
+        self._pending_position_management_context = {}
         logger.info("Pending entry cancelled: %s", reason)
 
     def _dev_entry_snapshot(
@@ -5235,8 +6003,11 @@ class ModularIntradayStrategy:
         """Emit one durable analysis-level record for every AvoidRules denial.
 
         This record is intentionally independent of the module DEBUG logger.
-        It contains exact canonical decision values and the complete Avoid funnel
-        so blocked candidates remain auditable in exported session logs.
+        It contains the exact canonical decision values and the rule identities
+        needed to reproduce the denial.  The complete per-rule/per-stage Avoid
+        funnel remains available on accepted ENTRY_ANALYSIS records, but is not
+        repeated for every denial because the rule CSV plus these canonical
+        inputs are sufficient to reproduce the block.
         """
         telemetry = dict(getattr(decision, "telemetry", {}) or {})
         if telemetry.get("permission_source") != "AVOID_RULE":
@@ -5248,28 +6019,93 @@ class ModularIntradayStrategy:
         else:
             avoid_rule_ids = [str(value) for value in raw_rule_ids if value is not None]
 
+        canonical_features = {
+            "entry_atr_slope": telemetry.get("entry_atr_slope"),
+            "entry_ema_gap_signed": telemetry.get("entry_ema_gap_signed"),
+            "entry_atr": telemetry.get("entry_atr"),
+            "momentum_delta_last3": telemetry.get("momentum_delta_last3"),
+            "adverse_recent_velocity": telemetry.get("adverse_recent_velocity"),
+            "adverse_per_minute_last10": telemetry.get("adverse_per_minute_last10"),
+            "adverse_points_recent_high": telemetry.get("adverse_points_recent_high"),
+            "adverse_points_session_high": telemetry.get("adverse_points_session_high"),
+            "seconds_since_last_entry": telemetry.get("seconds_since_last_entry"),
+            "entry_time_seconds": telemetry.get("entry_time_seconds"),
+            "side": telemetry.get("side"),
+        }
+
+        # The decision ID changes on every tick, so it cannot identify a
+        # repeated block.  Use rule identity plus a rounded canonical snapshot
+        # instead, allowing a new log when the market state materially changes.
+        def _dedupe_value(value: Any) -> Any:
+            if isinstance(value, (float, np.floating)):
+                return round(float(value), 3)
+            return value
+
+        dedupe_payload = {
+            "avoid_rule_ids": avoid_rule_ids,
+            "entry_classification": telemetry.get("entry_classification"),
+            "matched_entry_rule_id": telemetry.get("matched_entry_rule_id"),
+            "canonical_features": {
+                key: _dedupe_value(value)
+                for key, value in canonical_features.items()
+            },
+        }
+        dedupe_key = json.dumps(
+            dedupe_payload,
+            default=str,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cache = getattr(self, "_avoid_rule_block_log_cache", None)
+        if cache is None:
+            cache = {}
+            self._avoid_rule_block_log_cache = cache
+        cooldown = max(
+            0.0,
+            float(getattr(self, "avoid_rule_block_log_dedupe_seconds", 30.0)),
+        )
+        if cooldown > 0.0:
+            prune_after = max(cooldown * 4.0, 300.0)
+            stale_keys = []
+            for key, previous_timestamp in cache.items():
+                try:
+                    if (timestamp - previous_timestamp).total_seconds() > prune_after:
+                        stale_keys.append(key)
+                except Exception:
+                    stale_keys.append(key)
+            for key in stale_keys:
+                cache.pop(key, None)
+
+            previous_timestamp = cache.get(dedupe_key)
+            if previous_timestamp is not None:
+                try:
+                    elapsed = (timestamp - previous_timestamp).total_seconds()
+                except Exception:
+                    elapsed = cooldown
+                if 0.0 <= elapsed < cooldown:
+                    return
+            cache[dedupe_key] = timestamp
+
         event = {
             "event": "AVOID_RULE_BLOCK",
-            "schema_version": "AVOID_RULE_BLOCK_V1",
+            "schema_version": "AVOID_RULE_BLOCK_V2",
             "timestamp": timestamp.isoformat(),
             "entry_decision_id": telemetry.get("entry_decision_id"),
             "avoid_rule_id": avoid_rule_ids[0] if avoid_rule_ids else None,
             "avoid_rule_ids": avoid_rule_ids,
+            "avoid_action": telemetry.get("avoid_action"),
+            "avoid_reasons": telemetry.get("avoid_reasons") or [],
+            "avoid_unresolved": telemetry.get("avoid_unresolved") or [],
+            "avoid_warning_rule_ids": (
+                telemetry.get("avoid_warning_rule_ids") or []
+            ),
+            "avoid_warning_reasons": (
+                telemetry.get("avoid_warning_reasons") or []
+            ),
             "reason": str(getattr(decision, "reason", "") or ""),
-            "canonical_features": {
-                "entry_atr_slope": telemetry.get("entry_atr_slope"),
-                "entry_ema_gap_signed": telemetry.get("entry_ema_gap_signed"),
-                "entry_atr": telemetry.get("entry_atr"),
-                "adverse_recent_velocity": telemetry.get("adverse_recent_velocity"),
-                "adverse_points_recent_high": telemetry.get("adverse_points_recent_high"),
-                "adverse_points_session_high": telemetry.get("adverse_points_session_high"),
-                "seconds_since_last_entry": telemetry.get("seconds_since_last_entry"),
-                "entry_time_seconds": telemetry.get("entry_time_seconds"),
-                "side": telemetry.get("side"),
-            },
+            "canonical_features": canonical_features,
             "entry_classification": telemetry.get("entry_classification"),
             "matched_entry_rule_id": telemetry.get("matched_entry_rule_id"),
-            "avoid_rule_funnel": telemetry.get("avoid_rule_funnel"),
         }
         analysis_logger.info(
             "[AVOID_RULE_BLOCK] %s",
@@ -5306,6 +6142,13 @@ class ModularIntradayStrategy:
                     )
                 except Exception:
                     logger.exception("EXIT_ANALYSIS tick snapshot failed")
+                early_failure_signal = self._check_early_failure_management(
+                    timestamp=timestamp,
+                    current_price=float(price_float),
+                    updated_tick=tick_dict,
+                )
+                if early_failure_signal is not None:
+                    return early_failure_signal
                 ratchet_exit_signal = self._check_tp2_adverse_ratchet_exit(
                     timestamp=timestamp,
                     current_price=float(price_float),
@@ -5581,6 +6424,7 @@ class ModularIntradayStrategy:
         self.entry_rule_match_count = 0
         self.duplicate_or_nonpositive_dt_count = 0
         self._entry_source_previous_timestamp = None
+        self._avoid_rule_block_log_cache.clear()
         self._pre_signal_audit = {
             "ticks_seen": 0,
             "market_data_invalid": 0,
@@ -5608,6 +6452,9 @@ class ModularIntradayStrategy:
         self.entry_ema_sep_ok_ticks = 0
         self._pending_decision = None
         self._pending_entry_analysis_event = None
+        self._pending_position_management_context = {}
+        self._active_position_management = {}
+        self._early_management_price_history.clear()
         self._cts_h_replay_state = {}
         self.position_entry_decision_id = None
         if hasattr(self, "entry_permission_engine") and hasattr(self.entry_permission_engine, "on_session_start"):
@@ -6038,21 +6885,31 @@ class ModularIntradayStrategy:
         logger.warning("[PRE SIGNAL AUDIT] %s", self._pre_signal_audit)
 
     def on_session_end(self, event_time: datetime):
-        """Called at session end to save regime data (ALWAYS - independent of regime enable flag)"""
+        """Finalize entry telemetry and persist regime data when enabled."""
         if event_time.tzinfo is None:
             raise ValueError("Session end event time must be timezone-aware")
         self.log_entry_funnel()
         if hasattr(self, "entry_permission_engine") and hasattr(self.entry_permission_engine, "on_session_end"):
             self.entry_permission_engine.on_session_end()
         self.position_entry_decision_id = None
+
+        # VR/regime persistence is optional.  Do not write a synthetic
+        # ``UNKNOWN`` regime when regime detection has been deliberately
+        # disabled: the storage contract only accepts detected regimes.
+        if not self.regime_enabled:
+            logger.info(
+                "Regime persistence skipped at session end "
+                "(regime detection disabled)"
+            )
+            return
+
         if self.vr_tracker is None:
             return
         
         try:
             # CRITICAL: use the session date derived from the explicit event time.
             if self.session_date is None:
-                logger.warning("session_date is None - cannot save VR data")
-                return
+                raise RuntimeError("session_date is None - cannot save regime data")
             
             session_date_str = self.session_date.isoformat()
             
@@ -6069,16 +6926,13 @@ class ModularIntradayStrategy:
                 logger.warning("Cannot save regime data - insufficient VR data")
                 return
             
-            # Get current regime (use 'UNKNOWN' when disabled, otherwise preliminary if not validated)
-            if self.regime_enabled:
-                regime = self.current_regime if self.current_regime else 'TRANSITION'
-            else:
-                regime = 'UNKNOWN'
+            # Use the preliminary regime when the scheduled validation has not
+            # happened yet; a disabled regime path returned above.
+            regime = self.current_regime if self.current_regime else 'TRANSITION'
             
             # Save session data with HISTORICAL date (from tick timestamp)
             if self.regime_storage is None:
-                logger.warning("Cannot save regime data - regime_storage is None")
-                return
+                raise RuntimeError("Cannot save regime data - regime_storage is None")
             self.regime_storage.save_session_data(
                 tr_buffer=tr_buffer,
                 vr=final_vr,
@@ -6087,19 +6941,14 @@ class ModularIntradayStrategy:
                 event_time=event_time,
             )
             
-            if self.regime_enabled:
-                logger.info(
-                    f"Saved regime data for {session_date_str}: VR={final_vr:.2f}, "
-                    f"regime={regime}, TR_buffer_size={len(tr_buffer)}"
-                )
-            else:
-                logger.info(
-                    f"Saved VR data for {session_date_str} (regime detection disabled - data collection only): "
-                    f"VR={final_vr:.2f}, TR_buffer_size={len(tr_buffer)}"
-                )
+            logger.info(
+                f"Saved regime data for {session_date_str}: VR={final_vr:.2f}, "
+                f"regime={regime}, TR_buffer_size={len(tr_buffer)}"
+            )
             
         except Exception as e:
             logger.error(f"Failed to save regime data at session end: {e}", exc_info=True)
+            raise
 
     def run_live_loop(self):
         """The main loop for cloud-native execution."""

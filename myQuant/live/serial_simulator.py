@@ -32,6 +32,7 @@ from myQuant.live.runtime_composition import (
     build_runtime_components,
 )
 from myQuant.live.serial_results_exporter import export_serial_results
+from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.utils.config_helper import (
     RunProfile,
     calculate_config_hash,
@@ -61,13 +62,16 @@ class SerialSimulator:
         trader_output_dir: str = r"C:\Users\user\Desktop\BotResults\results\Forward Test\data\Analysis",
         csv_only: bool = False,
         custom_filename: Optional[str] = None,
-        attach_logs: Optional[bool] = None
+        attach_logs: Optional[bool] = None,
+        stop_event=None,
     ):
         self.folder_path = Path(folder_path)
         if not self.folder_path.exists():
             raise ValueError(f"Folder not found: {folder_path}")
         
         self.frozen_config = frozen_config
+        self.rules_snapshot = capture_enabled_rules(frozen_config)
+        self.stop_event = stop_event
         self.artifact_metadata = {
             "run_profile": frozen_config["run_profile"],
             "config_hash": calculate_config_hash(frozen_config),
@@ -75,13 +79,16 @@ class SerialSimulator:
         self.dialog_text = dialog_text
         self.max_files = max_files
         self.csv_only = bool(csv_only)
-        # Excel mode retains per-file logs by default. CSV-only mode always
-        # discards them, regardless of the optional attachment setting.
-        self.attach_logs = (
-            not self.csv_only
-            if attach_logs is None
-            else bool(attach_logs)
-        ) and not self.csv_only
+        # Development invariant: every Excel result keeps its per-file logs.
+        # Retain the argument for caller compatibility, but do not permit an
+        # accidental false value to disable developmental evidence. CSV-only
+        # mode has no individual workbook to which logs can be attached.
+        self.attach_logs = not self.csv_only
+        if attach_logs is False and not self.csv_only:
+            logger.warning(
+                "attach_logs=False ignored: developmental Excel runs always "
+                "retain per-file logs"
+            )
         if self.csv_only:
             # Store original levels of all handlers on the root logger
             self._original_handler_levels = {}
@@ -132,6 +139,9 @@ class SerialSimulator:
         start_time = time.time()
         
         for i, csv_file in enumerate(self.csv_files, 1):
+            if self.stop_event is not None and self.stop_event.is_set():
+                logger.info("Serial simulation stopped before file %s", csv_file.name)
+                break
             file_start = time.time()
             logger.info(f"File {i}/{len(self.csv_files)}: {csv_file.name}")
             
@@ -216,6 +226,7 @@ class SerialSimulator:
                 config=self.frozen_config,
                 dialog_text=self.dialog_text or "",
                 event_time=self.last_event_time,
+                rules_snapshot=self.rules_snapshot,
             )
             return str(output_path)
     
@@ -284,7 +295,7 @@ class SerialSimulator:
             # Get the captured logs as a string
             log_contents = log_capture_string.getvalue()
             
-            # Only attach logs if the flag is enabled (disabled by default for performance)
+            # Developmental Excel runs always attach the compacted evidence log.
             if self.attach_logs:
                 self._attach_logs_to_last_file(
                     log_contents,
@@ -464,7 +475,8 @@ def run_serial_simulation(
     trader_output_dir: str = r"C:\Users\user\Desktop\BotResults\results\Forward Test\data\Analysis",
     csv_only: bool = False,
     custom_filename: Optional[str] = None,
-    attach_logs: Optional[bool] = None
+    attach_logs: Optional[bool] = None,
+    stop_event=None,
 ) -> str:
     simulator = SerialSimulator(
         folder_path=folder_path,
@@ -475,6 +487,7 @@ def run_serial_simulation(
         trader_output_dir=trader_output_dir,
         csv_only=csv_only,
         attach_logs=attach_logs,
-        custom_filename=custom_filename
+        custom_filename=custom_filename,
+        stop_event=stop_event,
     )
     return simulator.run(phase_name=phase_name)
