@@ -1,0 +1,6 @@
+enabled,priority,rule_id,lot_multiplier,expiry_mode,allow_first_entry,entry_atr_slope_min,entry_atr_slope_max,entry_ema_gap_signed_min,entry_ema_gap_signed_max,momentum_delta_last3_min,momentum_delta_last3_max,ema_gap_slope_points_min,ema_gap_slope_points_max,seconds_since_last_entry_min,seconds_since_last_entry_max,entry_atr_min,entry_atr_max,adverse_recent_velocity_min,adverse_recent_velocity_max,adverse_points_recent_high_min,adverse_points_recent_high_max,adverse_points_session_high_min,adverse_points_session_high_max,entry_time_min,entry_time_max
+FALSE,10,ENTRY_CLASS_001_ATR001_004_EMA035_075_ATR020_030,1,ANY,TRUE,0.01,0.04,0.35,0.75,,,,,,,0.2,0.3,,,,,,,,
+TRUE,20,ENTRY_A55_NEG_N003_N002_EMA000_005_ATR030_040_RH4,1,ANY,TRUE,-0.03,-0.02,0,0.05,,,,,,,0.30,0.40,,,4,,,,,,
+TRUE,30,ENTRY_A55_POS_000_001_EMA005_010_ATR030_040_SH50_100,1,ANY,TRUE,0,0.01,0.05,0.10,,,,,,,0.30,0.40,,,,,50,100,,
+FALSE,40,ENTRY_CLASS_004_ATR_N003_001_EMAGE125_EXTENSION,1,ANY,TRUE,-0.03,0.01,1.25,,,,,,,,,,,,,,,,,,
+TRUE,50,ENTRY_ATR004_GAP035075_M30_SLP012016_T1030,1,ANY,TRUE,0.02,0.08,0.35,0.75,30,,0.12,0.16,,,,,,,,,,,10:30,

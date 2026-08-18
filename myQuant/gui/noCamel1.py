@@ -261,6 +261,7 @@ class UnifiedTradingGUI(tk.Tk):
         """Create minimal tkinter Variable placeholders from runtime_config (SSOT) — fail fast."""
         self.is_live = False
         self.telemetry_active = False
+        self.cloud_paper_active = False
         # runtime_config is created in __init__ before this is called
         try:
             strategy_config = self.runtime_config['strategy']
@@ -1448,7 +1449,7 @@ class UnifiedTradingGUI(tk.Tk):
 
         self.ft_run_button_text = tk.StringVar(value=get_button_text())
 
-        run_button = ttk.Button(button_frame, textvariable=self.ft_run_button_text, command=self.start_live_trading)
+        run_button = ttk.Button(button_frame, textvariable=self.ft_run_button_text, command=self.start_selected_execution)
         run_button.grid(row=0, column=2, padx=5, sticky="ew")
 
         # Update button text when serial mode changes
@@ -4438,9 +4439,26 @@ class UnifiedTradingGUI(tk.Tk):
             ipady=10,
         )
 
+        self.btn_cloud_paper_start = ttk.Button(
+            paper_action_frame,
+            text="START CLOUD PAPER",
+            command=self.start_cloud_paper,
+            style="RunBacktest.TButton",
+        )
+        self.btn_cloud_paper_start.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=(5, 0),
+            ipady=10,
+        )
+
         ttk.Label(
             btn_frame,
-            text="Runs locally on this machine. Safe for testing.",
+            text=(
+                "START PAPER TEST runs locally; START CLOUD PAPER uses the "
+                "EC2 STREAM_PAPER service."
+            ),
             foreground="green",
             font=("Segoe UI", 10),
         ).pack(pady=5)
@@ -4506,11 +4524,18 @@ class UnifiedTradingGUI(tk.Tk):
         """Keep start/exit controls aligned with the one active session."""
         trader = getattr(self, "active_trader", None)
         serial_active = bool(getattr(self, "_serial_simulation_active", False))
-        is_active = trader is not None or serial_active
+        cloud_paper_active = bool(getattr(self, "cloud_paper_active", False))
+        is_active = trader is not None or serial_active or cloud_paper_active
         profile = (
             trader.config["run_profile"]
             if trader is not None
-            else RunProfile.FILE_PAPER.value if serial_active else None
+            else (
+                RunProfile.FILE_PAPER.value
+                if serial_active
+                else RunProfile.STREAM_PAPER.value
+                if cloud_paper_active
+                else None
+            )
         )
         paper_profiles = {
             RunProfile.FILE_PAPER.value,
@@ -4519,6 +4544,10 @@ class UnifiedTradingGUI(tk.Tk):
 
         if hasattr(self, "btn_paper_start"):
             self.btn_paper_start.configure(
+                state="disabled" if is_active else "normal"
+            )
+        if hasattr(self, "btn_cloud_paper_start"):
+            self.btn_cloud_paper_start.configure(
                 state="disabled" if is_active else "normal"
             )
         if hasattr(self, "btn_paper_exit"):
@@ -4543,6 +4572,31 @@ class UnifiedTradingGUI(tk.Tk):
             )
 
     def _on_paper_exit(self) -> None:
+        if getattr(self, "cloud_paper_active", False):
+            if not messagebox.askyesno(
+                "Confirm Cloud Paper Exit",
+                "Request a graceful stop from the EC2 paper-trading service?",
+                icon="warning",
+            ):
+                return
+            try:
+                response = requests.post(f"{CLOUD_URL}/stop", timeout=10)
+                if response.status_code != 200:
+                    messagebox.showerror(
+                        "Cloud Stop Error",
+                        f"EC2 refused the stop request: {response.text}",
+                    )
+                    return
+                self._update_ft_result_box(
+                    "Cloud paper stop requested; waiting for finalization.\n",
+                    "live",
+                )
+            except Exception as exc:
+                messagebox.showerror(
+                    "Cloud Stop Error",
+                    f"Could not reach the EC2 paper service:\n{exc}",
+                )
+            return
         if getattr(self, "_serial_simulation_active", False):
             if not messagebox.askyesno(
                 "Confirm Paper Exit",
@@ -5501,14 +5555,10 @@ class UnifiedTradingGUI(tk.Tk):
             self.ft_use_file_simulation.get() or is_serial_override
         )
         if selected_profile is None:
-            if self.system_mode.get() == "CLOUD":
-                if file_selected:
-                    raise ValueError(
-                        "STREAM_LIVE cannot launch while a file data source "
-                        "is selected"
-                    )
-                selected_profile = RunProfile.STREAM_LIVE
-            elif file_selected:
+            # Paper is the safe default for every implicit configuration build.
+            # STREAM_LIVE must be selected explicitly by the dedicated, armed
+            # live execution path below.
+            if file_selected:
                 selected_profile = RunProfile.FILE_PAPER
             else:
                 selected_profile = RunProfile.STREAM_PAPER
@@ -6082,9 +6132,9 @@ class UnifiedTradingGUI(tk.Tk):
         )
         rb_local.pack(anchor='w', padx=50, pady=10)
 
-        # Option 2: CLOUD (Triggers the visual change)
+        # Option 2: CLOUD PAPER (Triggers the visual change)
         rb_cloud = ttk.Radiobutton(
-            mode_group, text="LIVE CLOUD TRADING (Real Money)",
+            mode_group, text="CLOUD PAPER TEST (STREAM_PAPER)",
             variable=self.system_mode, value="CLOUD",
             command=self._on_mode_change
         )
@@ -6092,20 +6142,20 @@ class UnifiedTradingGUI(tk.Tk):
 
         # --- HIDDEN CLOUD EXECUTION FRAME ---
         # This frame holds the Start Button and is initially HIDDEN
-        self.cloud_execution_frame = ttk.LabelFrame(frame, text=" ☁️ CLOUD COMMAND CENTER ")
+        self.cloud_execution_frame = ttk.LabelFrame(frame, text=" ☁️ CLOUD PAPER COMMAND CENTER ")
 
         # The Specific Cloud Button
         self.btn_cloud_start = ttk.Button(
             self.cloud_execution_frame,
-            text="☁️ START CLOUD LIVE",
-            command=self.start_live_trading,
+            text="☁️ START CLOUD PAPER",
+            command=self.start_cloud_paper,
             style='RunBacktest.TButton'
         )
         self.btn_cloud_start.pack(fill='x', padx=50, pady=30, ipady=10)
 
         ttk.Label(self.cloud_execution_frame,
-                 text="⚠️ WARNING: This will initiate trades on the VPS.",
-                 foreground="red", font=('Segoe UI', 12, 'bold')).pack(pady=(0, 20))
+                 text="Paper execution only; no broker orders will be placed.",
+                 foreground="green", font=('Segoe UI', 12, 'bold')).pack(pady=(0, 20))
 
         # Status Label (Always visible at bottom)
         self.lbl_mode_status = ttk.Label(frame, text="CURRENT MODE: LOCAL", font=('Segoe UI', 16, 'bold'), foreground="green")
@@ -6126,15 +6176,15 @@ class UnifiedTradingGUI(tk.Tk):
 
             # 2. Update Status Text
             if hasattr(self, 'lbl_mode_status'):
-                self.lbl_mode_status.config(text="⚠️ MODE: LIVE CLOUD TRADING - READY", foreground="red")
+                self.lbl_mode_status.config(text="MODE: CLOUD PAPER TEST - READY", foreground="blue")
 
             # 3. SHOW THE CLOUD BUTTON FRAME
             if hasattr(self, 'cloud_execution_frame'):
                 self.cloud_execution_frame.pack(fill='x', pady=20, ipady=10, after=self.lbl_mode_status)
             if hasattr(self, "ft_dummy_capital_entry"):
-                self.ft_dummy_capital_entry.configure(state="disabled")
+                self.ft_dummy_capital_entry.configure(state="normal")
             if hasattr(self, "ft_capital_label"):
-                self.ft_capital_label.set("Available Capital:")
+                self.ft_capital_label.set("Dummy Capital:")
 
         else:
             # 1. REVERT TO GRAY
@@ -6171,21 +6221,39 @@ class UnifiedTradingGUI(tk.Tk):
         t.start()
 
     # --- INJECTION 5: HYBRID EXECUTION LOGIC ---
-    def start_live_trading(self): # Rename to match your existing button command
-        mode = self.system_mode.get()
+    def start_cloud_paper(self) -> None:
+        """Start STREAM_PAPER on EC2 using the current Paper Test controls."""
+        self.start_selected_execution(execution_mode="CLOUD")
+
+    def start_selected_execution(self, execution_mode: Optional[str] = None) -> None:
+        mode = execution_mode or self.system_mode.get()
         
-        # 1. Build Config (Uses your existing complex logic)
-        config = self._ft_build_config_from_gui()
-        if not config: return
-        if mode == "CLOUD" and not bool(config["risk"].get("base_sl_enabled")):
-            messagebox.showerror(
-                "Unsafe Live Configuration",
-                "Live Cloud Trading cannot start with Base SL disabled."
+        # 1. Build Config (Uses the existing Paper Test controls)
+        # Cloud execution is deliberately paper-only in this command. The
+        # dedicated live tab is the only path that can request STREAM_LIVE.
+        if mode == "CLOUD":
+            if self.ft_use_file_simulation.get() or self.ft_serial_enabled.get():
+                messagebox.showerror(
+                    "Invalid Cloud Data Source",
+                    "Cloud paper testing requires the broker STREAM_PAPER data "
+                    "source. Disable file/serial simulation first.",
+                )
+                return
+            config = self._ft_build_config_from_gui(
+                selected_profile=RunProfile.STREAM_PAPER
             )
-            return
+        else:
+            config = self._ft_build_config_from_gui()
+        if not config: return
 
         # 2. Safety Confirmation
-        if not messagebox.askyesno("Confirm Execution", f"Start {mode} execution?"):
+        confirmation_text = (
+            "Start CLOUD PAPER execution on the EC2 server?\n\n"
+            "This uses STREAM_PAPER and will not place broker orders."
+            if mode == "CLOUD"
+            else f"Start {mode} execution?"
+        )
+        if not messagebox.askyesno("Confirm Execution", confirmation_text):
             return
 
         # 3. BRANCHING LOGIC
@@ -6202,13 +6270,17 @@ class UnifiedTradingGUI(tk.Tk):
                 messagebox.showerror("Error", "Local trader.py not found!")
 
         elif mode == "CLOUD":
-            # --- PATH B: CLOUD EXECUTION ---
+            # --- PATH B: CLOUD PAPER EXECUTION ---
             try:
                 # Send Config to Server
                 resp = requests.post(f"{CLOUD_URL}/start", json=dict(config), timeout=5)
                 if resp.status_code == 200:
-                    self._update_ft_result_box("☁️ Cloud Server Started.\n", "live")
-                    self._start_telemetry_loop() # Start listening to logs
+                    self.cloud_paper_active = True
+                    self._update_ft_result_box(
+                        "☁️ Cloud STREAM_PAPER session started.\n", "live"
+                    )
+                    self._set_session_control_state()
+                    self.start_telemetry_loop()
                 else:
                     messagebox.showerror("Cloud Error", f"Server refused start: {resp.text}")
             except Exception as e:
@@ -6286,9 +6358,11 @@ class UnifiedTradingGUI(tk.Tk):
                     # Update GUI safely using .after()
                     self.root.after(0, self._update_display, data)
 
-                    if data.get("status") == "stopped":
+                    if data.get("status") in {"stopped", "failed"}:
                         logger.info("TELEMETRY SYNC: Cloud engine stopped session. Stopping local poll.")
                         self.telemetry_active = False
+                        self.cloud_paper_active = False
+                        self.after(0, self._set_session_control_state)
                 else:
                     logger.warning(f"TELEMETRY WARNING: Received HTTP {response.status_code} from Cloud.")
             except Exception as e:
