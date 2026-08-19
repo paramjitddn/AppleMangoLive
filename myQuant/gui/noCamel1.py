@@ -6358,7 +6358,7 @@ class UnifiedTradingGUI(tk.Tk):
                 if response.status_code == 200:
                     data = response.json()
                     # Update GUI safely using .after()
-                    self.root.after(0, self._update_display, data)
+                    self.after(0, self._update_display, data)
 
                     if data.get("status") in {"stopped", "failed"}:
                         logger.info("TELEMETRY SYNC: Cloud engine stopped session. Stopping local poll.")

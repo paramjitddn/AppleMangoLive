@@ -33,3 +33,4 @@ tzdata==2024.2
 urllib3==2.3.0
 uvicorn==0.41.0
 websocket-client==1.9.0
+websockets==16.1.1

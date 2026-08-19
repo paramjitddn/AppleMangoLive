@@ -24,6 +24,16 @@ class RuntimeSmokeTests(unittest.TestCase):
     def test_cloud_application_imports(self) -> None:
         self.assertEqual(app.title, "Panther Trading Engine")
 
+    def test_cloud_image_includes_websocket_server_transport(self) -> None:
+        project_dir = Path(__file__).resolve().parents[1]
+        requirements = (project_dir / "requirements.lock.txt").read_text(
+            encoding="utf-8"
+        )
+        dockerfile = (project_dir / "Dockerfile").read_text(encoding="utf-8")
+
+        self.assertIn("websockets==16.1.1", requirements.splitlines())
+        self.assertIn('"--ws", "websockets-sansio"', dockerfile)
+
     def test_file_paper_defaults_validate_and_freeze(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
         frozen = validate_and_freeze_config(config)
