@@ -2,6 +2,7 @@ import threading
 import logging
 import asyncio
 import queue
+from copy import deepcopy
 from typing import Dict, Any, Optional
 from types import MappingProxyType
 
@@ -9,6 +10,7 @@ from types import MappingProxyType
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 
 from myQuant.live.server_runner import UnifiedForwardTestRunner
+from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import validate_and_freeze_config
 
 # Setup Logging
@@ -92,6 +94,36 @@ class TradingState:
 state = TradingState()
 
 
+def normalize_cloud_runtime_paths(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Replace client-machine storage paths with cloud-owned data paths."""
+    normalized = deepcopy(config)
+    normalized["scrip_master"]["cache_path"] = str(
+        RUNTIME_DATA_DIR / "smartapi" / "OpenAPIScripMaster.json"
+    )
+    normalized["regime_detection"]["storage_path"] = str(
+        RUNTIME_DATA_DIR
+        / "VRmarketRegime"
+        / "CallVRdata"
+        / "regime_storage.json"
+    )
+    return normalized
+
+
+def summarize_strategy_position(strategy: Any) -> tuple[bool, float]:
+    """Return a JSON-safe active-position flag and unrealized PnL."""
+    position_manager = getattr(strategy, "position_manager", None)
+    get_open_positions = getattr(position_manager, "get_open_positions", None)
+    if not callable(get_open_positions):
+        return False, 0.0
+
+    open_positions = get_open_positions()
+    unrealized_pnl = sum(
+        float(position.get("unrealized_pnl", 0.0) or 0.0)
+        for position in open_positions
+    )
+    return bool(open_positions), unrealized_pnl
+
+
 # --- CORE TRADING LOOP WRAPPER ---
 def run_strategy_loop(config: MappingProxyType[str, Any]):
     try:
@@ -137,21 +169,20 @@ async def get_status():
             "message": "Bot is not yet initialized",
         }
 
-    # Access PositionManager through the active strategy instance
-    pos_summary = state.strategy_instance.position_manager.get_summary() if hasattr(state.strategy_instance,
-                                                                                    'position_manager') else {}
+    active_trade, unrealized_pnl = summarize_strategy_position(
+        state.strategy_instance
+    )
 
     runner = state.runner
+    workbook = runner.trader.last_export_path if runner is not None else None
     return {
         "status": state.lifecycle_status,
-        "active_trade": pos_summary.get('has_position', False),
-        "pnl": pos_summary.get('unrealized_pnl', 0.0),
+        "active_trade": active_trade,
+        "pnl": unrealized_pnl,
         "params": state.current_params,
-        "workbook": (
-            runner.trader.last_export_path if runner is not None else None
-        ),
+        "workbook": str(workbook) if workbook else None,
         "finalization_errors": (
-            list(runner.trader.finalization_errors)
+            [str(error) for error in runner.trader.finalization_errors]
             if runner is not None
             else []
         ),
@@ -165,7 +196,7 @@ async def start_bot(config: Dict[str, Any]):
         if state.is_running:
             raise HTTPException(status_code=400, detail="Bot is already running")
 
-    config_dict = dict(config)
+    config_dict = normalize_cloud_runtime_paths(dict(config))
     frozen_config = validate_and_freeze_config(config_dict)
     if not isinstance(frozen_config, MappingProxyType):
         raise TypeError(

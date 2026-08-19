@@ -6,7 +6,12 @@ import subprocess
 import sys
 import unittest
 
-from myQuant.main import app
+from myQuant.main import (
+    app,
+    normalize_cloud_runtime_paths,
+    summarize_strategy_position,
+)
+from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.live.profiles.stream_live import build_executor
 from myQuant.live.runtime_composition import (
     PRODUCTION_FACTORIES,
@@ -33,6 +38,46 @@ class RuntimeSmokeTests(unittest.TestCase):
 
         self.assertIn("websockets==16.1.1", requirements.splitlines())
         self.assertIn('"--ws", "websockets-sansio"', dockerfile)
+
+    def test_cloud_runtime_replaces_client_storage_paths(self) -> None:
+        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+        config["scrip_master"]["cache_path"] = r"C:\client\master.json"
+        config["regime_detection"]["storage_path"] = (
+            r"C:\client\regime.json"
+        )
+
+        normalized = normalize_cloud_runtime_paths(config)
+
+        self.assertEqual(
+            normalized["scrip_master"]["cache_path"],
+            str(RUNTIME_DATA_DIR / "smartapi" / "OpenAPIScripMaster.json"),
+        )
+        self.assertEqual(
+            normalized["regime_detection"]["storage_path"],
+            str(
+                RUNTIME_DATA_DIR
+                / "VRmarketRegime"
+                / "CallVRdata"
+                / "regime_storage.json"
+            ),
+        )
+        self.assertEqual(config["scrip_master"]["cache_path"], r"C:\client\master.json")
+
+    def test_cloud_status_uses_open_positions_api(self) -> None:
+        class PositionManagerStub:
+            def get_open_positions(self):
+                return [
+                    {"unrealized_pnl": 12.5},
+                    {"unrealized_pnl": -2.0},
+                ]
+
+        class StrategyStub:
+            position_manager = PositionManagerStub()
+
+        active_trade, pnl = summarize_strategy_position(StrategyStub())
+
+        self.assertTrue(active_trade)
+        self.assertEqual(pnl, 10.5)
 
     def test_file_paper_defaults_validate_and_freeze(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)

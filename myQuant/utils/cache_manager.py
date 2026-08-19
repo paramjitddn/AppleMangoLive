@@ -96,6 +96,10 @@ def resolve_contract_metadata(config: Mapping[str, Any]) -> ContractMetadata:
         try:
             rows = _refresh_master(path, url, timeout)
             fresh = True
+            master_as_of = datetime.fromtimestamp(
+                path.stat().st_mtime,
+                tz=market_timezone(),
+            )
         except Exception as exc:
             refresh_error = f"SCRIP_MASTER_REFRESH_FAILED:{exc}"
     if not rows and path.exists():

@@ -20,7 +20,13 @@ RUN addgroup --system panther \
 USER panther
 
 ENV MYQUANT_DATA_DIR=/data \
-    MYQUANT_HEADLESS=1
+    MYQUANT_HEADLESS=1 \
+    PYTHONPATH=/app
+
+# Third-party broker libraries create relative runtime folders such as
+# ``logs``. Keep every such write under the persistent, writable data volume
+# rather than the read-only application directory.
+WORKDIR /data
 
 EXPOSE 8000
 
