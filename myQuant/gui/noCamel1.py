@@ -75,6 +75,7 @@ from myQuant.utils.config_helper import (
     ConfigAccessor,
     RunProfile,
     create_config_from_defaults,
+    config_to_json_dict,
     validate_and_freeze_config,
     validate_config,
     freeze_config,
@@ -6273,7 +6274,8 @@ class UnifiedTradingGUI(tk.Tk):
             # --- PATH B: CLOUD PAPER EXECUTION ---
             try:
                 # Send Config to Server
-                resp = requests.post(f"{CLOUD_URL}/start", json=dict(config), timeout=5)
+                payload = config_to_json_dict(config)
+                resp = requests.post(f"{CLOUD_URL}/start", json=payload, timeout=5)
                 if resp.status_code == 200:
                     self.cloud_paper_active = True
                     self._update_ft_result_box(

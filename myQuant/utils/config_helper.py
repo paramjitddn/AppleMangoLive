@@ -1432,6 +1432,38 @@ def freeze_config(cfg: Dict[str, Any]) -> MappingProxyType:
     return _recursive_freeze(deepcopy(cfg))
 
 
+def config_to_json_dict(config: Any) -> Dict[str, Any]:
+    """Return a detached JSON-compatible copy of a frozen configuration."""
+    def normalize(value: Any) -> Any:
+        if isinstance(value, (dict, MappingProxyType)):
+            return {
+                str(key): normalize(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        if isinstance(value, (set, frozenset)):
+            normalized = [normalize(item) for item in value]
+            return sorted(
+                normalized,
+                key=lambda item: json.dumps(item, sort_keys=True, default=str),
+            )
+        if isinstance(value, Enum):
+            return value.value
+        if isinstance(value, Path):
+            return str(value)
+        return deepcopy(value)
+
+    payload = normalize(config)
+    if not isinstance(payload, dict):
+        raise TypeError("config_to_json_dict expects a mapping configuration")
+
+    # Fail at the conversion boundary with an actionable error instead of
+    # allowing requests to fail later while preparing the HTTP request.
+    json.dumps(payload)
+    return payload
+
+
 def validate_and_freeze_config(
     config: Dict[str, Any],
 ) -> MappingProxyType:

@@ -1,4 +1,5 @@
 from types import MappingProxyType
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,6 +14,7 @@ from myQuant.live.runtime_composition import (
 )
 from myQuant.utils.config_helper import (
     RunProfile,
+    config_to_json_dict,
     create_config_from_defaults,
     validate_and_freeze_config,
 )
@@ -37,6 +39,17 @@ class RuntimeSmokeTests(unittest.TestCase):
         self.assertIsInstance(frozen, MappingProxyType)
         self.assertEqual(frozen["run_profile"], "STREAM_PAPER")
         self.assertEqual(frozen["execution"]["kind"], "PAPER")
+
+    def test_frozen_stream_config_converts_to_json_payload(self) -> None:
+        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+        frozen = validate_and_freeze_config(config)
+
+        payload = config_to_json_dict(frozen)
+
+        self.assertIsInstance(payload, dict)
+        self.assertIsInstance(payload["execution"], dict)
+        self.assertEqual(payload["run_profile"], "STREAM_PAPER")
+        json.dumps(payload)
 
     def test_stream_paper_runtime_composes_offline(self) -> None:
         master_path = (
