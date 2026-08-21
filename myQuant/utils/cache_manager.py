@@ -70,6 +70,30 @@ def _refresh_master(path: Path, url: str, timeout: float) -> list[Mapping[str, A
     return [row for row in payload if isinstance(row, Mapping)]
 
 
+def refresh_openapi_scrip_master(master_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Refresh the cloud-owned OpenAPI script master atomically.
+
+    This is intentionally separate from ``refresh_symbol_cache``: the GUI's
+    autocomplete cache is a compact symbol/token mapping, while the trading
+    runtime requires the broker's complete OpenAPI contract list.
+    """
+    path = Path(str(master_config["cache_path"]))
+    url = str(master_config["url"])
+    timeout = float(master_config["request_timeout_seconds"])
+    rows = _refresh_master(path, url, timeout)
+    if not rows:
+        raise ValueError("Scrip Master response contained no contract rows")
+    refreshed_at = datetime.fromtimestamp(
+        path.stat().st_mtime,
+        tz=market_timezone(),
+    )
+    return {
+        "path": str(path),
+        "contracts": len(rows),
+        "refreshed_at": refreshed_at.isoformat(),
+    }
+
+
 def resolve_contract_metadata(config: Mapping[str, Any]) -> ContractMetadata:
     """Refresh and validate the selected stream contract from broker metadata.
 

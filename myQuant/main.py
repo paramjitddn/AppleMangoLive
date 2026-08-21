@@ -11,8 +11,10 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse
 
 from myQuant.live.server_runner import UnifiedForwardTestRunner
-from myQuant.config.defaults import RUNTIME_DATA_DIR
+from myQuant.config.defaults import DEFAULT_CONFIG, RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import validate_and_freeze_config
+from myQuant.utils.cache_manager import refresh_openapi_scrip_master
+from myQuant.utils.clock import configure_market_timezone
 from myQuant.utils.cloud_artifacts import (
     acknowledge_ready_artifact,
     find_ready_artifact,
@@ -250,6 +252,34 @@ async def start_bot(config: Dict[str, Any]):
     symbol = frozen_config["instrument"]["symbol"]
     logger.info(f"API: Start command received for {symbol}")
     return {"message": "Panther Engine started successfully", "symbol": symbol}
+
+
+@app.post("/scrip-master/refresh")
+async def refresh_cloud_scrip_master():
+    """Refresh the EC2-owned OpenAPI script master through the SSH tunnel."""
+    with state.lock:
+        source_config = state.current_params or DEFAULT_CONFIG
+    config_dict = normalize_cloud_runtime_paths(source_config)
+    try:
+        # Bind the same clock SSOT used by the trading runtime. A full run
+        # configuration is not required for a pre-session cache refresh.
+        configure_market_timezone(str(config_dict["session"]["timezone"]))
+        result = await asyncio.to_thread(
+            refresh_openapi_scrip_master,
+            config_dict["scrip_master"],
+        )
+    except Exception as exc:
+        logger.exception("Cloud Scrip Master refresh failed: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Cloud Scrip Master refresh failed: {exc}",
+        ) from exc
+    logger.info(
+        "Cloud Scrip Master refreshed | contracts=%d | path=%s",
+        result["contracts"],
+        result["path"],
+    )
+    return {"status": "refreshed", **result}
 
 
 @app.get("/artifacts/{artifact_id}")

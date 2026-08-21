@@ -4104,7 +4104,11 @@ class UnifiedTradingGUI(tk.Tk):
         cache_frame.grid(row=row, column=0, columnspan=2, sticky="ew", padx=8, pady=5)
         cache_frame.columnconfigure(1, weight=1)
         
-        ttk.Button(cache_frame, text="Refresh Cache", command=self._ft_refresh_cache).grid(row=0, column=0, sticky="w")
+        ttk.Button(
+            cache_frame,
+            text="Update Cloud Live Scrip Master" if context == "live" else "Refresh Cache",
+            command=self._live_refresh_cache if context == "live" else self._ft_refresh_cache,
+        ).grid(row=0, column=0, sticky="w")
         
         # Tab-specific cache status
         if context == "live":
@@ -4114,6 +4118,23 @@ class UnifiedTradingGUI(tk.Tk):
             if not hasattr(self, 'ft_cache_status'): self.ft_cache_status = tk.StringVar(value="Cache not loaded")
             ttk.Label(cache_frame, textvariable=self.ft_cache_status, style=f'{style_prefix}Note.TLabel').grid(row=0, column=1, sticky="w", padx=10)
         row += 1
+
+        if context == "paper":
+            if not hasattr(self, "cloud_paper_cache_status"):
+                self.cloud_paper_cache_status = tk.StringVar(
+                    value="Cloud cache not loaded"
+                )
+            ttk.Button(
+                cache_frame,
+                text="Update Cloud Paper Scrip Master",
+                command=self._cloud_paper_refresh_cache,
+            ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+            ttk.Label(
+                cache_frame,
+                textvariable=self.cloud_paper_cache_status,
+                style=f'{style_prefix}Note.TLabel',
+            ).grid(row=1, column=1, sticky="w", padx=10, pady=(4, 0))
+            row += 1
 
         # Instrument Type Selection (new primary selector)
         instrument_frame = ttk.LabelFrame(frame, text="Instrument Selection", style=f'{style_prefix}TLabelframe')
@@ -4645,6 +4666,12 @@ class UnifiedTradingGUI(tk.Tk):
                     "Invalid Live Data Source",
                     "Live launch cannot use a selected file.",
                 )
+                return
+            if not messagebox.askyesno(
+                "Update Scrip Master",
+                "Update Scrip Master",
+                icon="warning",
+            ):
                 return
             selected_profile = RunProfile.STREAM_LIVE
         else:
@@ -5404,6 +5431,58 @@ class UnifiedTradingGUI(tk.Tk):
         except Exception as e:
             self.ft_cache_status.set(f"Cache refresh failed: {e}")
             logger.error(f"Cache refresh failed: {e}")
+
+    def _cloud_paper_refresh_cache(self) -> None:
+        """Refresh the EC2-owned Scrip Master for Cloud Paper."""
+        self._start_cloud_scrip_master_refresh(self.cloud_paper_cache_status)
+
+    def _live_refresh_cache(self) -> None:
+        """Refresh the EC2-owned Scrip Master for Cloud Live."""
+        self._start_cloud_scrip_master_refresh(self.live_cache_status)
+
+    def _start_cloud_scrip_master_refresh(self, status_var: tk.StringVar) -> None:
+        """Start one non-blocking cloud refresh shared by Paper and Live."""
+        if getattr(self, "_cloud_cache_refresh_active", False):
+            return
+        self._cloud_cache_refresh_active = True
+        status_var.set("Refreshing cloud Scrip Master...")
+        threading.Thread(
+            target=self._cloud_scrip_master_refresh_worker,
+            args=(status_var,),
+            daemon=True,
+        ).start()
+
+    def _cloud_scrip_master_refresh_worker(self, status_var: tk.StringVar) -> None:
+        try:
+            response = requests.post(
+                f"{CLOUD_URL}/scrip-master/refresh",
+                timeout=45,
+            )
+            response.raise_for_status()
+            result = response.json()
+            contracts = int(result.get("contracts", 0))
+            refreshed_at = result.get("refreshed_at", "unknown time")
+            status = (
+                f"Cloud Scrip Master refreshed: {contracts:,} contracts "
+                f"at {refreshed_at}"
+            )
+            self.after(0, self._complete_cloud_cache_refresh, status_var, status, None)
+        except Exception as exc:
+            logger.error("Cloud Scrip Master refresh failed: %s", exc)
+            self.after(0, self._complete_cloud_cache_refresh, status_var, None, str(exc))
+
+    def _complete_cloud_cache_refresh(
+        self,
+        status_var: tk.StringVar,
+        status: Optional[str],
+        error: Optional[str],
+    ) -> None:
+        self._cloud_cache_refresh_active = False
+        if error is not None:
+            status_var.set(f"Cloud refresh failed: {error}")
+            messagebox.showerror("Cloud Scrip Master", error)
+            return
+        status_var.set(status or "Cloud Scrip Master refreshed")
 
     def _ft_load_symbols(self):
         """Load and filter symbols based on user input"""
