@@ -44,6 +44,7 @@ utils/logger.py - Single high-performanc        # File handler - STRICT CONFIG A
 - Optional JSON event stream for reproducible backtest analysis
 """
 from types import MappingProxyType
+from datetime import datetime
 import logging
 import logging.handlers
 import os
@@ -52,11 +53,29 @@ import threading
 import time
 from typing import Optional, Any, Mapping
 
+from .clock import market_timezone
+
 _config_lock = threading.RLock()
 _setup_done = False
 
 _tick_lock = threading.RLock()
 _tick_counter = 0
+
+
+class MarketTimeFormatter(logging.Formatter):
+    """Render a log record's captured time in the bound market timezone.
+
+    ``record.created`` is logging metadata and is never supplied to trading
+    logic.  Formatting it must not read the authoritative trading clock or
+    obtain time from any external service.
+    """
+
+    def formatTime(self, record, datefmt=None):
+        captured_at = datetime.fromtimestamp(
+            record.created,
+            tz=market_timezone(),
+        )
+        return captured_at.isoformat(timespec="milliseconds")
 
 def setup_from_config(frozen_cfg: MappingProxyType) -> logging.Logger:
     """
@@ -76,9 +95,8 @@ def setup_from_config(frozen_cfg: MappingProxyType) -> logging.Logger:
         level = getattr(logging, str(log_cfg['verbosity']).upper(), logging.INFO)
         root.setLevel(level)
 
-        datefmt = "%Y-%m-%d %H:%M:%S"
         fmt_text = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-        formatter = logging.Formatter(fmt_text, datefmt)
+        formatter = MarketTimeFormatter(fmt_text)
 
         # File handler - STRICT CONFIG ACCESS
         if bool(log_cfg['log_to_file']):

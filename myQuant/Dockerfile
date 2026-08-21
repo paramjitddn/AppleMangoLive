@@ -20,6 +20,7 @@ RUN addgroup --system panther \
 USER panther
 
 ENV MYQUANT_DATA_DIR=/data \
+    MYQUANT_ARTIFACT_DIR=/exports \
     MYQUANT_HEADLESS=1 \
     PYTHONPATH=/app
 

@@ -13,11 +13,17 @@ import re
 import pandas as pd
 from datetime import datetime, date, time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Any, List, Callable, Optional, Tuple, TYPE_CHECKING
 import logging
 from threading import Thread
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import calculate_config_hash
+from myQuant.utils.cloud_artifacts import (
+    artifact_output_directory,
+    pending_path,
+    unique_final_path,
+)
 from myQuant.live.rules_sheet import (
     append_rules_worksheet,
     capture_enabled_rules,
@@ -134,6 +140,7 @@ class ForwardTestResults:
         
 
         # Select the artifact path from the validated source capability.
+        cloud_workbook_dir = None
         if self.config["data_source"]["kind"] == "FILE":
 
             detected_mode = "data"
@@ -152,11 +159,15 @@ class ForwardTestResults:
 
             detected_mode = "live"
 
+            cloud_workbook_dir = artifact_output_directory("workbook")
             results_dir = str(
-                RUNTIME_DATA_DIR
-                / "results"
-                / "Forward Test"
-                / "live"
+                cloud_workbook_dir
+                or (
+                    RUNTIME_DATA_DIR
+                    / "results"
+                    / "Forward Test"
+                    / "live"
+                )
             )
 
             logger.info("Path detection: Using live webstream mode")
@@ -197,7 +208,6 @@ class ForwardTestResults:
                 else ""
             )
             if file_path:
-                from pathlib import Path
                 csv_basename = Path(file_path).stem
                 data_source = f"-{csv_basename}"
             
@@ -208,7 +218,11 @@ class ForwardTestResults:
         filename = os.path.join(results_dir, candidate_filename)
         
         # Check if file exists and append counter if necessary
-        if os.path.exists(filename):
+        if cloud_workbook_dir is not None:
+            filename = str(
+                unique_final_path(Path(results_dir), candidate_filename)
+            )
+        elif os.path.exists(filename):
             name_root, extension = os.path.splitext(candidate_filename)
             counter = 1
             while os.path.exists(os.path.join(results_dir, f"{name_root}_{counter}{extension}")):
@@ -216,6 +230,12 @@ class ForwardTestResults:
             
             filename = os.path.join(results_dir, f"{name_root}_{counter}{extension}")
             logger.info(f"Filename collision detected. New filename: {os.path.basename(filename)}")
+
+        working_filename = (
+            str(pending_path(Path(filename)))
+            if cloud_workbook_dir is not None
+            else filename
+        )
 
         
 
@@ -276,7 +296,7 @@ class ForwardTestResults:
         append_rules_worksheet(wb, self.rules_snapshot)
         
         # Save main dashboard sheet
-        wb.save(filename)
+        wb.save(working_filename)
 
         metadata_df = pd.DataFrame(
             [
@@ -289,7 +309,7 @@ class ForwardTestResults:
             ]
         )
         with pd.ExcelWriter(
-            filename,
+            working_filename,
             engine="openpyxl",
             mode="a",
             if_sheet_exists="replace",
@@ -317,7 +337,7 @@ class ForwardTestResults:
             config_df = pd.DataFrame({"Configuration": lines})
             
             # Append new sheet to the same file using pandas ExcelWriter
-            with pd.ExcelWriter(filename, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
+            with pd.ExcelWriter(working_filename, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
                 config_df.to_excel(writer, sheet_name="Config", index=False)
                 
                 # Access the worksheet to format font size (2x increase) and bold
@@ -373,7 +393,7 @@ class ForwardTestResults:
                 log_df = pd.DataFrame({"Session Log": log_lines})
                 
                 # Append log sheet to the same file using pandas ExcelWriter
-                with pd.ExcelWriter(filename, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
+                with pd.ExcelWriter(working_filename, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
                     log_df.to_excel(writer, sheet_name="SessionLog", index=False)
                     
                     # Access the worksheet to format font
@@ -401,7 +421,7 @@ class ForwardTestResults:
                 # Links WS3 (SessionLog) to WS1 (Detailed Trades)
                 # ----------------------------------------------------------
                 try:
-                    self._append_state_vs_outcome_scorecard_sheet(filename, gui_log_text)
+                    self._append_state_vs_outcome_scorecard_sheet(working_filename, gui_log_text)
                     logger.info("âœ… StateOutcomeScorecard sheet added successfully")
                 except Exception as scorecard_err:
                     logger.error(f"âš ï¸ Failed to add StateOutcomeScorecard sheet: {scorecard_err}", exc_info=True)
@@ -417,6 +437,9 @@ class ForwardTestResults:
             logger.error(f"⚠️ Failed to add Session Log sheet: {e}", exc_info=True)
             logger.warning("Main dashboard still saved - Config sheet is supplementary")
         
+        if working_filename != filename:
+            os.replace(working_filename, filename)
+
         # Enhanced logging with full path confirmation
         logger.info("=" * 80)
         logger.info("FORWARD TEST RESULTS EXPORT COMPLETED")

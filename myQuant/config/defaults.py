@@ -186,9 +186,10 @@ COMMON_CONFIG: Dict[str, Any] = {
 
         # first_entry_ignore_time_space still controls classification matching.
         # first_entry_max_lots is retained for legacy ALLOW_LIST mode only and is
-        # ignored in CLASSIFY_ONLY mode; baseline lots pass through unchanged.
+        # ignored in CLASSIFY_ONLY mode; the executable first-trade cap is
+        # risk.first_trade_lots below.
         "first_entry_ignore_time_space": True,
-        "first_entry_max_lots": 5,
+        "first_entry_max_lots": 2,
 
         # Expiry handling. Current classification rows use expiry_mode=ANY.
         "expiry_day_awareness_enabled": True,
@@ -420,8 +421,8 @@ COMMON_CONFIG: Dict[str, Any] = {
         "trail_distance_points": 8.0,
         "risk_per_trade_percent": 5.0,
         # Safety baseline: the first entry of each trading date is always
-        # limited to one lot, independent of entry-rule classification.
-        "first_trade_lots": 6,
+        # limited to two lots, independent of entry-rule classification.
+        "first_trade_lots": 2,
         "commission_percent": 0.03,
         "commission_per_trade": 0.0,
         "tick_size": 0.05,

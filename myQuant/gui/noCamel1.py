@@ -88,8 +88,9 @@ from myQuant.live.runtime_composition import (
 )
 from myQuant.live.forward_test_results import ForwardTestResults
 
-from myQuant.config.defaults import DEFAULT_CONFIG
-from myQuant.utils.logger import setup_from_config
+from myQuant.config.defaults import DEFAULT_CONFIG, RUNTIME_DATA_DIR
+from myQuant.utils.cloud_artifacts import download_and_acknowledge_manifest
+from myQuant.utils.logger import MarketTimeFormatter, setup_from_config
 from myQuant.utils.clock import now
 
 # Build, validate and freeze the canonical config (FAIL-FAST if defaults are invalid).
@@ -857,6 +858,8 @@ class UnifiedTradingGUI(tk.Tk):
         self._connection_status_queue: queue.SimpleQueue[
             tuple[str, Dict[str, Any]]
         ] = queue.SimpleQueue()
+        self._cloud_artifact_transfer_lock = threading.Lock()
+        self._cloud_artifact_retry_at = 0.0
         
         # ⭐ CRITICAL: Create UI styles BEFORE creating any widgets
         self._create_ui_styles()
@@ -5339,9 +5342,8 @@ class UnifiedTradingGUI(tk.Tk):
             self.gui_log_handler = GuiLogHandler(self.log_text)
             
             # Set formatter to match other handlers
-            formatter = logging.Formatter(
-                "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-                datefmt="%H:%M:%S"
+            formatter = MarketTimeFormatter(
+                "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
             )
             self.gui_log_handler.setFormatter(formatter)
             
@@ -6186,6 +6188,10 @@ class UnifiedTradingGUI(tk.Tk):
                 self.ft_dummy_capital_entry.configure(state="normal")
             if hasattr(self, "ft_capital_label"):
                 self.ft_capital_label.set("Dummy Capital:")
+            threading.Thread(
+                target=self._sync_completed_cloud_artifacts_once,
+                daemon=True,
+            ).start()
 
         else:
             # 1. REVERT TO GRAY
@@ -6361,6 +6367,12 @@ class UnifiedTradingGUI(tk.Tk):
                     self.after(0, self._update_display, data)
 
                     if data.get("status") in {"stopped", "failed"}:
+                        artifacts_transferred = self._transfer_cloud_artifacts(
+                            data.get("artifacts", [])
+                        )
+                        if not artifacts_transferred:
+                            time.sleep(1)
+                            continue
                         logger.info("TELEMETRY SYNC: Cloud engine stopped session. Stopping local poll.")
                         self.telemetry_active = False
                         self.cloud_paper_active = False
@@ -6371,6 +6383,52 @@ class UnifiedTradingGUI(tk.Tk):
                 logger.error(f"TELEMETRY ERROR: Connection lost during sync: {e}")
 
             time.sleep(1) # Frequency of updates
+
+    def _sync_completed_cloud_artifacts_once(self) -> None:
+        """Recover completed artifacts when Cloud mode is selected later."""
+        try:
+            response = requests.get(f"{CLOUD_URL}/status", timeout=5)
+            response.raise_for_status()
+            self._transfer_cloud_artifacts(
+                response.json().get("artifacts", [])
+            )
+        except Exception as exc:
+            logger.info("Cloud artifact recovery is not currently available: %s", exc)
+
+    def _transfer_cloud_artifacts(self, manifest) -> bool:
+        """Download a completed manifest and acknowledge only verified files."""
+        if not manifest:
+            return True
+        if time.monotonic() < self._cloud_artifact_retry_at:
+            return False
+        if not self._cloud_artifact_transfer_lock.acquire(blocking=False):
+            return False
+        try:
+            local_root = RUNTIME_DATA_DIR / "Cloud Paper"
+            downloaded = download_and_acknowledge_manifest(
+                CLOUD_URL,
+                manifest,
+                local_root,
+            )
+            self._cloud_artifact_retry_at = 0.0
+            for path in downloaded:
+                self.after(
+                    0,
+                    self.append_log,
+                    f"✅ CLOUD ARTIFACT SAVED LOCALLY: {path}",
+                )
+            return True
+        except Exception as exc:
+            self._cloud_artifact_retry_at = time.monotonic() + 10.0
+            logger.error("Cloud artifact transfer failed; EC2 copy retained: %s", exc)
+            self.after(
+                0,
+                self.append_log,
+                f"⚠️ ARTIFACT TRANSFER RETRY PENDING: {exc}",
+            )
+            return False
+        finally:
+            self._cloud_artifact_transfer_lock.release()
 
     def _update_display(self, data):
         """Thread-safe update of tkinter labels."""

@@ -8,10 +8,18 @@ from types import MappingProxyType
 
 # --- FIX 1: Ensure these libraries are installed via pip ---
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.responses import FileResponse
 
 from myQuant.live.server_runner import UnifiedForwardTestRunner
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import validate_and_freeze_config
+from myQuant.utils.cloud_artifacts import (
+    acknowledge_ready_artifact,
+    find_ready_artifact,
+    public_artifact_manifest,
+    validate_external_artifact_spool,
+)
+from myQuant.utils.logger import MarketTimeFormatter
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO)
@@ -37,6 +45,13 @@ class WebSocketLogHandler(logging.Handler):
 ws_log_handler = WebSocketLogHandler()
 ws_log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
 logging.getLogger().addHandler(ws_log_handler)
+
+
+def enable_market_time_log_presentation() -> None:
+    """Use the already-bound market timezone for cloud log presentation."""
+    ws_log_handler.setFormatter(
+        MarketTimeFormatter('%(asctime)s - %(levelname)s - %(message)s')
+    )
 
 
 # --- 2. WEBSOCKET MANAGER ---
@@ -167,6 +182,7 @@ async def get_status():
         return {
             "status": state.lifecycle_status,
             "message": "Bot is not yet initialized",
+            "artifacts": public_artifact_manifest(),
         }
 
     active_trade, unrealized_pnl = summarize_strategy_position(
@@ -181,6 +197,7 @@ async def get_status():
         "pnl": unrealized_pnl,
         "params": state.current_params,
         "workbook": str(workbook) if workbook else None,
+        "artifacts": public_artifact_manifest(),
         "finalization_errors": (
             [str(error) for error in runner.trader.finalization_errors]
             if runner is not None
@@ -198,6 +215,8 @@ async def start_bot(config: Dict[str, Any]):
 
     config_dict = normalize_cloud_runtime_paths(dict(config))
     frozen_config = validate_and_freeze_config(config_dict)
+    validate_external_artifact_spool()
+    enable_market_time_log_presentation()
     if not isinstance(frozen_config, MappingProxyType):
         raise TypeError(
             f"freeze_config must return MappingProxyType, got {type(frozen_config)}"
@@ -231,6 +250,45 @@ async def start_bot(config: Dict[str, Any]):
     symbol = frozen_config["instrument"]["symbol"]
     logger.info(f"API: Start command received for {symbol}")
     return {"message": "Panther Engine started successfully", "symbol": symbol}
+
+
+@app.get("/artifacts/{artifact_id}")
+async def download_artifact(artifact_id: str):
+    artifact = find_ready_artifact(artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Artifact is not available")
+    return FileResponse(
+        artifact.path,
+        media_type=artifact.media_type,
+        filename=artifact.filename,
+    )
+
+
+@app.post("/artifacts/{artifact_id}/ack")
+async def acknowledge_artifact(artifact_id: str, confirmation: Dict[str, Any]):
+    try:
+        expected_size = int(confirmation["size"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Artifact acknowledgement requires an integer size",
+        ) from exc
+    try:
+        artifact = acknowledge_ready_artifact(artifact_id, expected_size)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    logger.info(
+        "Cloud artifact transferred and deleted | kind=%s | file=%s | size=%d",
+        artifact.kind,
+        artifact.filename,
+        artifact.size,
+    )
+    return {
+        "status": "acknowledged",
+        "artifact_id": artifact.artifact_id,
+    }
 
 
 @app.post("/stop")

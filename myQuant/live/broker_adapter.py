@@ -36,12 +36,15 @@ from typing import Dict, List, Mapping, Optional, Any, Callable
 
 from types import MappingProxyType
 from myQuant.config.defaults import RUNTIME_DATA_DIR
+from myQuant.utils.cloud_artifacts import (
+    artifact_output_directory,
+    pending_path,
+    unique_final_path,
+)
 
-TICK_LOG_DIR = Path(
-    os.environ.get(
-        "MYQUANT_TICK_LOG_DIR",
-        str(RUNTIME_DATA_DIR / "LiveTickPrice"),
-    )
+_cloud_tick_log_dir = artifact_output_directory("tick_log")
+TICK_LOG_DIR = _cloud_tick_log_dir or Path(
+    os.environ.get("MYQUANT_TICK_LOG_DIR", str(RUNTIME_DATA_DIR / "LiveTickPrice"))
 )
 
 logger = logging.getLogger(__name__)
@@ -191,9 +194,11 @@ class BrokerAdapter:
             fname = f"livePrice_{symbol_clean}_{date}_{eh:02d}{em:02d}.csv"
             
             # Open file with buffered I/O for performance
-            tick_log_path = TICK_LOG_DIR / fname
+            tick_log_path = unique_final_path(TICK_LOG_DIR, fname)
+            tick_pending_path = pending_path(tick_log_path)
             self.tick_capture_path = tick_log_path
-            self.tick_file = tick_log_path.open("w", newline="", encoding="utf-8", buffering=8192)
+            self.tick_capture_pending_path = tick_pending_path
+            self.tick_file = tick_pending_path.open("w", newline="", encoding="utf-8", buffering=8192)
             self.tick_writer = csv.writer(self.tick_file)
             
             # Persist one canonical, replay-safe price unit. SmartAPI's
@@ -220,6 +225,7 @@ class BrokerAdapter:
     def _initialize_tick_capture_state(self) -> None:
         """Set the durable capture-health state used by finalization."""
         self.tick_capture_path: Optional[Path] = None
+        self.tick_capture_pending_path: Optional[Path] = None
         self.tick_capture_complete = True
         self.tick_capture_attempted = 0
         self.tick_capture_written = 0
@@ -712,7 +718,17 @@ class BrokerAdapter:
                 self.tick_file = None
                 self.tick_writer = None
                 self.tick_logging_enabled = False
-                logger.info("📊 Tick log saved and session ended")
+                if self.tick_capture_pending_path is None or self.tick_capture_path is None:
+                    raise RuntimeError("Tick capture publication paths are unavailable")
+                os.replace(
+                    self.tick_capture_pending_path,
+                    self.tick_capture_path,
+                )
+                self.tick_capture_pending_path = None
+                logger.info(
+                    "📊 Tick log finalized for artifact transfer: %s",
+                    self.tick_capture_path,
+                )
             except Exception as e:
                 self._record_tick_capture_failure("close", e)
     

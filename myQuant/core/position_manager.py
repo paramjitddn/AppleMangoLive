@@ -391,11 +391,11 @@ class PositionManager:
             # It applies to the first position opened on each trading date,
             # including entries that arrive with a permission-layer override.
             self.first_trade_lots = int(
-                self.config_accessor.get_risk_param("first_trade_lots", 6)
+                self.config_accessor.get_risk_param("first_trade_lots", 2)
             )
-            if self.first_trade_lots < 6:
+            if self.first_trade_lots < 1:
                 raise ValueError(
-                    f"risk.first_trade_lots must be >= 6, got {self.first_trade_lots}"
+                    f"risk.first_trade_lots must be >= 1, got {self.first_trade_lots}"
                 )
             
             # Max Lots Cap on Loss (new feature - conditional capping based on negative PnL)
