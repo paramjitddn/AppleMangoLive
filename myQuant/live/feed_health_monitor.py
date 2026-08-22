@@ -14,13 +14,12 @@ class FeedHealthMonitor:
         self._use_vwap = bool(config["strategy"]["use_vwap"])
         self._live_profile = config["run_profile"] == "STREAM_LIVE"
         self._stream_profile = config["data_source"]["kind"] == "BROKER_STREAM"
-        self._scrip_master_trusted = not self._stream_profile
-        self._scrip_master_as_of: Optional[datetime] = None
-        self._scrip_master_reason: Optional[str] = (
-            None if not self._stream_profile else "SCRIP_MASTER_NOT_OBSERVED"
-        )
-        self._scrip_master_max_age = float(
-            config["scrip_master"]["max_age_seconds"]
+        self._contract_snapshot_trusted = not self._stream_profile
+        self._contract_snapshot_as_of: Optional[datetime] = None
+        self._contract_snapshot_reason: Optional[str] = (
+            None
+            if not self._stream_profile
+            else "CONTRACT_SNAPSHOT_NOT_OBSERVED"
         )
         self._required_healthy_ticks = int(
             self._feed_health["min_consecutive_healthy_ticks_before_entry"]
@@ -135,7 +134,7 @@ class FeedHealthMonitor:
         self._strategy_readiness_reasons = normalized_reasons
         return self._rebuild_snapshot(as_of)
 
-    def record_scrip_master_observation(
+    def record_contract_snapshot_observation(
         self,
         *,
         as_of: datetime,
@@ -143,13 +142,19 @@ class FeedHealthMonitor:
         reason: Optional[str] = None,
     ) -> FeedHealthSnapshot:
         if not isinstance(as_of, datetime) or as_of.tzinfo is None:
-            raise ValueError("Scrip Master observation time must be timezone-aware")
-        self._scrip_master_trusted = bool(trusted)
-        self._scrip_master_as_of = as_of
-        self._scrip_master_reason = (
+            raise ValueError(
+                "Contract snapshot observation time must be timezone-aware"
+            )
+        self._contract_snapshot_trusted = bool(trusted)
+        self._contract_snapshot_as_of = as_of
+        self._contract_snapshot_reason = (
             None
             if trusted
-            else (str(reason).strip() if reason else "SCRIP_MASTER_UNTRUSTED")
+            else (
+                str(reason).strip()
+                if reason
+                else "CONTRACT_SNAPSHOT_UNTRUSTED"
+            )
         )
         return self._rebuild_snapshot(as_of)
 
@@ -221,7 +226,6 @@ class FeedHealthMonitor:
         return self._snapshot
 
     def record_tick(self, tick: ClassifiedTick) -> FeedHealthSnapshot:
-        self._refresh_scrip_master_staleness(tick.ingest_ts)
         self._refresh_operational_staleness(tick.ingest_ts)
         generation_matches = (
             tick.connection_generation == self._connection_generation
@@ -321,7 +325,6 @@ class FeedHealthMonitor:
     ) -> FeedHealthSnapshot:
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise ValueError("Engine clock time must be timezone-aware")
-        self._refresh_scrip_master_staleness(now)
         self._refresh_operational_staleness(now)
         current_price_trusted = False
         entry_age_ok = False
@@ -406,11 +409,21 @@ class FeedHealthMonitor:
     ) -> Optional[str]:
         if not self._connection_subscribed:
             return "FEED_DISCONNECTED"
-        if not self._scrip_master_trusted:
-            return self._scrip_master_reason or "SCRIP_MASTER_UNTRUSTED"
+        if not self._contract_snapshot_trusted:
+            return (
+                self._contract_snapshot_reason
+                or "CONTRACT_SNAPSHOT_UNTRUSTED"
+            )
         if not generation_matches:
             return "STALE_CONNECTION_GENERATION"
         if not tick.identity_valid:
+            for reason in (
+                "BROKER_TOKEN_MISSING",
+                "BROKER_TOKEN_MISMATCH",
+                "BROKER_SYMBOL_MISMATCH",
+            ):
+                if reason in tick.reasons:
+                    return reason
             return "UNRESOLVED_INSTRUMENT_IDENTITY"
         if not tick.price_valid:
             return "UNTRUSTED_PRICE"
@@ -450,8 +463,11 @@ class FeedHealthMonitor:
     ) -> str:
         if not self._connection_subscribed:
             return "FEED_DISCONNECTED"
-        if not self._scrip_master_trusted:
-            return self._scrip_master_reason or "SCRIP_MASTER_UNTRUSTED"
+        if not self._contract_snapshot_trusted:
+            return (
+                self._contract_snapshot_reason
+                or "CONTRACT_SNAPSHOT_UNTRUSTED"
+            )
         if not self._capital_trusted:
             return self._capital_reason or "MARGIN_UNHEALTHY"
         if not self._reconciliation_trusted:
@@ -503,14 +519,14 @@ class FeedHealthMonitor:
             reconciliation_reason=self._reconciliation_reason,
             strategy_ready=self._strategy_ready,
             strategy_readiness_reasons=self._strategy_readiness_reasons,
-            scrip_master_trusted=self._scrip_master_trusted,
-            scrip_master_as_of=self._scrip_master_as_of,
-            scrip_master_reason=self._scrip_master_reason,
+            contract_snapshot_trusted=self._contract_snapshot_trusted,
+            contract_snapshot_as_of=self._contract_snapshot_as_of,
+            contract_snapshot_reason=self._contract_snapshot_reason,
         )
 
     def _operational_entry_ready(self) -> bool:
         return (
-            self._scrip_master_trusted
+            self._contract_snapshot_trusted
             and self._capital_trusted
             and self._reconciliation_trusted
         )
@@ -541,18 +557,6 @@ class FeedHealthMonitor:
         ):
             self._reconciliation_trusted = False
             self._reconciliation_reason = "BROKER_RECONCILIATION_STALE"
-
-    def _refresh_scrip_master_staleness(self, now: datetime) -> None:
-        if not self._stream_profile or not self._scrip_master_trusted:
-            return
-        if self._scrip_master_as_of is None:
-            self._scrip_master_trusted = False
-            self._scrip_master_reason = "SCRIP_MASTER_NOT_OBSERVED"
-            return
-        age = (now - self._scrip_master_as_of).total_seconds()
-        if age < 0.0 or age > self._scrip_master_max_age:
-            self._scrip_master_trusted = False
-            self._scrip_master_reason = "SCRIP_MASTER_STALE"
 
     def _rebuild_snapshot(self, as_of: datetime) -> FeedHealthSnapshot:
         operational_ready = self._operational_entry_ready()

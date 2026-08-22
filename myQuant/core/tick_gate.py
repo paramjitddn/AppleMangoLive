@@ -48,9 +48,9 @@ class FeedHealthSnapshot:
     reconciliation_reason: Optional[str] = None
     strategy_ready: bool = True
     strategy_readiness_reasons: Tuple[str, ...] = ()
-    scrip_master_trusted: bool = True
-    scrip_master_as_of: Optional[datetime] = None
-    scrip_master_reason: Optional[str] = None
+    contract_snapshot_trusted: bool = True
+    contract_snapshot_as_of: Optional[datetime] = None
+    contract_snapshot_reason: Optional[str] = None
 
     @property
     def entry_streak_ready(self) -> bool:
@@ -149,6 +149,20 @@ class TickClassifier:
             reasons.append("SOURCE_MISSING")
         if not symbol and not symbol_optional:
             reasons.append("SYMBOL_MISSING")
+        if source == "BROKER_STREAM":
+            snapshot = self._config["instrument"]["contract_snapshot"]
+            expected_symbol = str(snapshot["symbol"])
+            expected_token = str(snapshot["token"])
+            broker_token = str(raw_tick.get("instrument_token", "") or "")
+            if not broker_token:
+                identity_valid = False
+                reasons.append("BROKER_TOKEN_MISSING")
+            elif broker_token != expected_token:
+                identity_valid = False
+                reasons.append("BROKER_TOKEN_MISMATCH")
+            if symbol != expected_symbol:
+                identity_valid = False
+                reasons.append("BROKER_SYMBOL_MISMATCH")
         ingest_ts = self._parse_timestamp(raw_tick.get("ingest_ts"))
         if ingest_ts is None:
             raise ValueError("raw_tick.ingest_ts is required")

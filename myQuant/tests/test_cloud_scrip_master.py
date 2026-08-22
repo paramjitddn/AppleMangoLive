@@ -1,11 +1,21 @@
+from datetime import datetime, timezone
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from myQuant.utils.cache_manager import refresh_openapi_scrip_master
+from fastapi import HTTPException
+from myQuant.core.tick_gate import TickClassifier
+from myQuant.main import app, start_bot
+from myQuant.utils.config_helper import RunProfile, create_config_from_defaults
+from myQuant.utils.cache_manager import (
+    build_contract_snapshot_from_cache,
+    fetch_and_cache_symbols,
+)
 from myQuant.utils.clock import configure_market_timezone
+from myQuant.utils.contract_snapshot import CONTRACT_SNAPSHOT_SCHEMA
 
 
 class _MasterResponse:
@@ -19,71 +29,123 @@ class _MasterResponse:
         return self._payload
 
 
-class CloudScripMasterTests(unittest.TestCase):
+class ContractSnapshotTests(unittest.TestCase):
     def setUp(self):
         configure_market_timezone("Asia/Kolkata")
+        self.row = {
+            "symbol": "NIFTY25AUG2624000CE",
+            "token": "12345",
+            "exch_seg": "NFO",
+            "lotsize": "75",
+            "tick_size": "5.000000",
+            "instrumenttype": "OPTIDX",
+            "expiry": "25AUG2026",
+        }
 
-    def test_cloud_refresh_writes_complete_master_atomically(self):
-        payload = [
-            {
-                "symbol": "NIFTY25AUG2624000CE",
-                "token": "12345",
-                "exch_seg": "NFO",
-                "lotsize": "75",
-            }
-        ]
-        with tempfile.TemporaryDirectory() as directory, patch(
+    def _temporary_directory(self):
+        return tempfile.TemporaryDirectory()
+
+    def test_laptop_refresh_writes_master_and_compact_cache(self):
+        with self._temporary_directory() as directory, patch(
             "myQuant.utils.cache_manager.requests.get",
-            return_value=_MasterResponse(payload),
-        ) as get_mock:
-            path = Path(directory) / "smartapi" / "OpenAPIScripMaster.json"
-            result = refresh_openapi_scrip_master(
-                {
-                    "cache_path": str(path),
-                    "url": "https://example.test/master.json",
-                    "request_timeout_seconds": 15,
-                }
-            )
-
-            self.assertEqual(result["contracts"], 1)
-            self.assertTrue(path.exists())
-            self.assertNotIn(".tmp", path.read_text(encoding="utf-8"))
-            self.assertEqual(path.read_text(encoding="utf-8").count("NIFTY25AUG2624000CE"), 1)
-            get_mock.assert_called_once_with(
-                "https://example.test/master.json",
-                timeout=15.0,
-            )
-
-    def test_empty_cloud_master_is_rejected(self):
-        with tempfile.TemporaryDirectory() as directory, patch(
-            "myQuant.utils.cache_manager.requests.get",
-            return_value=_MasterResponse([]),
+            return_value=_MasterResponse([self.row]),
         ):
-            with self.assertRaisesRegex(ValueError, "no contract rows"):
-                refresh_openapi_scrip_master(
-                    {
-                        "cache_path": str(Path(directory) / "master.json"),
-                        "url": "https://example.test/master.json",
-                        "request_timeout_seconds": 15,
-                    }
+            cache_path = Path(directory) / "smartapi" / "symbol_cache.json"
+            symbols = fetch_and_cache_symbols(
+                str(cache_path),
+                "https://example.test/master.json",
+            )
+
+            master_path = cache_path.with_name("OpenAPIScripMaster.json")
+            self.assertEqual(symbols[self.row["symbol"]], self.row["token"])
+            self.assertEqual(json.loads(master_path.read_text("utf-8")), [self.row])
+            self.assertFalse(master_path.with_suffix(".json.tmp").exists())
+            self.assertFalse(Path(f"{cache_path}.tmp").exists())
+
+    def test_snapshot_is_built_from_exact_laptop_row(self):
+        with self._temporary_directory() as directory:
+            path = Path(directory) / "OpenAPIScripMaster.json"
+            path.write_text(json.dumps([self.row]), encoding="utf-8")
+
+            snapshot = build_contract_snapshot_from_cache(
+                symbol=self.row["symbol"],
+                token=self.row["token"],
+                exchange="NFO",
+                instrument_type="Index Options",
+                fallback_tick_size=0.05,
+                master_path=str(path),
+            )
+
+        self.assertEqual(snapshot["schema_version"], CONTRACT_SNAPSHOT_SCHEMA)
+        self.assertEqual(snapshot["lot_size"], 75)
+        self.assertEqual(snapshot["tick_size"], 0.05)
+        self.assertEqual(snapshot["instrument_type"], "OPTIDX")
+        self.assertEqual(len(snapshot["source_row_sha256"]), 64)
+
+    def test_snapshot_rejects_a_symbol_token_pair_not_in_master(self):
+        with self._temporary_directory() as directory:
+            path = Path(directory) / "OpenAPIScripMaster.json"
+            path.write_text(json.dumps([self.row]), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "not present"):
+                build_contract_snapshot_from_cache(
+                    symbol=self.row["symbol"],
+                    token="wrong-token",
+                    exchange="NFO",
+                    instrument_type="Index Options",
+                    fallback_tick_size=0.05,
+                    master_path=str(path),
                 )
 
-    def test_cloud_refresh_endpoint_returns_remote_refresh_result(self):
-        from myQuant.main import refresh_cloud_scrip_master
+    def test_ec2_has_no_scrip_master_refresh_route(self):
+        paths = {route.path for route in app.routes}
+        self.assertNotIn("/scrip-master/refresh", paths)
 
-        expected = {
-            "path": "/data/smartapi/OpenAPIScripMaster.json",
-            "contracts": 123,
-            "refreshed_at": "2026-08-21T12:00:00+05:30",
+    def test_ec2_rejects_stream_start_without_snapshot_before_thread_start(self):
+        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(start_bot(config))
+
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("contract_snapshot", raised.exception.detail)
+
+    def test_broker_tick_token_must_match_snapshot(self):
+        config = {
+            "feed_health": {
+                "max_consecutive_duplicate_exchange_timestamps": 5,
+                "max_price_jump_fraction": 0.2,
+                "require_monotonic_exchange_timestamp": True,
+                "max_clock_delta_sec": 3.0,
+            },
+            "instrument": {
+                "contract_snapshot": {
+                    "symbol": self.row["symbol"],
+                    "token": self.row["token"],
+                }
+            },
         }
-        with patch(
-            "myQuant.main.refresh_openapi_scrip_master",
-            return_value=expected,
-        ) as refresh_mock:
-            result = asyncio.run(refresh_cloud_scrip_master())
+        classifier = TickClassifier(config)
+        instant = datetime.now(timezone.utc)
+        base_tick = {
+            "source": "BROKER_STREAM",
+            "symbol": self.row["symbol"],
+            "instrument_token": self.row["token"],
+            "raw_price": 10000,
+            "raw_volume": 10,
+            "exchange_timestamp": instant,
+            "ingest_ts": instant,
+        }
 
-        self.assertEqual(result, {"status": "refreshed", **expected})
-        refresh_mock.assert_called_once()
+        matched = classifier.classify(base_tick, connection_generation=1)
+        mismatched = classifier.classify(
+            {**base_tick, "instrument_token": "99999"},
+            connection_generation=1,
+        )
+
+        self.assertTrue(matched.identity_valid)
+        self.assertFalse(mismatched.identity_valid)
+        self.assertIn("BROKER_TOKEN_MISMATCH", mismatched.reasons)
 
 
 if __name__ == "__main__":

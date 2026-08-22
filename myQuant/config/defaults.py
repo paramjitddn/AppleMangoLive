@@ -109,20 +109,13 @@ COMMON_CONFIG: Dict[str, Any] = {
         "max_price_staleness_sec_monitor": 60.0,
         "max_clock_delta_sec": 3.0,
         "max_price_jump_fraction": 0.20,
+        "max_contract_snapshot_age_sec": 86400.0,
         "require_monotonic_exchange_timestamp": True,
         "open_position_untrusted_price_critical_sec": 60.0,
         "margin_refresh_interval_sec": 30.0,
         "max_margin_staleness_sec": 60.0,
         "reconciliation_interval_sec": 30.0,
         "max_reconciliation_staleness_sec": 60.0,
-    },
-    "scrip_master": {
-        "url": "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
-        "cache_path": str(
-            RUNTIME_DATA_DIR / "smartapi" / "OpenAPIScripMaster.json"
-        ),
-        "max_age_seconds": 86400.0,
-        "request_timeout_seconds": 15.0,
     },
     # ------------------------------------------------------------------
     # TP2 Recovery State Tracker Removed

@@ -129,25 +129,31 @@ class LiveTrader:
         self.capital = components.capital
         self.tick_classifier = TickClassifier(config)
         self.feed_health_monitor = FeedHealthMonitor(config)
-        self.contract_metadata = getattr(self.source, "scrip_master_status", None)
+        self.contract_snapshot = getattr(
+            self.source,
+            "contract_snapshot_status",
+            None,
+        )
         contract_lot_size = None
         if config["data_source"]["kind"] == "BROKER_STREAM":
-            if self.contract_metadata is None:
-                raise RuntimeError("Broker stream did not provide Scrip Master status")
-            self.feed_health_monitor.record_scrip_master_observation(
-                as_of=self.contract_metadata.as_of,
-                trusted=self.contract_metadata.fresh,
-                reason=self.contract_metadata.reason,
+            if self.contract_snapshot is None:
+                raise RuntimeError(
+                    "Broker stream did not provide a contract snapshot"
+                )
+            self.feed_health_monitor.record_contract_snapshot_observation(
+                as_of=self.contract_snapshot.master_as_of,
+                trusted=True,
             )
-            if self.contract_metadata.fresh:
-                contract_lot_size = self.contract_metadata.lot_size
+            contract_lot_size = self.contract_snapshot.lot_size
             logger.info(
-                "[SCRIP MASTER] symbol=%s | token=%s | lot_size=%s | fresh=%s | reason=%s",
-                self.contract_metadata.symbol,
-                self.contract_metadata.token,
-                self.contract_metadata.lot_size,
-                self.contract_metadata.fresh,
-                self.contract_metadata.reason or "NONE",
+                "[CONTRACT SNAPSHOT] symbol=%s | token=%s | exchange=%s | "
+                "lot_size=%s | master_as_of=%s | row_sha256=%s",
+                self.contract_snapshot.symbol,
+                self.contract_snapshot.token,
+                self.contract_snapshot.exchange,
+                self.contract_snapshot.lot_size,
+                self.contract_snapshot.master_as_of.isoformat(),
+                self.contract_snapshot.source_row_sha256,
             )
         self._engine_events: queue.SimpleQueue[EngineEvent] = (
             queue.SimpleQueue()

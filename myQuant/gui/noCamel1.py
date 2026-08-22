@@ -80,7 +80,11 @@ from myQuant.utils.config_helper import (
     validate_config,
     freeze_config,
 )
-from myQuant.utils.cache_manager import refresh_symbol_cache, load_symbol_cache
+from myQuant.utils.cache_manager import (
+    build_contract_snapshot_from_cache,
+    load_symbol_cache,
+    refresh_symbol_cache,
+)
 from myQuant.live.trader import LiveTrader
 from myQuant.live.runtime_composition import (
     PRODUCTION_FACTORIES,
@@ -4106,35 +4110,22 @@ class UnifiedTradingGUI(tk.Tk):
         
         ttk.Button(
             cache_frame,
-            text="Update Cloud Live Scrip Master" if context == "live" else "Refresh Cache",
+            text=(
+                "Update Live Scrip Master"
+                if context == "live"
+                else "Update Paper Scrip Master"
+            ),
             command=self._live_refresh_cache if context == "live" else self._ft_refresh_cache,
         ).grid(row=0, column=0, sticky="w")
         
         # Tab-specific cache status
         if context == "live":
-            if not hasattr(self, 'live_cache_status'): self.live_cache_status = tk.StringVar(value="Cloud cache not loaded")
+            if not hasattr(self, 'live_cache_status'): self.live_cache_status = tk.StringVar(value="Laptop Scrip Master not loaded")
             ttk.Label(cache_frame, textvariable=self.live_cache_status, style=f'{style_prefix}Note.TLabel').grid(row=0, column=1, sticky="w", padx=10)
         else:
-            if not hasattr(self, 'ft_cache_status'): self.ft_cache_status = tk.StringVar(value="Cache not loaded")
+            if not hasattr(self, 'ft_cache_status'): self.ft_cache_status = tk.StringVar(value="Laptop Scrip Master not loaded")
             ttk.Label(cache_frame, textvariable=self.ft_cache_status, style=f'{style_prefix}Note.TLabel').grid(row=0, column=1, sticky="w", padx=10)
         row += 1
-
-        if context == "paper":
-            if not hasattr(self, "cloud_paper_cache_status"):
-                self.cloud_paper_cache_status = tk.StringVar(
-                    value="Cloud cache not loaded"
-                )
-            ttk.Button(
-                cache_frame,
-                text="Update Cloud Paper Scrip Master",
-                command=self._cloud_paper_refresh_cache,
-            ).grid(row=1, column=0, sticky="w", pady=(4, 0))
-            ttk.Label(
-                cache_frame,
-                textvariable=self.cloud_paper_cache_status,
-                style=f'{style_prefix}Note.TLabel',
-            ).grid(row=1, column=1, sticky="w", padx=10, pady=(4, 0))
-            row += 1
 
         # Instrument Type Selection (new primary selector)
         instrument_frame = ttk.LabelFrame(frame, text="Instrument Selection", style=f'{style_prefix}TLabelframe')
@@ -5423,66 +5414,64 @@ class UnifiedTradingGUI(tk.Tk):
             return f"Error retrieving log text: {e}"
 
     def _ft_refresh_cache(self):
-        """Refresh symbol cache for forward testing"""
-        try:
-            refresh_symbol_cache()
-            self.ft_cache_status.set("Cache refreshed successfully")
-            logger.info("Symbol cache refreshed")
-        except Exception as e:
-            self.ft_cache_status.set(f"Cache refresh failed: {e}")
-            logger.error(f"Cache refresh failed: {e}")
-
-    def _cloud_paper_refresh_cache(self) -> None:
-        """Refresh the EC2-owned Scrip Master for Cloud Paper."""
-        self._start_cloud_scrip_master_refresh(self.cloud_paper_cache_status)
+        """Refresh the laptop master used by Paper stream selection."""
+        self._start_laptop_scrip_master_refresh(self.ft_cache_status)
 
     def _live_refresh_cache(self) -> None:
-        """Refresh the EC2-owned Scrip Master for Cloud Live."""
-        self._start_cloud_scrip_master_refresh(self.live_cache_status)
+        """Refresh the same laptop master used by Live selection."""
+        self._start_laptop_scrip_master_refresh(self.live_cache_status)
 
-    def _start_cloud_scrip_master_refresh(self, status_var: tk.StringVar) -> None:
-        """Start one non-blocking cloud refresh shared by Paper and Live."""
-        if getattr(self, "_cloud_cache_refresh_active", False):
+    def _start_laptop_scrip_master_refresh(
+        self,
+        status_var: tk.StringVar,
+    ) -> None:
+        """Start one non-blocking laptop refresh shared by both tabs."""
+        if getattr(self, "_local_cache_refresh_active", False):
             return
-        self._cloud_cache_refresh_active = True
-        status_var.set("Refreshing cloud Scrip Master...")
+        self._local_cache_refresh_active = True
+        status_var.set("Refreshing laptop Scrip Master...")
         threading.Thread(
-            target=self._cloud_scrip_master_refresh_worker,
+            target=self._laptop_scrip_master_refresh_worker,
             args=(status_var,),
             daemon=True,
         ).start()
 
-    def _cloud_scrip_master_refresh_worker(self, status_var: tk.StringVar) -> None:
+    def _laptop_scrip_master_refresh_worker(
+        self,
+        status_var: tk.StringVar,
+    ) -> None:
         try:
-            response = requests.post(
-                f"{CLOUD_URL}/scrip-master/refresh",
-                timeout=45,
+            contracts = refresh_symbol_cache()
+            status = f"Laptop Scrip Master refreshed: {contracts:,} contracts"
+            self.after(
+                0,
+                self._complete_laptop_cache_refresh,
+                status_var,
+                status,
+                None,
             )
-            response.raise_for_status()
-            result = response.json()
-            contracts = int(result.get("contracts", 0))
-            refreshed_at = result.get("refreshed_at", "unknown time")
-            status = (
-                f"Cloud Scrip Master refreshed: {contracts:,} contracts "
-                f"at {refreshed_at}"
-            )
-            self.after(0, self._complete_cloud_cache_refresh, status_var, status, None)
         except Exception as exc:
-            logger.error("Cloud Scrip Master refresh failed: %s", exc)
-            self.after(0, self._complete_cloud_cache_refresh, status_var, None, str(exc))
+            logger.error("Laptop Scrip Master refresh failed: %s", exc)
+            self.after(
+                0,
+                self._complete_laptop_cache_refresh,
+                status_var,
+                None,
+                str(exc),
+            )
 
-    def _complete_cloud_cache_refresh(
+    def _complete_laptop_cache_refresh(
         self,
         status_var: tk.StringVar,
         status: Optional[str],
         error: Optional[str],
     ) -> None:
-        self._cloud_cache_refresh_active = False
+        self._local_cache_refresh_active = False
         if error is not None:
-            status_var.set(f"Cloud refresh failed: {error}")
-            messagebox.showerror("Cloud Scrip Master", error)
+            status_var.set(f"Laptop refresh failed: {error}")
+            messagebox.showerror("Scrip Master", error)
             return
-        status_var.set(status or "Cloud Scrip Master refreshed")
+        status_var.set(status or "Laptop Scrip Master refreshed")
 
     def _ft_load_symbols(self):
         """Load and filter symbols based on user input"""
@@ -5684,8 +5673,12 @@ class UnifiedTradingGUI(tk.Tk):
         config_dict["instrument"]["exchange"] = self.ft_exchange.get()
         
         # 3. SYMBOL SELECTION (Only required for live trading, not data simulation)
-        user_symbol = self.ft_symbol.get().strip()
-        user_token = self.ft_token.get().strip()
+        if selected_profile is RunProfile.STREAM_LIVE:
+            user_symbol = self.live_symbol.get().strip()
+            user_token = self.live_token.get().strip()
+        else:
+            user_symbol = self.ft_symbol.get().strip()
+            user_token = self.ft_token.get().strip()
         
         # Only validate symbols/tokens for live trading (not for file simulation)
         is_file_simulation = self.ft_use_file_simulation.get()
@@ -5736,6 +5729,29 @@ class UnifiedTradingGUI(tk.Tk):
         
         config_dict["instrument"]["symbol"] = user_symbol
         config_dict["instrument"]["token"] = user_token
+        if config_dict["data_source"]["kind"] == "BROKER_STREAM":
+            try:
+                contract_snapshot = build_contract_snapshot_from_cache(
+                    symbol=user_symbol,
+                    token=user_token,
+                    exchange=config_dict["instrument"]["exchange"],
+                    instrument_type=instrument_info["type"],
+                    fallback_tick_size=float(instrument_info["tick_size"]),
+                )
+            except Exception as exc:
+                logger.error("Contract snapshot creation failed: %s", exc)
+                messagebox.showerror("Scrip Master", str(exc))
+                return None
+            config_dict["instrument"]["contract_snapshot"] = contract_snapshot
+            config_dict["instrument"]["lot_size"] = contract_snapshot["lot_size"]
+            config_dict["instrument"]["tick_size"] = contract_snapshot["tick_size"]
+            # ConfigAccessor reads the selected instrument mapping. Bind that
+            # mapping to the exact immutable contract for this session.
+            selected_mapping = config_dict["instrument_mappings"][
+                selected_instrument
+            ]
+            selected_mapping["lot_size"] = contract_snapshot["lot_size"]
+            selected_mapping["tick_size"] = contract_snapshot["tick_size"]
         
         # Update strategy parameters from forward test GUI
         config_dict['strategy']['use_ema_crossover'] = self.ft_use_ema_crossover.get()
@@ -6074,7 +6090,7 @@ class UnifiedTradingGUI(tk.Tk):
         
         # 🚀 LOG FRESH CONFIG: Verify GUI values are captured
         logger.info(f"   Max Trades/Day: {config_dict['risk']['max_positions_per_day']} (from GUI: {self.ft_max_trades_per_day.get()})")
-        logger.info(f"   Symbol: {self.ft_symbol.get()}")
+        logger.info(f"   Symbol: {config_dict['instrument']['symbol']}")
         if selected_profile is not RunProfile.STREAM_LIVE:
             logger.info(
                 f"   Dummy Capital: {self.ft_dummy_capital.get()}"

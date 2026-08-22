@@ -22,6 +22,10 @@ from myQuant.config.defaults import (
     MIN_ENTRY_HEALTHY_TICKS,
     PROFILE_CONFIG,
 )
+from myQuant.utils.contract_snapshot import (
+    assert_contract_snapshot_fresh,
+    contract_snapshot_errors,
+)
 
 # Import Angel One compatibility validation
 try:
@@ -232,7 +236,6 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         'logging',
         'runtime',
         'feed_health',
-        'scrip_master',
     ]
     for s in required_sections:
         if s not in cfg:
@@ -253,20 +256,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     f"session.timezone is invalid: {timezone_name!r}"
                 )
 
-    scrip_master = cfg.get("scrip_master")
-    if not isinstance(scrip_master, dict):
-        errors.append("scrip_master must be a dictionary")
-    else:
-        for key in ("url", "cache_path", "max_age_seconds", "request_timeout_seconds"):
-            if key not in scrip_master:
-                errors.append(f"scrip_master.{key} is required")
-        for key in ("max_age_seconds", "request_timeout_seconds"):
-            if key in scrip_master:
-                try:
-                    if float(scrip_master[key]) <= 0:
-                        errors.append(f"scrip_master.{key} must be positive")
-                except (TypeError, ValueError):
-                    errors.append(f"scrip_master.{key} must be numeric")
+    errors.extend(contract_snapshot_errors(cfg))
 
     try:
         feed_health = cfg["feed_health"]
@@ -279,6 +269,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "max_price_staleness_sec_monitor",
                 "max_clock_delta_sec",
                 "max_price_jump_fraction",
+                "max_contract_snapshot_age_sec",
                 "require_monotonic_exchange_timestamp",
                 "open_position_untrusted_price_critical_sec",
                 "margin_refresh_interval_sec",
@@ -314,6 +305,9 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     price_jump = float(
                         feed_health["max_price_jump_fraction"]
                     )
+                    contract_snapshot_age = float(
+                        feed_health["max_contract_snapshot_age_sec"]
+                    )
                     critical_seconds = float(
                         feed_health[
                             "open_position_untrusted_price_critical_sec"
@@ -341,6 +335,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                         monitor_staleness,
                         clock_delta,
                         price_jump,
+                        contract_snapshot_age,
                         critical_seconds,
                         margin_refresh,
                         margin_staleness,
@@ -374,6 +369,10 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     if price_jump <= 0.0:
                         errors.append(
                             "feed_health.max_price_jump_fraction must be > 0"
+                        )
+                    if contract_snapshot_age <= 0.0:
+                        errors.append(
+                            "feed_health.max_contract_snapshot_age_sec must be > 0"
                         )
                     if margin_refresh <= 0.0:
                         errors.append(
@@ -1477,8 +1476,13 @@ def validate_and_freeze_config(
             f"{details}"
         )
     from myQuant.utils.clock import configure_market_timezone
+    from myQuant.utils.clock import now
 
     configure_market_timezone(config["session"]["timezone"])
+    try:
+        assert_contract_snapshot_fresh(config, reference_time=now())
+    except ValueError as exc:
+        raise ValueError(f"Invalid run configuration: {exc}") from exc
     return freeze_config(config)
 
 

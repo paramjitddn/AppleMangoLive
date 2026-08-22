@@ -11,39 +11,22 @@ import os
 import json
 import requests
 from datetime import datetime
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping
 from myQuant.utils.clock import market_timezone, now
+from myQuant.utils.contract_snapshot import (
+    CONTRACT_SNAPSHOT_SCHEMA,
+    hash_contract_row,
+)
 
-# Default cache file path - exactly like angelalgo windsurf
-DEFAULT_CACHE_PATH = os.path.join("smartapi", "symbol_cache.json")
+# Keep the one laptop master at the Panther project root regardless of the
+# PowerShell directory from which the GUI is launched.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CACHE_PATH = str(_PROJECT_ROOT / "smartapi" / "symbol_cache.json")
+DEFAULT_MASTER_PATH = str(
+    _PROJECT_ROOT / "smartapi" / "OpenAPIScripMaster.json"
+)
 DEFAULT_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-
-
-@dataclass(frozen=True)
-class ContractMetadata:
-    symbol: str
-    token: str
-    exchange: str
-    lot_size: Optional[int]
-    fresh: bool
-    as_of: datetime
-    reason: Optional[str] = None
-
-
-def _master_cache_is_fresh(path: Path, current_time: datetime, max_age: float) -> bool:
-    if not path.exists() or not path.is_file():
-        return False
-    try:
-        modified = datetime.fromtimestamp(
-            path.stat().st_mtime,
-            tz=market_timezone(),
-        )
-        age = (current_time - modified).total_seconds()
-        return 0.0 <= age <= max_age
-    except (OSError, ValueError, TypeError):
-        return False
 
 
 def _read_master(path: Path) -> list[Mapping[str, Any]]:
@@ -70,113 +53,92 @@ def _refresh_master(path: Path, url: str, timeout: float) -> list[Mapping[str, A
     return [row for row in payload if isinstance(row, Mapping)]
 
 
-def refresh_openapi_scrip_master(master_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Refresh the cloud-owned OpenAPI script master atomically.
-
-    This is intentionally separate from ``refresh_symbol_cache``: the GUI's
-    autocomplete cache is a compact symbol/token mapping, while the trading
-    runtime requires the broker's complete OpenAPI contract list.
-    """
-    path = Path(str(master_config["cache_path"]))
-    url = str(master_config["url"])
-    timeout = float(master_config["request_timeout_seconds"])
-    rows = _refresh_master(path, url, timeout)
-    if not rows:
-        raise ValueError("Scrip Master response contained no contract rows")
-    refreshed_at = datetime.fromtimestamp(
-        path.stat().st_mtime,
-        tz=market_timezone(),
-    )
-    return {
-        "path": str(path),
-        "contracts": len(rows),
-        "refreshed_at": refreshed_at.isoformat(),
-    }
+def _master_path_for_symbol_cache(path: str) -> Path:
+    cache_path = Path(path)
+    return cache_path.with_name("OpenAPIScripMaster.json")
 
 
-def resolve_contract_metadata(config: Mapping[str, Any]) -> ContractMetadata:
-    """Refresh and validate the selected stream contract from broker metadata.
-
-    This function is intentionally never called by FILE_PAPER composition.
-    A stale/failed master remains observable, but is never entry-authorizing.
-    """
-    current_time = now()
-    master_cfg = config["scrip_master"]
-    path = Path(str(master_cfg["cache_path"]))
-    max_age = float(master_cfg["max_age_seconds"])
-    timeout = float(master_cfg["request_timeout_seconds"])
-    url = str(master_cfg["url"])
-    fresh = _master_cache_is_fresh(path, current_time, max_age)
+def _normalize_tick_size(raw_value: Any, fallback: float) -> float:
+    """Normalize Angel's paise-denominated master value to rupees."""
     try:
-        master_as_of = datetime.fromtimestamp(
-            path.stat().st_mtime,
-            tz=market_timezone(),
-        )
-    except OSError:
-        master_as_of = current_time
-    rows: list[Mapping[str, Any]] = []
-    refresh_error: Optional[str] = None
-    if not fresh:
-        try:
-            rows = _refresh_master(path, url, timeout)
-            fresh = True
-            master_as_of = datetime.fromtimestamp(
-                path.stat().st_mtime,
-                tz=market_timezone(),
-            )
-        except Exception as exc:
-            refresh_error = f"SCRIP_MASTER_REFRESH_FAILED:{exc}"
-    if not rows and path.exists():
-        try:
-            rows = _read_master(path)
-        except Exception as exc:
-            refresh_error = refresh_error or f"SCRIP_MASTER_READ_FAILED:{exc}"
+        parsed = float(raw_value)
+    except (TypeError, ValueError):
+        parsed = float(fallback)
+    if parsed >= 1.0:
+        parsed /= 100.0
+    if parsed <= 0.0:
+        raise ValueError("Selected contract has an invalid tick size")
+    return parsed
 
-    selected_symbol = str(config["instrument"]["symbol"]).strip()
-    selected_token = str(config["instrument"].get("token", "")).strip()
+
+def build_contract_snapshot_from_cache(
+    *,
+    symbol: str,
+    token: str,
+    exchange: str,
+    instrument_type: str,
+    fallback_tick_size: float,
+    master_path: str = DEFAULT_MASTER_PATH,
+) -> dict[str, Any]:
+    """Build one immutable session snapshot from the laptop-owned master."""
+    path = Path(master_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            "Laptop Scrip Master is missing; use Update Scrip Master first"
+        )
+    rows = _read_master(path)
+    selected_symbol = str(symbol).strip()
+    selected_token = str(token).strip()
+    selected_exchange = str(exchange).strip()
     row = next(
         (
             candidate
             for candidate in rows
             if str(candidate.get("symbol", "")).strip() == selected_symbol
+            and str(candidate.get("token", "")).strip() == selected_token
         ),
         None,
     )
     if row is None:
-        return ContractMetadata(
-            selected_symbol,
-            selected_token,
-            str(config["instrument"]["exchange"]),
-            None,
-            False,
-            master_as_of,
-            refresh_error or "SCRIP_MASTER_CONTRACT_NOT_FOUND",
+        raise ValueError(
+            "Selected symbol/token is not present in the laptop Scrip Master; refresh and reselect it"
         )
-
-    broker_token = str(row.get("token", "")).strip()
-    exchange = str(row.get("exch_seg", row.get("exchange", ""))).strip()
+    broker_exchange = str(
+        row.get("exch_seg", row.get("exchange", ""))
+    ).strip()
+    if not broker_exchange or broker_exchange != selected_exchange:
+        raise ValueError(
+            "Selected exchange does not match the laptop Scrip Master contract"
+        )
     try:
         lot_size = int(float(row.get("lotsize")))
-    except (TypeError, ValueError):
-        lot_size = None
-    reason = refresh_error
-    if not fresh:
-        reason = reason or "SCRIP_MASTER_STALE"
-    elif not broker_token or lot_size is None or lot_size <= 0:
-        reason = reason or "SCRIP_MASTER_CONTRACT_METADATA_INVALID"
-    elif selected_token and broker_token != selected_token:
-        reason = "SCRIP_MASTER_TOKEN_MISMATCH"
-    elif exchange and exchange != str(config["instrument"]["exchange"]).strip():
-        reason = "SCRIP_MASTER_EXCHANGE_MISMATCH"
-    return ContractMetadata(
-        selected_symbol,
-        broker_token or selected_token,
-        exchange,
-        lot_size,
-        fresh and reason is None,
-        master_as_of,
-        reason,
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Selected contract has an invalid lot size") from exc
+    if lot_size <= 0:
+        raise ValueError("Selected contract has an invalid lot size")
+    tick_size = _normalize_tick_size(
+        row.get("tick_size", row.get("ticksize")),
+        fallback_tick_size,
     )
+    master_as_of = datetime.fromtimestamp(
+        path.stat().st_mtime,
+        tz=market_timezone(),
+    )
+    broker_instrument_type = str(
+        row.get("instrumenttype", instrument_type)
+    ).strip()
+    return {
+        "schema_version": CONTRACT_SNAPSHOT_SCHEMA,
+        "symbol": selected_symbol,
+        "token": selected_token,
+        "exchange": broker_exchange,
+        "lot_size": lot_size,
+        "tick_size": tick_size,
+        "instrument_type": broker_instrument_type,
+        "expiry": str(row.get("expiry", "")).strip() or None,
+        "master_as_of": master_as_of.isoformat(),
+        "source_row_sha256": hash_contract_row(row),
+    }
 
 def load_symbol_cache(path: str = DEFAULT_CACHE_PATH) -> dict:
     """
@@ -217,9 +179,10 @@ def fetch_and_cache_symbols(path: str = DEFAULT_CACHE_PATH, url: str = DEFAULT_M
     """
     try:
         print("Fetching symbols from Angel One API...")
-        response = requests.get(url, timeout=60)
-        response.raise_for_status()
-        data = response.json()
+        master_path = _master_path_for_symbol_cache(path)
+        data = _refresh_master(master_path, url, 60.0)
+        if not data:
+            raise ValueError("Scrip Master response contained no contract rows")
         
         # Create simple symbol:token mapping exactly like angelalgo windsurf
         symbol_token_map = {}
@@ -232,11 +195,11 @@ def fetch_and_cache_symbols(path: str = DEFAULT_CACHE_PATH, url: str = DEFAULT_M
         # Save to cache in angelalgo windsurf format
         save_cache(symbol_token_map, path)
         
-        print(f"âœ… Cached {len(symbol_token_map)} symbols to {path}")
+        print(f"Cached {len(symbol_token_map)} symbols to {path}")
         return symbol_token_map
         
     except Exception as e:
-        print(f"âŒ Error fetching symbols: {e}")
+        print(f"Error fetching symbols: {e}")
         return {}
 
 def save_cache(symbol_token_map: dict, path: str = DEFAULT_CACHE_PATH):
@@ -253,13 +216,18 @@ def save_cache(symbol_token_map: dict, path: str = DEFAULT_CACHE_PATH):
             "symbols": symbol_token_map
         }
         
-        with open(path, "w", encoding="utf-8") as f:
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
             json.dump(cache_data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
             
-        print(f"âœ… Symbol cache saved to {path}")
+        print(f"Symbol cache saved to {path}")
         
     except Exception as e:
-        print(f"âŒ Error saving cache: {e}")
+        print(f"Error saving cache: {e}")
+        raise
 
 def refresh_symbol_cache(path: str = DEFAULT_CACHE_PATH) -> int:
     """
@@ -269,6 +237,8 @@ def refresh_symbol_cache(path: str = DEFAULT_CACHE_PATH) -> int:
         count (int): number of symbols cached
     """
     symbol_token_map = fetch_and_cache_symbols(path)
+    if not symbol_token_map:
+        raise RuntimeError("Scrip Master refresh returned no contracts")
     return len(symbol_token_map)
 
 def get_token_for_symbol(symbol: str, path: str = DEFAULT_CACHE_PATH) -> str:
@@ -349,7 +319,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "refresh":
         print("Refreshing Angel One SmartAPI symbol cache...")
         count = refresh_symbol_cache()
-        print(f"âœ… Loaded {count} symbols into cache.")
+        print(f"Loaded {count} symbols into cache.")
         print(f"Last refresh: {cache_last_refresh()}")
     else:
         print("Testing cache manager (angelalgo windsurf style)...")

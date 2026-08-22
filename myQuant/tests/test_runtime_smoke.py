@@ -1,4 +1,5 @@
 from types import MappingProxyType
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from myQuant.main import (
     summarize_strategy_position,
 )
 from myQuant.config.defaults import RUNTIME_DATA_DIR
+from myQuant.utils.contract_snapshot import CONTRACT_SNAPSHOT_SCHEMA
 from myQuant.live.profiles.stream_live import build_executor
 from myQuant.live.runtime_composition import (
     PRODUCTION_FACTORIES,
@@ -23,6 +25,25 @@ from myQuant.utils.config_helper import (
     create_config_from_defaults,
     validate_and_freeze_config,
 )
+
+
+def add_contract_snapshot(config: dict) -> dict:
+    instrument = config["instrument"]
+    instrument["token"] = "99926000"
+    instrument["instrument_type"] = "NIFTY"
+    instrument["contract_snapshot"] = {
+        "schema_version": CONTRACT_SNAPSHOT_SCHEMA,
+        "symbol": instrument["symbol"],
+        "token": instrument["token"],
+        "exchange": instrument["exchange"],
+        "lot_size": 65,
+        "tick_size": 0.05,
+        "instrument_type": "OPTIDX",
+        "expiry": None,
+        "master_as_of": datetime.now(timezone.utc).isoformat(),
+        "source_row_sha256": "a" * 64,
+    }
+    return config
 
 
 class RuntimeSmokeTests(unittest.TestCase):
@@ -41,17 +62,12 @@ class RuntimeSmokeTests(unittest.TestCase):
 
     def test_cloud_runtime_replaces_client_storage_paths(self) -> None:
         config = create_config_from_defaults(RunProfile.STREAM_PAPER)
-        config["scrip_master"]["cache_path"] = r"C:\client\master.json"
         config["regime_detection"]["storage_path"] = (
             r"C:\client\regime.json"
         )
 
         normalized = normalize_cloud_runtime_paths(config)
 
-        self.assertEqual(
-            normalized["scrip_master"]["cache_path"],
-            str(RUNTIME_DATA_DIR / "smartapi" / "OpenAPIScripMaster.json"),
-        )
         self.assertEqual(
             normalized["regime_detection"]["storage_path"],
             str(
@@ -61,7 +77,7 @@ class RuntimeSmokeTests(unittest.TestCase):
                 / "regime_storage.json"
             ),
         )
-        self.assertEqual(config["scrip_master"]["cache_path"], r"C:\client\master.json")
+        self.assertNotIn("scrip_master", normalized)
 
     def test_cloud_status_uses_open_positions_api(self) -> None:
         class PositionManagerStub:
@@ -88,7 +104,9 @@ class RuntimeSmokeTests(unittest.TestCase):
         self.assertEqual(frozen["execution"]["kind"], "PAPER")
 
     def test_stream_paper_defaults_validate_and_freeze_offline(self) -> None:
-        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+        config = add_contract_snapshot(
+            create_config_from_defaults(RunProfile.STREAM_PAPER)
+        )
         frozen = validate_and_freeze_config(config)
 
         self.assertIsInstance(frozen, MappingProxyType)
@@ -96,7 +114,9 @@ class RuntimeSmokeTests(unittest.TestCase):
         self.assertEqual(frozen["execution"]["kind"], "PAPER")
 
     def test_frozen_stream_config_converts_to_json_payload(self) -> None:
-        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+        config = add_contract_snapshot(
+            create_config_from_defaults(RunProfile.STREAM_PAPER)
+        )
         frozen = validate_and_freeze_config(config)
 
         payload = config_to_json_dict(frozen)
@@ -107,14 +127,9 @@ class RuntimeSmokeTests(unittest.TestCase):
         json.dumps(payload)
 
     def test_stream_paper_runtime_composes_offline(self) -> None:
-        master_path = (
-            Path(__file__).resolve().parent
-            / "fixtures"
-            / "OpenAPIScripMaster.json"
+        config = add_contract_snapshot(
+            create_config_from_defaults(RunProfile.STREAM_PAPER)
         )
-        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
-        config["scrip_master"]["cache_path"] = str(master_path)
-        config["scrip_master"]["max_age_seconds"] = 3153600000.0
         frozen = validate_and_freeze_config(config)
 
         components = build_runtime_components(
@@ -123,11 +138,40 @@ class RuntimeSmokeTests(unittest.TestCase):
         )
 
         self.assertEqual(components.profile, RunProfile.STREAM_PAPER)
-        self.assertTrue(components.source.scrip_master_status.fresh)
         self.assertEqual(
-            components.source.scrip_master_status.token,
+            components.source.contract_snapshot_status.symbol,
+            "NIFTY",
+        )
+        self.assertEqual(
+            components.source.contract_snapshot_status.token,
             "99926000",
         )
+
+    def test_stream_profile_requires_laptop_contract_snapshot(self) -> None:
+        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+
+        with self.assertRaisesRegex(ValueError, "contract_snapshot"):
+            validate_and_freeze_config(config)
+
+    def test_stream_profile_rejects_stale_contract_snapshot(self) -> None:
+        config = add_contract_snapshot(
+            create_config_from_defaults(RunProfile.STREAM_PAPER)
+        )
+        config["instrument"]["contract_snapshot"]["master_as_of"] = (
+            "2020-01-01T00:00:00+00:00"
+        )
+
+        with self.assertRaisesRegex(ValueError, "snapshot is stale"):
+            validate_and_freeze_config(config)
+
+    def test_stream_profile_rejects_mapping_snapshot_lot_mismatch(self) -> None:
+        config = add_contract_snapshot(
+            create_config_from_defaults(RunProfile.STREAM_PAPER)
+        )
+        config["instrument_mappings"]["NIFTY"]["lot_size"] = 999
+
+        with self.assertRaisesRegex(ValueError, "lot_size does not match"):
+            validate_and_freeze_config(config)
 
     def test_stream_live_execution_remains_locked(self) -> None:
         executor = build_executor({})
@@ -145,7 +189,7 @@ class RuntimeSmokeTests(unittest.TestCase):
         command = (
             "from myQuant.config.defaults import COMMON_CONFIG, RUNTIME_DATA_DIR; "
             "print(RUNTIME_DATA_DIR); "
-            "print(COMMON_CONFIG['scrip_master']['cache_path'])"
+            "print('scrip_master' in COMMON_CONFIG)"
         )
         result = subprocess.run(
             [sys.executable, "-c", command],
@@ -157,10 +201,7 @@ class RuntimeSmokeTests(unittest.TestCase):
         output_lines = result.stdout.strip().splitlines()
 
         self.assertEqual(Path(output_lines[0]), data_dir)
-        self.assertEqual(
-            Path(output_lines[1]),
-            data_dir / "smartapi" / "OpenAPIScripMaster.json",
-        )
+        self.assertEqual(output_lines[1], "False")
 
 
 if __name__ == "__main__":

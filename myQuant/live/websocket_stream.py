@@ -223,6 +223,7 @@ class WebSocketTickStreamer:
             
             raw_tick = {
                 "source": "BROKER_STREAM",
+                "instrument_token": str(data.get("token", "") or ""),
                 "exchange_timestamp": data.get("exchange_timestamp"),
                 "raw_price": data.get("ltp", data.get("last_traded_price")),
                 "raw_volume": data.get(

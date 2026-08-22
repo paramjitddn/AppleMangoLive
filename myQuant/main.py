@@ -11,10 +11,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse
 
 from myQuant.live.server_runner import UnifiedForwardTestRunner
-from myQuant.config.defaults import DEFAULT_CONFIG, RUNTIME_DATA_DIR
+from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import validate_and_freeze_config
-from myQuant.utils.cache_manager import refresh_openapi_scrip_master
-from myQuant.utils.clock import configure_market_timezone
 from myQuant.utils.cloud_artifacts import (
     acknowledge_ready_artifact,
     find_ready_artifact,
@@ -114,9 +112,6 @@ state = TradingState()
 def normalize_cloud_runtime_paths(config: Dict[str, Any]) -> Dict[str, Any]:
     """Replace client-machine storage paths with cloud-owned data paths."""
     normalized = deepcopy(config)
-    normalized["scrip_master"]["cache_path"] = str(
-        RUNTIME_DATA_DIR / "smartapi" / "OpenAPIScripMaster.json"
-    )
     normalized["regime_detection"]["storage_path"] = str(
         RUNTIME_DATA_DIR
         / "VRmarketRegime"
@@ -216,7 +211,10 @@ async def start_bot(config: Dict[str, Any]):
             raise HTTPException(status_code=400, detail="Bot is already running")
 
     config_dict = normalize_cloud_runtime_paths(dict(config))
-    frozen_config = validate_and_freeze_config(config_dict)
+    try:
+        frozen_config = validate_and_freeze_config(config_dict)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     validate_external_artifact_spool()
     enable_market_time_log_presentation()
     if not isinstance(frozen_config, MappingProxyType):
@@ -252,34 +250,6 @@ async def start_bot(config: Dict[str, Any]):
     symbol = frozen_config["instrument"]["symbol"]
     logger.info(f"API: Start command received for {symbol}")
     return {"message": "Panther Engine started successfully", "symbol": symbol}
-
-
-@app.post("/scrip-master/refresh")
-async def refresh_cloud_scrip_master():
-    """Refresh the EC2-owned OpenAPI script master through the SSH tunnel."""
-    with state.lock:
-        source_config = state.current_params or DEFAULT_CONFIG
-    config_dict = normalize_cloud_runtime_paths(source_config)
-    try:
-        # Bind the same clock SSOT used by the trading runtime. A full run
-        # configuration is not required for a pre-session cache refresh.
-        configure_market_timezone(str(config_dict["session"]["timezone"]))
-        result = await asyncio.to_thread(
-            refresh_openapi_scrip_master,
-            config_dict["scrip_master"],
-        )
-    except Exception as exc:
-        logger.exception("Cloud Scrip Master refresh failed: %s", exc)
-        raise HTTPException(
-            status_code=502,
-            detail=f"Cloud Scrip Master refresh failed: {exc}",
-        ) from exc
-    logger.info(
-        "Cloud Scrip Master refreshed | contracts=%d | path=%s",
-        result["contracts"],
-        result["path"],
-    )
-    return {"status": "refreshed", **result}
 
 
 @app.get("/artifacts/{artifact_id}")

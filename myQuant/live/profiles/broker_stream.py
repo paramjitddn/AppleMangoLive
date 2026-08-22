@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Callable, Dict, Mapping, Optional
-from myQuant.utils.cache_manager import ContractMetadata, resolve_contract_metadata
+from myQuant.utils.contract_snapshot import ContractSnapshot, parse_contract_snapshot
 
 class BrokerStreamSource:
     def __init__(self, config: Mapping[str, Any]) -> None:
         self._config = config
-        self.contract_metadata: ContractMetadata = resolve_contract_metadata(config)
+        self.contract_snapshot: ContractSnapshot = parse_contract_snapshot(config)
         self._adapter = None
         self.gui_notification_callback: Optional[
             Callable[[str, Dict[str, Any]], None]
@@ -26,15 +26,15 @@ class BrokerStreamSource:
         return int(self._adapter.connection_generation)
 
     @property
-    def scrip_master_status(self) -> ContractMetadata:
-        return self.contract_metadata
+    def contract_snapshot_status(self) -> ContractSnapshot:
+        return self.contract_snapshot
 
     def connect(self, runtime_start: datetime) -> None:
         from myQuant.live.broker_adapter import BrokerAdapter
 
         self._adapter = BrokerAdapter(self._config, runtime_start)
-        self._adapter.contract_metadata = self.contract_metadata
-        self._adapter.lot_size = self.contract_metadata.lot_size or 0
+        self._adapter.lot_size = self.contract_snapshot.lot_size
+        self._adapter.tick_size = self.contract_snapshot.tick_size
         self._adapter.gui_notification_callback = (
             self.gui_notification_callback
         )

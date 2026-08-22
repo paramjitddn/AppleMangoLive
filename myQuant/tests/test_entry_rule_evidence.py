@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import unittest
 
 import pytz
@@ -11,6 +11,7 @@ from myQuant.utils.config_helper import (
     create_config_from_defaults,
     validate_and_freeze_config,
 )
+from myQuant.utils.contract_snapshot import CONTRACT_SNAPSHOT_SCHEMA
 
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -33,6 +34,20 @@ class EntryRuleEvidenceTests(unittest.TestCase):
 
     def _engine(self) -> EmpiricalEntryPermission:
         config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+        config["instrument"]["token"] = "99926000"
+        config["instrument"]["instrument_type"] = "NIFTY"
+        config["instrument"]["contract_snapshot"] = {
+            "schema_version": CONTRACT_SNAPSHOT_SCHEMA,
+            "symbol": config["instrument"]["symbol"],
+            "token": config["instrument"]["token"],
+            "exchange": config["instrument"]["exchange"],
+            "lot_size": 65,
+            "tick_size": 0.05,
+            "instrument_type": "OPTIDX",
+            "expiry": None,
+            "master_as_of": datetime.now(timezone.utc).isoformat(),
+            "source_row_sha256": "b" * 64,
+        }
         epe = config["empirical_entry_permission"]
         epe["enabled"] = True
         epe["avoid_rules_enabled"] = True
