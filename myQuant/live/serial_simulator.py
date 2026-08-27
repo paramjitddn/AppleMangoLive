@@ -12,6 +12,7 @@ import logging
 import time
 import io
 import os
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime
@@ -40,6 +41,35 @@ from myQuant.utils.config_helper import (
 )
 
 logger = logging.getLogger(__name__)
+
+_WINDOWS_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_BASENAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _sanitize_output_filename(filename: str) -> str:
+    """Return a safe leaf filename for Windows and reject empty names."""
+    original = str(filename)
+    sanitized = _WINDOWS_INVALID_FILENAME_CHARS.sub("_", original).strip()
+    sanitized = sanitized.rstrip(" .")
+    if not sanitized:
+        raise ValueError("Custom serial output filename is empty after removing invalid characters")
+
+    stem, suffix = os.path.splitext(sanitized)
+    if stem.upper() in _WINDOWS_RESERVED_BASENAMES:
+        stem = f"_{stem}"
+    sanitized = f"{stem}{suffix}"
+    if sanitized != original:
+        logger.warning(
+            "Custom serial output filename contained invalid Windows characters; "
+            "using '%s' instead of '%s'",
+            sanitized,
+            original,
+        )
+    return sanitized
 
 class SuppressAllFilter(logging.Filter):
     """Filter that rejects every log record (used to silence logging in CSV-only mode)."""
@@ -177,7 +207,7 @@ class SerialSimulator:
         results_df = pd.DataFrame(self.results)
         
         if self.custom_filename:
-            output_filename = self.custom_filename.strip()
+            output_filename = _sanitize_output_filename(self.custom_filename)
             if not output_filename.lower().endswith('.xlsx'):
                 output_filename = f"{output_filename}.xlsx"
         else:

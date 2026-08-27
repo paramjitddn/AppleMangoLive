@@ -1,0 +1,13 @@
+enabled,priority,rule_id,lot_multiplier,expiry_mode,allow_first_entry,entry_atr_slope_min,entry_atr_slope_max,entry_ema_gap_signed_min,entry_ema_gap_signed_max,seconds_since_last_entry_min,seconds_since_last_entry_max,entry_atr_min,entry_atr_max,adverse_recent_velocity_min,adverse_recent_velocity_max,adverse_points_recent_high_min,adverse_points_recent_high_max,adverse_points_session_high_min,adverse_points_session_high_max,entry_time_min,entry_time_max,green_ticks_min,green_ticks_max,momentum_delta_last3_min,momentum_delta_last3_max
+FALSE,3,ENTRY_VEL_N40_N20,1,ANY,TRUE,,,,,,,,,-40,-20,,,,,,,,,,
+FALSE,4,ENTRY_ATRSLP_N050_N020_VEL_LT_N40,1,ANY,TRUE,-0.05,-0.02,,,,,,,,-40,,,,,,,,,,
+FALSE,5,ENTRY_ATRSLP_N050_N020_VEL_GE_N10,1,ANY,TRUE,-0.05,-0.02,,,,,,,-10,,,,,,,,,,,
+FALSE,1,ENTRY_EMA_LT005_SESSION_075_095,1,ANY,TRUE,,,,0.05,,,,,,,,,75,95,,,,,,
+FALSE,60,ENTRY_GREEN_TICKS_10_20,1,ANY,TRUE,,,,,,,,,,,,,,,,,10,20,,
+FALSE,50,ENTRY_ATR001_004_EMA035_075_VELGE_N40,1,ANY,TRUE,0.01,0.04,0.35,0.75,,,,,-40,,,,,,,,,,,
+FALSE,2,ENTRY_EMA0325_0475_ATRN030_000_SPACING020_120,1,ANY,TRUE,-0.03,0,0.325,0.475,20,120,,,,,,,,,,,,,,
+FALSE,10,ENTRY_CLASS_001_ATR001_004_EMA035_075_ATR020_030,1,ANY,TRUE,0.01,0.04,0.35,0.75,,,0.2,0.3,,,,,,,,,,,,
+TRUE,20,ENTRY_A55_NEG_N003_N002_EMA000_005_ATR030_040_RH4,1,ANY,TRUE,-0.03,-0.02,0,0.05,,,0.30,0.40,,,4,,,,,,,,,
+TRUE,30,ENTRY_A55_POS_000_001_EMA005_010_ATR030_040_SH50_100,1,ANY,TRUE,0,0.01,0.05,0.10,,,0.30,0.40,,,,,50,100,,,,,,
+FALSE,40,ENTRY_CLASS_004_ATR_N003_001_EMAGE125_EXTENSION,1,ANY,TRUE,-0.03,0.01,1.25,,,,,,,,,,,,,,,,,
+TRUE,6,ENTRY_P1_EMA015_0225_RH03_13_SH05_15_G6_MOM00_30,1,ANY,TRUE,,,0.15,0.225,,,,,,,3,13,5,15,,,6,,0,30

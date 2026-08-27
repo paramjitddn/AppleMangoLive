@@ -15,6 +15,7 @@ from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import validate_and_freeze_config
 from myQuant.utils.cloud_artifacts import (
     acknowledge_ready_artifact,
+    application_log_capture,
     find_ready_artifact,
     public_artifact_manifest,
     validate_external_artifact_spool,
@@ -45,6 +46,7 @@ class WebSocketLogHandler(logging.Handler):
 ws_log_handler = WebSocketLogHandler()
 ws_log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
 logging.getLogger().addHandler(ws_log_handler)
+application_log_capture.start()
 
 
 def enable_market_time_log_presentation() -> None:
@@ -85,7 +87,7 @@ async def log_broadcast_loop():
             log_entry = await asyncio.to_thread(log_queue.get)
             await manager.broadcast(log_entry)
         except Exception as e:
-            print(f"Broadcast Error: {e}")
+            logger.exception("Broadcast Error: %s", e)
 
 
 @app.on_event("startup")
@@ -164,11 +166,15 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
             state.lifecycle_status = "failed"
         logger.exception("Execution Error: %s", e)
     finally:
+        # Publish the application log before exposing the stopped state. This
+        # prevents the GUI from polling a terminal session before the final
+        # log file is visible in the artifact manifest.
+        logger.info("Strategy Loop Terminated after lifecycle finalization")
+        application_log_capture.finalize()
         with state.lock:
             state.is_running = False
             if state.lifecycle_status != "failed":
                 state.lifecycle_status = "stopped"
-        logger.info("Strategy Loop Terminated after lifecycle finalization")
 
 
 # --- API ENDPOINTS ---
@@ -216,6 +222,7 @@ async def start_bot(config: Dict[str, Any]):
     except (TypeError, ValueError, KeyError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     validate_external_artifact_spool()
+    application_log_capture.start()
     enable_market_time_log_presentation()
     if not isinstance(frozen_config, MappingProxyType):
         raise TypeError(
@@ -337,6 +344,7 @@ async def shutdown_event():
             state.stop_requested = True
             state.lifecycle_status = "stopping"
     if not active:
+        application_log_capture.finalize()
         return
     logger.warning("Service shutdown requested; finalizing trading session")
     if runner is not None:
@@ -347,6 +355,7 @@ async def shutdown_event():
             logger.critical(
                 "Service shutdown timeout: engine finalization is still in progress"
             )
+    application_log_capture.finalize()
 
 
 @app.websocket("/logs")

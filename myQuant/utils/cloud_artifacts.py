@@ -1,16 +1,19 @@
 """Cloud artifact staging and verified laptop transfer.
 
 Trading components publish completed files into a dedicated EC2 spool.  The
-cloud API exposes only final files; the GUI downloads each file to ``.part``,
+The cloud API exposes only final files; the GUI downloads each file to ``.part``,
 verifies its size, atomically renames it, and acknowledges receipt before the
-server deletes its copy.
+server deletes its copy. Runtime application logging uses the same lifecycle,
+with a temporary ``.log.part`` file finalized only after the session ends.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
@@ -34,6 +37,12 @@ _ARTIFACT_KINDS = {
         "media_type": (
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ),
+    },
+    "application_log": {
+        "spool_dir": "application-logs",
+        "local_dir": "Application Logs",
+        "suffix": ".log",
+        "media_type": "text/plain; charset=utf-8",
     },
 }
 
@@ -108,6 +117,104 @@ def unique_final_path(directory: Path, filename: str) -> Path:
 
 def pending_path(final_path: Path) -> Path:
     return Path(f"{final_path}.part")
+
+
+class ApplicationLogCapture:
+    """Publish runtime logging as a verified, temporary cloud artifact."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._handler: Optional[logging.Handler] = None
+        self._logger_targets: list[logging.Logger] = []
+        self._pending_path: Optional[Path] = None
+        self._final_path: Optional[Path] = None
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._handler is not None
+
+    def start(self) -> Optional[Path]:
+        with self._lock:
+            if self._handler is not None:
+                return self._pending_path
+            directory = artifact_output_directory("application_log")
+            if directory is None:
+                return None
+            handler: Optional[logging.Handler] = None
+            targets: list[logging.Logger] = []
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                final_path = unique_final_path(
+                    directory,
+                    "panther-bot-application.log",
+                )
+                pending = pending_path(final_path)
+                handler = logging.FileHandler(pending, encoding="utf-8", delay=False)
+                handler.setFormatter(
+                    logging.Formatter(
+                        "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
+                    )
+                )
+                handler.setLevel(logging.INFO)
+                # Uvicorn intentionally disables propagation on its own
+                # loggers, so attach the same capture handler to those streams
+                # as well as the root application logger.
+                targets = [
+                    logging.getLogger(),
+                    logging.getLogger("uvicorn"),
+                    logging.getLogger("uvicorn.error"),
+                    logging.getLogger("uvicorn.access"),
+                ]
+                for target in targets:
+                    target.addHandler(handler)
+            except Exception:
+                # Logging capture is best-effort and must never prevent the
+                # bot from starting when the optional export spool is unavailable.
+                if handler is not None:
+                    for target in targets:
+                        target.removeHandler(handler)
+                    handler.close()
+                logging.getLogger(__name__).exception(
+                    "Unable to start application log capture"
+                )
+                return None
+            self._handler = handler
+            self._logger_targets = targets
+            self._pending_path = pending
+            self._final_path = final_path
+            return pending
+
+    def finalize(self) -> Optional[Path]:
+        with self._lock:
+            handler = self._handler
+            pending = self._pending_path
+            final = self._final_path
+            if handler is None or pending is None or final is None:
+                return None
+            for target in self._logger_targets or [logging.getLogger()]:
+                target.removeHandler(handler)
+            try:
+                handler.flush()
+                handler.close()
+                os.replace(pending, final)
+            except Exception:
+                # Artifact publication must never interfere with trading/session
+                # finalization. The normal application handlers remain active.
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+                return None
+            finally:
+                self._handler = None
+                self._logger_targets = []
+                self._pending_path = None
+                self._final_path = None
+            return final
+
+
+application_log_capture = ApplicationLogCapture()
 
 
 def _artifact_id(kind: str, filename: str) -> str:

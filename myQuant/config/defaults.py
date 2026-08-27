@@ -650,11 +650,11 @@ COMMON_CONFIG: Dict[str, Any] = {
     # Session Loss Limit - stops new entries when session losses exceed limit
     "session_loss_limit_enabled": False,
     "session_loss_limit": 10000,
-        "bsl_precursor_sizing_enabled": True,
-        "bsl_precursor_level1_enabled": True,
+        "bsl_precursor_sizing_enabled": False,
+        "bsl_precursor_level1_enabled": False,
         "bsl_precursor_level1_trigger_bucket": "MEDIUM",
         "bsl_precursor_level1_keep_size_pct": 50.0,
-        "bsl_precursor_level2_enabled": True,
+        "bsl_precursor_level2_enabled": False,
         "bsl_precursor_level2_trigger_bucket": "HIGH",
         "bsl_precursor_level2_keep_size_pct": 20.0,
             # Dynamic Intra-Day Regime Filter (blocks trades during choppy conditions)

@@ -451,9 +451,11 @@ class ForwardTestResults:
         logger.info("File contains: Enhanced Excel report with dashboard + Rules + Config + SessionLog + StateOutcomeScorecard")
         logger.info("=" * 80)
         
-        print(f"✅ Enhanced Excel results saved: {filename}")
-        print(f"📁 Results folder: {results_dir}")
-        print(f"📋 Sheets: Dashboard + Rules + Config + SessionLog + StateOutcomeScorecard")
+        logger.info("Enhanced Excel results saved: %s", filename)
+        logger.info("Results folder: %s", results_dir)
+        logger.info(
+            "Sheets: Dashboard + Rules + Config + SessionLog + StateOutcomeScorecard"
+        )
         return filename
 
     

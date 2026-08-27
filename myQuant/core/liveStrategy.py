@@ -5574,6 +5574,9 @@ class ModularIntradayStrategy:
             ema_fast=fast_ema_val,
             ema_slow=slow_ema_val,
         )
+        snapshot["green_ticks"] = int(
+            self.signal_generator.get_green_bars_count()
+        )
 
         missing_contract_keys = [
             key for key in ("entry_atr_slope", "entry_ema_gap_signed", "entry_atr")
@@ -5639,6 +5642,7 @@ class ModularIntradayStrategy:
             adverse_per_minute_last10=snapshot.get("adverse_per_minute_last10"),
             adverse_points_session_high=snapshot.get("adverse_points_session_high"),
             adverse_points_recent_high=snapshot.get("adverse_points_recent_high"),
+            green_ticks=snapshot.get("green_ticks"),
             side=self._canonical_entry_side(),
         )
 
@@ -6028,6 +6032,7 @@ class ModularIntradayStrategy:
             "adverse_per_minute_last10": telemetry.get("adverse_per_minute_last10"),
             "adverse_points_recent_high": telemetry.get("adverse_points_recent_high"),
             "adverse_points_session_high": telemetry.get("adverse_points_session_high"),
+            "green_ticks": telemetry.get("green_ticks"),
             "seconds_since_last_entry": telemetry.get("seconds_since_last_entry"),
             "entry_time_seconds": telemetry.get("entry_time_seconds"),
             "side": telemetry.get("side"),

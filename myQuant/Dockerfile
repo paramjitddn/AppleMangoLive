@@ -14,8 +14,8 @@ COPY . /app/myQuant
 
 RUN addgroup --system panther \
     && adduser --system --ingroup panther panther \
-    && mkdir -p /data \
-    && chown -R panther:panther /data
+    && mkdir -p /data /exports \
+    && chown -R panther:panther /data /exports
 
 USER panther
 
