@@ -170,11 +170,10 @@ COMMON_CONFIG: Dict[str, Any] = {
         # ATR-slope and signed-EMA telemetry remain mandatory system inputs.
         "strict_feature_validation": True,
         "require_unique_priorities": True,
-        # The active positive parents form an intentional OR whitelist. Their
-        # intersections are safe because matching is priority ordered and every
-        # active parent currently has the same execution effect.
-        "fail_on_rule_overlap": False,
-        "fail_on_first_entry_overlap": False,
+        # Reject overlapping rules and overlapping first-entry conditions.
+        # Independent additive parents must be disjoint in the CSV ranges.
+        "fail_on_rule_overlap": True,
+        "fail_on_first_entry_overlap": True,
 
         # Legacy ALLOW_LIST-only no-match policy. Ignored in CLASSIFY_ONLY mode,
         # where no EntryRule match is allowed as BASELINE_UNCLASSIFIED.
