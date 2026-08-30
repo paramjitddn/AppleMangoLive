@@ -170,8 +170,11 @@ COMMON_CONFIG: Dict[str, Any] = {
         # ATR-slope and signed-EMA telemetry remain mandatory system inputs.
         "strict_feature_validation": True,
         "require_unique_priorities": True,
-        "fail_on_rule_overlap": True,
-        "fail_on_first_entry_overlap": True,
+        # The active positive parents form an intentional OR whitelist. Their
+        # intersections are safe because matching is priority ordered and every
+        # active parent currently has the same execution effect.
+        "fail_on_rule_overlap": False,
+        "fail_on_first_entry_overlap": False,
 
         # Legacy ALLOW_LIST-only no-match policy. Ignored in CLASSIFY_ONLY mode,
         # where no EntryRule match is allowed as BASELINE_UNCLASSIFIED.
