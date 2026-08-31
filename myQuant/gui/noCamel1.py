@@ -4541,6 +4541,9 @@ class UnifiedTradingGUI(tk.Tk):
         trader = getattr(self, "active_trader", None)
         serial_active = bool(getattr(self, "_serial_simulation_active", False))
         cloud_paper_active = bool(getattr(self, "cloud_paper_active", False))
+        scrip_master_refresh_active = bool(
+            getattr(self, "_local_cache_refresh_active", False)
+        )
         is_active = trader is not None or serial_active or cloud_paper_active
         profile = (
             trader.config["run_profile"]
@@ -4564,7 +4567,11 @@ class UnifiedTradingGUI(tk.Tk):
             )
         if hasattr(self, "btn_cloud_paper_start"):
             self.btn_cloud_paper_start.configure(
-                state="disabled" if is_active else "normal"
+                state=(
+                    "disabled"
+                    if is_active or scrip_master_refresh_active
+                    else "normal"
+                )
             )
         if hasattr(self, "btn_paper_exit"):
             self.btn_paper_exit.configure(
@@ -5429,6 +5436,7 @@ class UnifiedTradingGUI(tk.Tk):
         if getattr(self, "_local_cache_refresh_active", False):
             return
         self._local_cache_refresh_active = True
+        self._set_session_control_state()
         status_var.set("Refreshing laptop Scrip Master...")
         threading.Thread(
             target=self._laptop_scrip_master_refresh_worker,
@@ -5467,6 +5475,7 @@ class UnifiedTradingGUI(tk.Tk):
         error: Optional[str],
     ) -> None:
         self._local_cache_refresh_active = False
+        self._set_session_control_state()
         if error is not None:
             status_var.set(f"Laptop refresh failed: {error}")
             messagebox.showerror("Scrip Master", error)
@@ -5569,6 +5578,28 @@ class UnifiedTradingGUI(tk.Tk):
         except Exception as e:
             logger.warning(f"Symbol details update error: {e}")
             self.ft_token.set("")
+
+    def _selected_paper_contract(self) -> tuple[str, str]:
+        """Return the highlighted Paper contract resolved from the current cache."""
+        selection = self.ft_symbols_listbox.curselection()
+        if not selection:
+            raise ValueError(
+                "Select a contract from the Paper symbol list before starting"
+            )
+
+        symbol = str(self.ft_symbols_listbox.get(selection[0])).strip()
+        cache = load_symbol_cache()
+        token = str(cache.get(symbol, "")).strip() if cache else ""
+        if not token:
+            raise ValueError(
+                "Selected Paper contract is not present in the current symbol cache; "
+                "load the symbols and select it again"
+            )
+
+        # Keep the displayed values synchronized with the authoritative list row.
+        self.ft_symbol.set(symbol)
+        self.ft_token.set(token)
+        return symbol, token
 
     def _ft_on_instrument_change(self, event=None):
         """Callback when instrument type is changed in dropdown"""
@@ -5673,17 +5704,25 @@ class UnifiedTradingGUI(tk.Tk):
         config_dict["instrument"]["exchange"] = self.ft_exchange.get()
         
         # 3. SYMBOL SELECTION (Only required for live trading, not data simulation)
-        if selected_profile is RunProfile.STREAM_LIVE:
-            user_symbol = self.live_symbol.get().strip()
-            user_token = self.live_token.get().strip()
-        else:
-            user_symbol = self.ft_symbol.get().strip()
-            user_token = self.ft_token.get().strip()
-        
-        # Only validate symbols/tokens for live trading (not for file simulation)
         is_file_simulation = self.ft_use_file_simulation.get()
         is_serial_simulation = self.ft_serial_enabled.get() or is_serial_override
         is_simulation_mode = is_file_simulation or is_serial_simulation
+
+        if selected_profile is RunProfile.STREAM_LIVE:
+            user_symbol = self.live_symbol.get().strip()
+            user_token = self.live_token.get().strip()
+        elif selected_profile is RunProfile.STREAM_PAPER and not is_simulation_mode:
+            # STREAM_PAPER must use the highlighted Paper-list contract.  Resolve
+            # its token from the freshly loaded cache so visual selection and
+            # snapshot validation cannot diverge.
+            try:
+                user_symbol, user_token = self._selected_paper_contract()
+            except ValueError as exc:
+                messagebox.showerror("Paper Contract Selection", str(exc))
+                return None
+        else:
+            user_symbol = self.ft_symbol.get().strip()
+            user_token = self.ft_token.get().strip()
         
         # Only validate symbol/token for live trading (not data simulation or serial simulation)
         if not is_simulation_mode:
@@ -6325,6 +6364,13 @@ class UnifiedTradingGUI(tk.Tk):
     # --- INJECTION 5: HYBRID EXECUTION LOGIC ---
     def start_cloud_paper(self) -> None:
         """Start STREAM_PAPER on EC2 using the current Paper Test controls."""
+        if getattr(self, "_local_cache_refresh_active", False):
+            messagebox.showwarning(
+                "Scrip Master Refresh",
+                "Wait for the laptop Scrip Master refresh to complete before "
+                "starting Cloud Paper.",
+            )
+            return
         self.start_selected_execution(execution_mode="CLOUD")
 
     def start_selected_execution(self, execution_mode: Optional[str] = None) -> None:

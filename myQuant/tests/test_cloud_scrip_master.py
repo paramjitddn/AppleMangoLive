@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from myQuant.core.tick_gate import TickClassifier
+from myQuant.gui.noCamel1 import UnifiedTradingGUI
 from myQuant.main import app, start_bot
 from myQuant.utils.config_helper import RunProfile, create_config_from_defaults
 from myQuant.utils.cache_manager import (
@@ -146,6 +147,52 @@ class ContractSnapshotTests(unittest.TestCase):
         self.assertTrue(matched.identity_valid)
         self.assertFalse(mismatched.identity_valid)
         self.assertIn("BROKER_TOKEN_MISMATCH", mismatched.reasons)
+
+
+class PaperContractSelectionTests(unittest.TestCase):
+    class _Variable:
+        def __init__(self):
+            self.value = "stale"
+
+        def set(self, value):
+            self.value = value
+
+    class _Listbox:
+        def curselection(self):
+            return (0,)
+
+        def get(self, index):
+            self.last_index = index
+            return "NIFTY01SEP2625000CE"
+
+    class _Button:
+        def configure(self, **kwargs):
+            self.state = kwargs["state"]
+
+    def test_stream_paper_selection_is_resolved_from_current_cache(self):
+        gui = type("GuiStub", (), {})()
+        gui.ft_symbols_listbox = self._Listbox()
+        gui.ft_symbol = self._Variable()
+        gui.ft_token = self._Variable()
+
+        with patch(
+            "myQuant.gui.noCamel1.load_symbol_cache",
+            return_value={"NIFTY01SEP2625000CE": "12345"},
+        ):
+            selected = UnifiedTradingGUI._selected_paper_contract(gui)
+
+        self.assertEqual(selected, ("NIFTY01SEP2625000CE", "12345"))
+        self.assertEqual(gui.ft_symbol.value, selected[0])
+        self.assertEqual(gui.ft_token.value, selected[1])
+
+    def test_cloud_paper_start_is_disabled_during_master_refresh(self):
+        gui = type("GuiStub", (), {})()
+        gui._local_cache_refresh_active = True
+        gui.btn_cloud_paper_start = self._Button()
+
+        UnifiedTradingGUI._set_session_control_state(gui)
+
+        self.assertEqual(gui.btn_cloud_paper_start.state, "disabled")
 
 
 if __name__ == "__main__":
