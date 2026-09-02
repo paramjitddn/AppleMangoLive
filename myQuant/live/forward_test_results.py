@@ -21,7 +21,7 @@ from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import calculate_config_hash
 from myQuant.utils.cloud_artifacts import (
     artifact_output_directory,
-    pending_path,
+    pending_workbook_path,
     unique_final_path,
 )
 from myQuant.live.rules_sheet import (
@@ -231,11 +231,12 @@ class ForwardTestResults:
             filename = os.path.join(results_dir, f"{name_root}_{counter}{extension}")
             logger.info(f"Filename collision detected. New filename: {os.path.basename(filename)}")
 
-        working_filename = (
-            str(pending_path(Path(filename)))
-            if cloud_workbook_dir is not None
-            else filename
-        )
+        if cloud_workbook_dir is not None:
+            working_path = pending_workbook_path(Path(filename))
+            working_path.parent.mkdir(parents=True, exist_ok=True)
+            working_filename = str(working_path)
+        else:
+            working_filename = filename
 
         
 

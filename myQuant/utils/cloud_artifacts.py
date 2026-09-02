@@ -119,6 +119,11 @@ def pending_path(final_path: Path) -> Path:
     return Path(f"{final_path}.part")
 
 
+def pending_workbook_path(final_path: Path) -> Path:
+    """Stage a workbook off-manifest while preserving its ``.xlsx`` suffix."""
+    return final_path.parent / ".pending" / final_path.name
+
+
 class ApplicationLogCapture:
     """Publish runtime logging as a verified, temporary cloud artifact."""
 
