@@ -32,6 +32,7 @@ from myQuant.live.forward_test_results import ForwardTestResults
 from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.live.runtime_composition import RuntimeComponents
 from myQuant.utils.clock import now as runtime_now, to_market_time
+from myQuant.utils.logger import format_lifecycle_banner
 from myQuant.utils.performance_metrics import PreConvergenceInstrumentor
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 
@@ -815,6 +816,17 @@ class LiveTrader:
             self._shutdown_trigger_time = trigger_time
             self._stop_after_flatten = True
             logger.warning(
+                format_lifecycle_banner(
+                    "Cloud Paper Stopping"
+                    if self.config["run_profile"] == "STREAM_PAPER"
+                    else "Trading Session Stopping",
+                    f"Reason: {self._shutdown_reason}",
+                    "No new entries will be accepted.",
+                    "Flattening any open position, closing the tick log, "
+                    "and generating reports.",
+                )
+            )
+            logger.warning(
                 "[SESSION EXIT] requested | profile=%s | reason=%s | "
                 "trigger_time=%s | active_position_id=%s | detail=%s",
                 self.config["run_profile"],
@@ -1122,6 +1134,15 @@ class LiveTrader:
                 final_reason,
                 self.last_export_path or "NONE",
                 len(self.finalization_errors),
+            )
+            logger.warning(
+                format_lifecycle_banner(
+                    "Trading Engine Stopped - Finalization Complete",
+                    f"Result: {finalization_status}",
+                    f"Workbook: {self.last_export_path or 'NOT GENERATED'}",
+                    f"Finalization errors: {len(self.finalization_errors)}",
+                    "Cloud artifacts are being published for laptop download.",
+                )
             )
         finally:
             self._shutdown_complete.set()

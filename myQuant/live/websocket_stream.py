@@ -128,6 +128,7 @@ class WebSocketTickStreamer:
         self.on_tick = on_tick
         self.ws: Optional["SmartWebSocketV2"] = None
         self.running = False
+        self._stop_requested = False
         self.thread = None
         # Robustness priority: Always allow auto-reconnection
         # User must explicitly confirm stop via GUI dialog
@@ -142,6 +143,10 @@ class WebSocketTickStreamer:
 
     def _on_open(self, ws: Any) -> None:
         assert self.ws is not None, "WebSocket object must be initialized before _on_open is called."
+        if self._stop_requested:
+            logger.info("Ignoring WebSocket connection opened after stream stop")
+            self.ws.close_connection()
+            return
         logger.info("WebSocket connection OPEN")
         # Reset reconnect attempts and delay on successful connection
         self.reconnect_attempts = 0
@@ -199,6 +204,8 @@ class WebSocketTickStreamer:
     def _on_data(self, ws: Any, message: Any) -> None:
         # Robustness priority: Process all ticks, always allow reconnection
         # Stop only when user explicitly confirms via GUI dialog
+        if self._stop_requested:
+            return
         try:
             # Phase 1.5: Start pre-convergence measurement
             global _pre_convergence_instrumentor
@@ -275,7 +282,7 @@ class WebSocketTickStreamer:
                 "msg": close_msg
             })
         
-        if was_running:
+        if was_running and not self._stop_requested:
             # Connection lost - attempt auto-reconnect with threshold tracking
             logger.warning(f"WebSocket connection LOST (code={close_status_code}, msg={close_msg}) - auto-reconnect ENABLED")
             self.reconnect_attempts += 1
@@ -295,7 +302,7 @@ class WebSocketTickStreamer:
                 # Schedule reconnection with delay
                 def delayed_reconnect():
                     time.sleep(delay)
-                    if not self.running:  # Only reconnect if still not running
+                    if not self._stop_requested and not self.running:
                         self.start_stream()
                 
                 threading.Thread(target=delayed_reconnect, daemon=True).start()
@@ -311,6 +318,9 @@ class WebSocketTickStreamer:
             logger.info(f"WebSocket connection closed (code: {close_status_code})")
 
     def start_stream(self):
+        if self._stop_requested:
+            logger.info("WebSocket start ignored after stream stop")
+            return
         if self.running:
             logger.info("WebSocket stream already running.")
             return
@@ -336,12 +346,13 @@ class WebSocketTickStreamer:
 
     def stop_stream(self):
         """Stop WebSocket stream - user must confirm via GUI dialog before calling."""
+        self._stop_requested = True
         self.running = False
         
         if self.ws is not None:
             try:
                 self.ws.close_connection()  # Correct method for SmartWebSocketV2
-                logger.warning("⚠️ WebSocket stream stopped (user-confirmed) - will auto-reconnect if connection restored")
+                logger.warning("⚠️ WebSocket stream stopped; auto-reconnect disabled")
             except Exception as e:
                 logger.warning(f"Error during WebSocket close: {e}")
 

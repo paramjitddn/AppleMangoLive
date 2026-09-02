@@ -77,6 +77,15 @@ class MarketTimeFormatter(logging.Formatter):
         )
         return captured_at.isoformat(timespec="milliseconds")
 
+
+def format_lifecycle_banner(title: str, *details: object) -> str:
+    """Return a prominent, consistent console/GUI lifecycle message."""
+    border = "=" * 96
+    lines = [border, f"### {str(title).strip().upper()} ###"]
+    lines.extend(str(detail).strip() for detail in details if str(detail).strip())
+    lines.append(border)
+    return "\n".join(lines)
+
 def setup_from_config(frozen_cfg: MappingProxyType) -> logging.Logger:
     """
     Idempotent setup from frozen config. Requires MappingProxyType and 'logging' key.

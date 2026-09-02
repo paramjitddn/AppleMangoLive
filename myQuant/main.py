@@ -20,7 +20,7 @@ from myQuant.utils.cloud_artifacts import (
     public_artifact_manifest,
     validate_external_artifact_spool,
 )
-from myQuant.utils.logger import MarketTimeFormatter
+from myQuant.utils.logger import MarketTimeFormatter, format_lifecycle_banner
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO)
@@ -169,12 +169,27 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
         # Publish the application log before exposing the stopped state. This
         # prevents the GUI from polling a terminal session before the final
         # log file is visible in the artifact manifest.
+        logger.warning(
+            format_lifecycle_banner(
+                "Cloud Paper Finalization Complete",
+                "Trading has stopped.",
+                "Publishing the final application log before enabling report download.",
+            )
+        )
         logger.info("Strategy Loop Terminated after lifecycle finalization")
         application_log_capture.finalize()
         with state.lock:
             state.is_running = False
             if state.lifecycle_status != "failed":
                 state.lifecycle_status = "stopped"
+            terminal_status = state.lifecycle_status
+        logger.warning(
+            format_lifecycle_banner(
+                f"Cloud Paper Status: {terminal_status} - Reports Ready",
+                f"Artifacts awaiting verified download: {len(public_artifact_manifest())}",
+                "The laptop GUI may now download all available finalized artifacts.",
+            )
+        )
 
 
 # --- API ENDPOINTS ---
@@ -264,6 +279,14 @@ async def download_artifact(artifact_id: str):
     artifact = find_ready_artifact(artifact_id)
     if artifact is None:
         raise HTTPException(status_code=404, detail="Artifact is not available")
+    logger.warning(
+        format_lifecycle_banner(
+            "Cloud Artifact Download Started",
+            f"Type: {artifact.kind}",
+            f"File: {artifact.filename}",
+            f"Bytes: {artifact.size}",
+        )
+    )
     return FileResponse(
         artifact.path,
         media_type=artifact.media_type,
@@ -291,6 +314,15 @@ async def acknowledge_artifact(artifact_id: str, confirmation: Dict[str, Any]):
         artifact.kind,
         artifact.filename,
         artifact.size,
+    )
+    logger.warning(
+        format_lifecycle_banner(
+            "Cloud Artifact Download Verified",
+            f"Type: {artifact.kind}",
+            f"File: {artifact.filename}",
+            f"Bytes verified: {artifact.size}",
+            "Laptop acknowledgement received; EC2 copy deleted.",
+        )
     )
     return {
         "status": "acknowledged",

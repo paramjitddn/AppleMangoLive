@@ -94,7 +94,11 @@ from myQuant.live.forward_test_results import ForwardTestResults
 
 from myQuant.config.defaults import DEFAULT_CONFIG, RUNTIME_DATA_DIR
 from myQuant.utils.cloud_artifacts import download_and_acknowledge_manifest
-from myQuant.utils.logger import MarketTimeFormatter, setup_from_config
+from myQuant.utils.logger import (
+    MarketTimeFormatter,
+    format_lifecycle_banner,
+    setup_from_config,
+)
 from myQuant.utils.clock import now
 
 # Build, validate and freeze the canonical config (FAIL-FAST if defaults are invalid).
@@ -864,6 +868,7 @@ class UnifiedTradingGUI(tk.Tk):
         ] = queue.SimpleQueue()
         self._cloud_artifact_transfer_lock = threading.Lock()
         self._cloud_artifact_retry_at = 0.0
+        self._cloud_terminal_banner_shown = False
         
         # ⭐ CRITICAL: Create UI styles BEFORE creating any widgets
         self._create_ui_styles()
@@ -6425,6 +6430,7 @@ class UnifiedTradingGUI(tk.Tk):
                 resp = requests.post(f"{CLOUD_URL}/start", json=payload, timeout=5)
                 if resp.status_code == 200:
                     self.cloud_paper_active = True
+                    self._cloud_terminal_banner_shown = False
                     self._update_ft_result_box(
                         "☁️ Cloud STREAM_PAPER session started.\n", "live"
                     )
@@ -6508,6 +6514,17 @@ class UnifiedTradingGUI(tk.Tk):
                     self.after(0, self._update_display, data)
 
                     if data.get("status") in {"stopped", "failed"}:
+                        if not getattr(self, "_cloud_terminal_banner_shown", False):
+                            self._cloud_terminal_banner_shown = True
+                            self.after(
+                                0,
+                                self.append_log,
+                                format_lifecycle_banner(
+                                    f"Cloud Paper {data.get('status')}",
+                                    "Trading has ended on EC2.",
+                                    "Finalized reports and logs will now be downloaded.",
+                                ),
+                            )
                         artifacts_transferred = self._transfer_cloud_artifacts(
                             data.get("artifacts", [])
                         )
@@ -6538,6 +6555,7 @@ class UnifiedTradingGUI(tk.Tk):
 
     def _transfer_cloud_artifacts(self, manifest) -> bool:
         """Download a completed manifest and acknowledge only verified files."""
+        manifest = list(manifest or [])
         if not manifest:
             return True
         if time.monotonic() < self._cloud_artifact_retry_at:
@@ -6546,18 +6564,48 @@ class UnifiedTradingGUI(tk.Tk):
             return False
         try:
             local_root = RUNTIME_DATA_DIR / "Cloud Paper"
+            self.after(
+                0,
+                self.append_log,
+                format_lifecycle_banner(
+                    "Downloading Cloud Reports And Logs",
+                    f"Files ready: {len(manifest)}",
+                    f"Destination: {local_root}",
+                    "Each file will be verified before its EC2 copy is deleted.",
+                ),
+            )
+            logger.warning(
+                "Cloud artifact download starting | files=%d | destination=%s",
+                len(manifest),
+                local_root,
+            )
             downloaded = download_and_acknowledge_manifest(
                 CLOUD_URL,
                 manifest,
                 local_root,
             )
             self._cloud_artifact_retry_at = 0.0
-            for path in downloaded:
+            for index, path in enumerate(downloaded, start=1):
                 self.after(
                     0,
                     self.append_log,
-                    f"✅ CLOUD ARTIFACT SAVED LOCALLY: {path}",
+                    f"✅ CLOUD FILE SAVED [{index}/{len(downloaded)}]: {path}",
                 )
+            self.after(
+                0,
+                self.append_log,
+                format_lifecycle_banner(
+                    "Cloud Report Download Complete",
+                    f"Verified files downloaded: {len(downloaded)}",
+                    f"Saved under: {local_root}",
+                    "EC2 copies were deleted only after successful verification.",
+                ),
+            )
+            logger.warning(
+                "Cloud artifact download complete | files=%d | destination=%s",
+                len(downloaded),
+                local_root,
+            )
             return True
         except Exception as exc:
             self._cloud_artifact_retry_at = time.monotonic() + 10.0
@@ -6565,7 +6613,11 @@ class UnifiedTradingGUI(tk.Tk):
             self.after(
                 0,
                 self.append_log,
-                f"⚠️ ARTIFACT TRANSFER RETRY PENDING: {exc}",
+                format_lifecycle_banner(
+                    "Cloud Report Download Failed - Retry Pending",
+                    str(exc),
+                    "The EC2 copies have been retained and will not be deleted.",
+                ),
             )
             return False
         finally:
