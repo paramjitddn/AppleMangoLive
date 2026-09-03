@@ -4484,6 +4484,24 @@ class UnifiedTradingGUI(tk.Tk):
             font=("Segoe UI", 10),
         ).pack(pady=5)
 
+        self.btn_cloud_reports_download = ttk.Button(
+            btn_frame,
+            text="DOWNLOAD CLOUD REPORTS",
+            command=self.download_cloud_reports,
+        )
+        self.btn_cloud_reports_download.pack(
+            fill="x",
+            pady=(5, 0),
+            ipady=6,
+        )
+
+        ttk.Label(
+            btn_frame,
+            text="Downloads finalized EC2 reports and logs without starting a session.",
+            foreground="blue",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(pady=(4, 0))
+
     def _build_live_tab(self):
         """Tab 3: Live Cloud Trading"""
         frame = self.tab_live
@@ -6377,6 +6395,55 @@ class UnifiedTradingGUI(tk.Tk):
             )
             return
         self.start_selected_execution(execution_mode="CLOUD")
+
+    def download_cloud_reports(self) -> None:
+        """Download finalized cloud artifacts without starting a session."""
+        self.btn_cloud_reports_download.configure(state="disabled")
+        self.append_log(
+            format_lifecycle_banner(
+                "Cloud Report Recovery Requested",
+                "Checking EC2 for finalized reports and logs.",
+                "No trading session will be started.",
+            )
+        )
+        threading.Thread(
+            target=self._download_cloud_reports_worker,
+            daemon=True,
+        ).start()
+
+    def _download_cloud_reports_worker(self) -> None:
+        try:
+            response = requests.get(f"{CLOUD_URL}/status", timeout=5)
+            response.raise_for_status()
+            manifest = list(response.json().get("artifacts", []))
+            if not manifest:
+                self.after(
+                    0,
+                    self.append_log,
+                    format_lifecycle_banner(
+                        "No Cloud Reports Available",
+                        "EC2 has no finalized reports or logs awaiting download.",
+                        "No trading session was started.",
+                    ),
+                )
+                return
+            self._transfer_cloud_artifacts(manifest)
+        except Exception as exc:
+            logger.error("Manual cloud artifact recovery failed: %s", exc)
+            self.after(
+                0,
+                self.append_log,
+                format_lifecycle_banner(
+                    "Cloud Report Recovery Failed",
+                    str(exc),
+                    "EC2 copies were retained. No trading session was started.",
+                ),
+            )
+        finally:
+            self.after(
+                0,
+                lambda: self.btn_cloud_reports_download.configure(state="normal"),
+            )
 
     def start_selected_execution(self, execution_mode: Optional[str] = None) -> None:
         mode = execution_mode or self.system_mode.get()
