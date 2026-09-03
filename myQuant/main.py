@@ -111,6 +111,20 @@ class TradingState:
 state = TradingState()
 
 
+@app.get("/health")
+async def get_health():
+    """Report API process health independently of trading lifecycle state."""
+    with state.lock:
+        lifecycle_status = state.lifecycle_status
+        engine_running = state.is_running
+    return {
+        "status": "ok",
+        "service": "panther-cloud",
+        "lifecycle_status": lifecycle_status,
+        "engine_running": engine_running,
+    }
+
+
 def normalize_cloud_runtime_paths(config: Dict[str, Any]) -> Dict[str, Any]:
     """Replace client-machine storage paths with cloud-owned data paths."""
     normalized = deepcopy(config)

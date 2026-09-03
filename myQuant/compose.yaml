@@ -1,0 +1,27 @@
+services:
+  panther-bot:
+    build:
+      context: .
+    image: ${PANTHER_IMAGE:-panther-bot:latest}
+    container_name: panther-bot
+    restart: unless-stopped
+    stop_grace_period: 120s
+    init: true
+    env_file:
+      - ${PANTHER_ENV_FILE:-.env}
+    environment:
+      MYQUANT_DATA_DIR: /data
+      MYQUANT_ARTIFACT_DIR: /exports
+      MYQUANT_HEADLESS: "1"
+      TZ: Asia/Kolkata
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - panther-data:/data
+      - panther-artifacts:/exports
+
+volumes:
+  panther-data:
+    name: panther-data
+  panther-artifacts:
+    name: panther-artifacts
