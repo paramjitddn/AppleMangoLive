@@ -6415,19 +6415,51 @@ class UnifiedTradingGUI(tk.Tk):
         try:
             response = requests.get(f"{CLOUD_URL}/status", timeout=5)
             response.raise_for_status()
-            manifest = list(response.json().get("artifacts", []))
+            status_data = response.json()
+            manifest = list(status_data.get("artifacts", []))
+            cloud_run = status_data.get("cloud_run")
+            if cloud_run and not cloud_run.get("finalization_complete", False):
+                self.after(
+                    0,
+                    self.append_log,
+                    format_lifecycle_banner(
+                        "Cloud Reports Not Ready",
+                        f"Run: {cloud_run.get('run_id', 'unknown')}",
+                        "EC2 has not recorded complete session finalization.",
+                        "No files were deleted; retry after finalization completes.",
+                    ),
+                )
+                return
             if not manifest:
+                if cloud_run and cloud_run.get("transfer_complete", False):
+                    detail = "All run artifacts were already verified and downloaded."
+                else:
+                    detail = "EC2 has no finalized reports or logs awaiting download."
                 self.after(
                     0,
                     self.append_log,
                     format_lifecycle_banner(
                         "No Cloud Reports Available",
-                        "EC2 has no finalized reports or logs awaiting download.",
+                        detail,
                         "No trading session was started.",
                     ),
                 )
                 return
-            self._transfer_cloud_artifacts(manifest)
+            transferred = self._transfer_cloud_artifacts(manifest)
+            if transferred and cloud_run:
+                if not self._confirm_cloud_run_transfer_complete(
+                    cloud_run.get("run_id")
+                ):
+                    self.after(
+                        0,
+                        self.append_log,
+                        format_lifecycle_banner(
+                            "Cloud Run Verification Pending",
+                            "Files were processed, but the final run-level "
+                            "confirmation is not yet available.",
+                            "Use Download Cloud Reports again to recheck.",
+                        ),
+                    )
         except Exception as exc:
             logger.error("Manual cloud artifact recovery failed: %s", exc)
             self.after(
@@ -6497,7 +6529,9 @@ class UnifiedTradingGUI(tk.Tk):
                 resp = requests.post(f"{CLOUD_URL}/start", json=payload, timeout=5)
                 if resp.status_code == 200:
                     self.cloud_paper_active = True
+                    self._cloud_run_id = resp.json().get("run_id")
                     self._cloud_terminal_banner_shown = False
+                    self._cloud_transfer_incomplete_banner_shown = False
                     self._update_ft_result_box(
                         "☁️ Cloud STREAM_PAPER session started.\n", "live"
                     )
@@ -6581,6 +6615,13 @@ class UnifiedTradingGUI(tk.Tk):
                     self.after(0, self._update_display, data)
 
                     if data.get("status") in {"stopped", "failed"}:
+                        cloud_run = data.get("cloud_run")
+                        if cloud_run and not cloud_run.get(
+                            "finalization_complete",
+                            False,
+                        ):
+                            time.sleep(1)
+                            continue
                         if not getattr(self, "_cloud_terminal_banner_shown", False):
                             self._cloud_terminal_banner_shown = True
                             self.after(
@@ -6596,6 +6637,26 @@ class UnifiedTradingGUI(tk.Tk):
                             data.get("artifacts", [])
                         )
                         if not artifacts_transferred:
+                            time.sleep(1)
+                            continue
+                        if cloud_run and not self._confirm_cloud_run_transfer_complete(
+                            cloud_run.get("run_id")
+                        ):
+                            if not getattr(
+                                self,
+                                "_cloud_transfer_incomplete_banner_shown",
+                                False,
+                            ):
+                                self._cloud_transfer_incomplete_banner_shown = True
+                                self.after(
+                                    0,
+                                    self.append_log,
+                                    format_lifecycle_banner(
+                                        "Cloud Transfer Not Yet Complete",
+                                        "EC2 has not acknowledged every artifact in this run.",
+                                        "Polling will continue; unverified EC2 files are retained.",
+                                    ),
+                                )
                             time.sleep(1)
                             continue
                         logger.info("TELEMETRY SYNC: Cloud engine stopped session. Stopping local poll.")
@@ -6619,6 +6680,26 @@ class UnifiedTradingGUI(tk.Tk):
             )
         except Exception as exc:
             logger.info("Cloud artifact recovery is not currently available: %s", exc)
+
+    def _confirm_cloud_run_transfer_complete(self, expected_run_id) -> bool:
+        """Confirm that EC2 recorded every artifact acknowledgement."""
+        try:
+            response = requests.get(f"{CLOUD_URL}/status", timeout=5)
+            response.raise_for_status()
+            cloud_run = response.json().get("cloud_run")
+            if cloud_run is None:
+                # Backward compatibility while a laptop or EC2 upgrade is
+                # being rolled through separately.
+                return True
+            if expected_run_id and cloud_run.get("run_id") != expected_run_id:
+                return False
+            return bool(cloud_run.get("transfer_complete", False))
+        except Exception as exc:
+            logger.warning(
+                "Unable to confirm cloud run transfer completion: %s",
+                exc,
+            )
+            return False
 
     def _transfer_cloud_artifacts(self, manifest) -> bool:
         """Download a completed manifest and acknowledge only verified files."""

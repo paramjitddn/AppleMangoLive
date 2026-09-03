@@ -10,13 +10,17 @@ the session ends.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
+from uuid import uuid4
 
 import requests
 
@@ -24,6 +28,8 @@ from myQuant.config.defaults import RUNTIME_DATA_DIR
 
 
 ARTIFACT_ENV_NAME = "MYQUANT_ARTIFACT_DIR"
+CLOUD_RUN_STATE_SCHEMA = 1
+_CLOUD_RUN_STATE_DIRECTORY = ".run-state"
 _ARTIFACT_KINDS = {
     "tick_log": {
         "spool_dir": "tick-logs",
@@ -111,6 +117,172 @@ def artifact_output_directory(kind: str) -> Optional[Path]:
     if root is None:
         return None
     return root / str(definition["spool_dir"])
+
+
+def _cloud_run_state_directory() -> Optional[Path]:
+    root = artifact_spool_root()
+    if root is None:
+        return None
+    return root / _CLOUD_RUN_STATE_DIRECTORY
+
+
+def _persist_cloud_run_state(run_state: Mapping[str, Any]) -> None:
+    directory = _cloud_run_state_directory()
+    if directory is None:
+        return
+    run_id = str(run_state["run_id"])
+    directory.mkdir(parents=True, exist_ok=True)
+    final_path = directory / f"{run_id}.json"
+    working_path = pending_path(final_path)
+    working_path.write_text(
+        json.dumps(dict(run_state), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    os.replace(working_path, final_path)
+
+
+def load_latest_cloud_run_state() -> Optional[Dict[str, Any]]:
+    directory = _cloud_run_state_directory()
+    if directory is None or not directory.is_dir():
+        return None
+    candidates: list[Dict[str, Any]] = []
+    for path in directory.glob("*.json"):
+        try:
+            candidate = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                candidate.get("schema_version") == CLOUD_RUN_STATE_SCHEMA
+                and candidate.get("run_id")
+            ):
+                candidates.append(candidate)
+        except (OSError, TypeError, ValueError):
+            logging.getLogger(__name__).warning(
+                "Ignoring unreadable cloud run state: %s",
+                path,
+            )
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: str(item.get("started_at", "")))
+
+
+def begin_cloud_run_state(
+    *,
+    symbol: str,
+    run_profile: str,
+    baseline_manifest: Iterable[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    run_state: Dict[str, Any] = {
+        "schema_version": CLOUD_RUN_STATE_SCHEMA,
+        "run_id": uuid4().hex,
+        "symbol": str(symbol),
+        "run_profile": str(run_profile),
+        "started_at": now,
+        "finished_at": None,
+        "status": "starting",
+        "finalization_complete": False,
+        "artifacts": [],
+        "acknowledged_artifact_ids": [],
+        "finalization_errors": [],
+        "_baseline_artifact_ids": sorted(
+            str(item["artifact_id"])
+            for item in baseline_manifest
+            if item.get("artifact_id")
+        ),
+    }
+    _persist_cloud_run_state(run_state)
+    return run_state
+
+
+def update_cloud_run_status(
+    run_state: Mapping[str, Any],
+    status: str,
+) -> Dict[str, Any]:
+    updated = deepcopy(dict(run_state))
+    updated["status"] = str(status)
+    _persist_cloud_run_state(updated)
+    return updated
+
+
+def finalize_cloud_run_state(
+    run_state: Mapping[str, Any],
+    *,
+    status: str,
+    artifact_manifest: Iterable[Mapping[str, Any]],
+    finalization_errors: Iterable[Any],
+) -> Dict[str, Any]:
+    updated = deepcopy(dict(run_state))
+    baseline_ids = set(updated.get("_baseline_artifact_ids", []))
+    run_artifacts = [
+        dict(item)
+        for item in artifact_manifest
+        if str(item.get("artifact_id", "")) not in baseline_ids
+    ]
+    updated.update(
+        {
+            "status": str(status),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "finalization_complete": True,
+            "artifacts": run_artifacts,
+            "finalization_errors": [str(error) for error in finalization_errors],
+        }
+    )
+    _persist_cloud_run_state(updated)
+    return updated
+
+
+def acknowledge_cloud_run_artifact(
+    run_state: Optional[Mapping[str, Any]],
+    artifact_id: str,
+) -> Optional[Dict[str, Any]]:
+    if run_state is None:
+        return None
+    updated = deepcopy(dict(run_state))
+    run_artifact_ids = {
+        str(item.get("artifact_id", ""))
+        for item in updated.get("artifacts", [])
+    }
+    normalized = str(artifact_id).strip().lower()
+    if normalized not in run_artifact_ids:
+        return updated
+    acknowledged = set(updated.get("acknowledged_artifact_ids", []))
+    acknowledged.add(normalized)
+    updated["acknowledged_artifact_ids"] = sorted(acknowledged)
+    _persist_cloud_run_state(updated)
+    return updated
+
+
+def public_cloud_run_state(
+    run_state: Optional[Mapping[str, Any]],
+    ready_manifest: Iterable[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if run_state is None:
+        return None
+    public = deepcopy(dict(run_state))
+    public.pop("_baseline_artifact_ids", None)
+    artifact_ids = {
+        str(item.get("artifact_id", ""))
+        for item in public.get("artifacts", [])
+    }
+    acknowledged = set(public.get("acknowledged_artifact_ids", []))
+    available = {
+        str(item.get("artifact_id", ""))
+        for item in ready_manifest
+        if str(item.get("artifact_id", "")) in artifact_ids
+    }
+    unacknowledged = artifact_ids - acknowledged
+    pending = unacknowledged | available
+    public.update(
+        {
+            "artifact_count": len(artifact_ids),
+            "acknowledged_artifact_count": len(artifact_ids & acknowledged),
+            "pending_artifact_count": len(pending),
+            "available_artifact_count": len(available),
+            "missing_artifact_count": len(unacknowledged - available),
+            "transfer_complete": bool(public.get("finalization_complete"))
+            and not pending,
+        }
+    )
+    return public
 
 
 def unique_final_path(directory: Path, filename: str) -> Path:
@@ -303,6 +475,21 @@ def acknowledge_ready_artifact(
     expected_size: int,
     expected_sha256: Optional[str] = None,
 ) -> ReadyArtifact:
+    artifact = validate_ready_artifact_acknowledgement(
+        artifact_id,
+        expected_size,
+        expected_sha256,
+    )
+    artifact.path.unlink()
+    return artifact
+
+
+def validate_ready_artifact_acknowledgement(
+    artifact_id: str,
+    expected_size: int,
+    expected_sha256: Optional[str] = None,
+) -> ReadyArtifact:
+    """Validate acknowledgement evidence without deleting the artifact."""
     artifact = find_ready_artifact(artifact_id)
     if artifact is None:
         raise FileNotFoundError(f"Cloud artifact is not available: {artifact_id}")
@@ -318,7 +505,6 @@ def acknowledge_ready_artifact(
                 "Cloud artifact acknowledgement SHA-256 mismatch: "
                 f"expected {artifact.sha256}, received {normalized_sha256}"
             )
-    artifact.path.unlink()
     return artifact
 
 

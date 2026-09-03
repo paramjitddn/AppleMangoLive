@@ -20,7 +20,13 @@ The artifact volume is temporary durable storage. Finalized files remain there
 until the laptop downloads them, verifies both file size and SHA-256 checksum,
 and acknowledges them. The EC2 copy is deleted only after that acknowledgement.
 Tick logs, workbooks, application logs, and detailed performance-metrics CSVs
-use this transfer path. A later phase will add run-level completion state.
+use this transfer path.
+
+Each cloud-paper start now also creates durable run state under
+`/exports/.run-state`. The `/status` response reports the run ID, whether
+session finalization completed, artifact totals, pending acknowledgements, and
+whether the complete run has reached the laptop. Run acknowledgement is written
+before an EC2 artifact is deleted, so a state-write failure retains the file.
 
 ## EC2 migration procedure
 

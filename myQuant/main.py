@@ -14,10 +14,16 @@ from myQuant.live.server_runner import UnifiedForwardTestRunner
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.config_helper import validate_and_freeze_config
 from myQuant.utils.cloud_artifacts import (
-    acknowledge_ready_artifact,
+    acknowledge_cloud_run_artifact,
     application_log_capture,
+    begin_cloud_run_state,
+    finalize_cloud_run_state,
     find_ready_artifact,
+    load_latest_cloud_run_state,
     public_artifact_manifest,
+    public_cloud_run_state,
+    update_cloud_run_status,
+    validate_ready_artifact_acknowledgement,
     validate_external_artifact_spool,
 )
 from myQuant.utils.logger import MarketTimeFormatter, format_lifecycle_banner
@@ -105,6 +111,7 @@ class TradingState:
         self.current_params = {}
         self.lifecycle_status = "inactive"
         self.stop_requested = False
+        self.cloud_run = load_latest_cloud_run_state()
         self.lock = threading.Lock()
 
 
@@ -167,6 +174,18 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
             state.lifecycle_status = (
                 "stopping" if stop_before_start else "running"
             )
+            cloud_run = state.cloud_run
+        if cloud_run is not None:
+            try:
+                updated_run = update_cloud_run_status(
+                    cloud_run,
+                    "stopping" if stop_before_start else "running",
+                )
+                with state.lock:
+                    if state.cloud_run is cloud_run:
+                        state.cloud_run = updated_run
+            except Exception:
+                logger.exception("Unable to persist cloud run status")
         if stop_before_start:
             logger.warning(
                 "Stop was requested while the strategy was starting; "
@@ -193,14 +212,39 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
         logger.info("Strategy Loop Terminated after lifecycle finalization")
         application_log_capture.finalize()
         with state.lock:
+            terminal_status = (
+                "failed" if state.lifecycle_status == "failed" else "stopped"
+            )
+            cloud_run = state.cloud_run
+            runner = state.runner
+            finalization_errors = (
+                list(runner.trader.finalization_errors)
+                if runner is not None
+                else []
+            )
+        manifest = public_artifact_manifest()
+        finalized_run = cloud_run
+        if cloud_run is not None:
+            try:
+                finalized_run = finalize_cloud_run_state(
+                    cloud_run,
+                    status=terminal_status,
+                    artifact_manifest=manifest,
+                    finalization_errors=finalization_errors,
+                )
+            except Exception:
+                terminal_status = "failed"
+                logger.exception(
+                    "Cloud run completion state could not be persisted"
+                )
+        with state.lock:
+            state.cloud_run = finalized_run
             state.is_running = False
-            if state.lifecycle_status != "failed":
-                state.lifecycle_status = "stopped"
-            terminal_status = state.lifecycle_status
+            state.lifecycle_status = terminal_status
         logger.warning(
             format_lifecycle_banner(
                 f"Cloud Paper Status: {terminal_status} - Reports Ready",
-                f"Artifacts awaiting verified download: {len(public_artifact_manifest())}",
+                f"Artifacts awaiting verified download: {len(manifest)}",
                 "The laptop GUI may now download all available finalized artifacts.",
             )
         )
@@ -210,11 +254,16 @@ def run_strategy_loop(config: MappingProxyType[str, Any]):
 
 @app.get("/status")
 async def get_status():
+    manifest = public_artifact_manifest()
+    with state.lock:
+        cloud_run = deepcopy(state.cloud_run)
+    run_status = public_cloud_run_state(cloud_run, manifest)
     if not state.strategy_instance:
         return {
             "status": state.lifecycle_status,
             "message": "Bot is not yet initialized",
-            "artifacts": public_artifact_manifest(),
+            "artifacts": manifest,
+            "cloud_run": run_status,
         }
 
     active_trade, unrealized_pnl = summarize_strategy_position(
@@ -229,7 +278,8 @@ async def get_status():
         "pnl": unrealized_pnl,
         "params": state.current_params,
         "workbook": str(workbook) if workbook else None,
-        "artifacts": public_artifact_manifest(),
+        "artifacts": manifest,
+        "cloud_run": run_status,
         "finalization_errors": (
             [str(error) for error in runner.trader.finalization_errors]
             if runner is not None
@@ -258,6 +308,12 @@ async def start_bot(config: Dict[str, Any]):
             f"freeze_config must return MappingProxyType, got {type(frozen_config)}"
         )
 
+    cloud_run = begin_cloud_run_state(
+        symbol=str(frozen_config["instrument"]["symbol"]),
+        run_profile=str(frozen_config["run_profile"]),
+        baseline_manifest=public_artifact_manifest(),
+    )
+
     # Reserve the single engine slot before starting the background thread.
     with state.lock:
         if state.is_running:
@@ -268,6 +324,7 @@ async def start_bot(config: Dict[str, Any]):
         state.stop_requested = False
         state.lifecycle_status = "starting"
         state.is_running = True
+        state.cloud_run = cloud_run
         state.thread = threading.Thread(
             target=run_strategy_loop,
             args=(frozen_config,),
@@ -281,11 +338,21 @@ async def start_bot(config: Dict[str, Any]):
         with state.lock:
             state.is_running = False
             state.lifecycle_status = "failed"
+        try:
+            failed_run = update_cloud_run_status(cloud_run, "failed")
+            with state.lock:
+                state.cloud_run = failed_run
+        except Exception:
+            logger.exception("Unable to persist failed cloud run start")
         raise
 
     symbol = frozen_config["instrument"]["symbol"]
     logger.info(f"API: Start command received for {symbol}")
-    return {"message": "Panther Engine started successfully", "symbol": symbol}
+    return {
+        "message": "Panther Engine started successfully",
+        "symbol": symbol,
+        "run_id": cloud_run["run_id"],
+    }
 
 
 @app.get("/artifacts/{artifact_id}")
@@ -319,7 +386,7 @@ async def acknowledge_artifact(artifact_id: str, confirmation: Dict[str, Any]):
             detail="Artifact acknowledgement requires size and SHA-256",
         ) from exc
     try:
-        artifact = acknowledge_ready_artifact(
+        artifact = validate_ready_artifact_acknowledgement(
             artifact_id,
             expected_size,
             expected_sha256,
@@ -328,6 +395,39 @@ async def acknowledge_artifact(artifact_id: str, confirmation: Dict[str, Any]):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    with state.lock:
+        cloud_run = state.cloud_run
+    try:
+        updated_run = acknowledge_cloud_run_artifact(
+            cloud_run,
+            artifact.artifact_id,
+        )
+        with state.lock:
+            if updated_run is not None:
+                state.cloud_run = updated_run
+    except Exception as exc:
+        logger.exception(
+            "Cloud run acknowledgement could not be persisted; retaining "
+            "the EC2 artifact"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Run acknowledgement failed; EC2 artifact retained",
+        ) from exc
+    try:
+        artifact.path.unlink()
+    except FileNotFoundError:
+        # Another identical acknowledgement may have completed cleanup.
+        pass
+    except OSError as exc:
+        logger.exception(
+            "Cloud run acknowledgement was persisted, but EC2 artifact "
+            "cleanup is still pending"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Run acknowledged; EC2 artifact cleanup remains pending",
+        ) from exc
     logger.info(
         "Cloud artifact transferred and deleted | kind=%s | file=%s | "
         "size=%d | sha256=%s",
