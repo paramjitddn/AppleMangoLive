@@ -15,12 +15,14 @@ COPY . /app/myQuant
 RUN addgroup --system panther \
     && adduser --system --ingroup panther panther \
     && mkdir -p /data /exports \
+    && mkdir -p /data/checkpoints \
     && chown -R panther:panther /data /exports
 
 USER panther
 
 ENV MYQUANT_DATA_DIR=/data \
     MYQUANT_ARTIFACT_DIR=/exports \
+    MYQUANT_CHECKPOINT_DIR=/data/checkpoints \
     MYQUANT_HEADLESS=1 \
     PYTHONPATH=/app
 

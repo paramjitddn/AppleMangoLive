@@ -12,6 +12,7 @@ services:
     environment:
       MYQUANT_DATA_DIR: /data
       MYQUANT_ARTIFACT_DIR: /exports
+      MYQUANT_CHECKPOINT_DIR: /data/checkpoints
       MYQUANT_HEADLESS: "1"
       TZ: Asia/Kolkata
     ports:

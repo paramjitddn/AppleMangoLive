@@ -30,6 +30,7 @@ class CloudContainerContractTests(unittest.TestCase):
 
         self.assertIn("panther-data:/data", compose)
         self.assertIn("panther-artifacts:/exports", compose)
+        self.assertIn("MYQUANT_CHECKPOINT_DIR: /data/checkpoints", compose)
         self.assertIn('"127.0.0.1:8000:8000"', compose)
         self.assertIn("restart: unless-stopped", compose)
         self.assertIn("stop_grace_period: 120s", compose)
@@ -38,6 +39,8 @@ class CloudContainerContractTests(unittest.TestCase):
         project_dir = Path(__file__).resolve().parents[1]
         dockerfile = (project_dir / "Dockerfile").read_text(encoding="utf-8")
 
+        self.assertIn("mkdir -p /data/checkpoints", dockerfile)
+        self.assertIn("MYQUANT_CHECKPOINT_DIR=/data/checkpoints", dockerfile)
         self.assertIn("HEALTHCHECK", dockerfile)
         self.assertIn("http://127.0.0.1:8000/health", dockerfile)
 

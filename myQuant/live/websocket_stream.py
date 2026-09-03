@@ -265,6 +265,9 @@ class WebSocketTickStreamer:
                 _pre_convergence_instrumentor.end_websocket_tick()
 
     def _on_error(self, ws, error):
+        if self._stop_requested:
+            logger.info("Ignoring WebSocket error after intentional stream stop: %s", error)
+            return
         logger.error(f"WebSocket error: {error}")
         if self.error_callback is not None:
             self.error_callback(str(error))
@@ -351,6 +354,10 @@ class WebSocketTickStreamer:
         
         if self.ws is not None:
             try:
+                # SmartWebSocketV2 has its own retry loop in addition to this
+                # wrapper's reconnect policy. Disable the library retry before
+                # an intentional close so shutdown cannot reopen the socket.
+                self.ws.MAX_RETRY_ATTEMPT = 0
                 self.ws.close_connection()  # Correct method for SmartWebSocketV2
                 logger.warning("⚠️ WebSocket stream stopped; auto-reconnect disabled")
             except Exception as e:

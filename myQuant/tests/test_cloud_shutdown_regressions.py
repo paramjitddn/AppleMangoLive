@@ -50,6 +50,36 @@ class CloudShutdownRegressionTests(unittest.TestCase):
 
         streamer.start_stream.assert_not_called()
 
+    def test_intentional_stop_disables_smartapi_retry_before_close(self) -> None:
+        class SmartApiSocketStub:
+            MAX_RETRY_ATTEMPT = 1
+
+            def __init__(self) -> None:
+                self.retry_limit_when_closed = None
+
+            def close_connection(self) -> None:
+                self.retry_limit_when_closed = self.MAX_RETRY_ATTEMPT
+
+        streamer = WebSocketTickStreamer.__new__(WebSocketTickStreamer)
+        streamer.running = True
+        streamer._stop_requested = False
+        streamer.ws = SmartApiSocketStub()
+
+        streamer.stop_stream()
+
+        self.assertTrue(streamer._stop_requested)
+        self.assertFalse(streamer.running)
+        self.assertEqual(streamer.ws.retry_limit_when_closed, 0)
+
+    def test_error_after_intentional_stop_is_not_propagated(self) -> None:
+        streamer = WebSocketTickStreamer.__new__(WebSocketTickStreamer)
+        streamer._stop_requested = True
+        streamer.error_callback = Mock()
+
+        streamer._on_error(None, "Connection closed")
+
+        streamer.error_callback.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

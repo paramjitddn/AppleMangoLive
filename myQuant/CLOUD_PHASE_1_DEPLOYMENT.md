@@ -8,6 +8,8 @@ finalization.
 
 - Existing `panther-data` remains mounted at `/data`.
 - A new named volume, `panther-artifacts`, is mounted at `/exports`.
+- Recovery checkpoints are stored at `/data/checkpoints`, never under the
+  container system user's unavailable home directory.
 - The API remains reachable only through EC2 loopback port `8000`.
 - Docker restarts the API container after an unexpected process failure.
 - Docker allows up to 120 seconds for graceful Uvicorn shutdown.
@@ -81,6 +83,8 @@ Perform the migration only while no trading session is running.
 
    ```bash
    curl -fsS http://127.0.0.1:8000/health
+   docker exec panther-bot printenv MYQUANT_CHECKPOINT_DIR
+   docker exec panther-bot test -w /data/checkpoints
    docker inspect panther-bot --format '{{json .Mounts}}'
    docker exec panther-bot find /exports -maxdepth 3 -type f -print
    docker compose ps
