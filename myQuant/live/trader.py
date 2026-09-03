@@ -32,6 +32,11 @@ from myQuant.live.forward_test_results import ForwardTestResults
 from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.live.runtime_composition import RuntimeComponents
 from myQuant.utils.clock import now as runtime_now, to_market_time
+from myQuant.utils.cloud_artifacts import (
+    artifact_output_directory,
+    pending_path,
+    unique_final_path,
+)
 from myQuant.utils.logger import format_lifecycle_banner
 from myQuant.utils.performance_metrics import PreConvergenceInstrumentor
 from myQuant.config.defaults import RUNTIME_DATA_DIR
@@ -1495,13 +1500,27 @@ class LiveTrader:
                 stamp_source = self.last_processed_time or self._run_start_time
                 if stamp_source is None:
                     raise ValueError("Performance export requires explicit event time")
-                csv_path = str(
-                    RUNTIME_DATA_DIR
-                    / "Documentation"
-                    / f"baseline_metrics_{stamp_source.strftime('%Y%m%d_%H%M%S')}.csv"
+                filename = (
+                    "baseline_metrics_"
+                    f"{stamp_source.strftime('%Y%m%d_%H%M%S')}.csv"
                 )
-                os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-                self.strategy.instrumentor.save_detailed_metrics(csv_path)
+                cloud_metrics_dir = artifact_output_directory(
+                    "performance_metrics"
+                )
+                if cloud_metrics_dir is not None:
+                    final_path = unique_final_path(cloud_metrics_dir, filename)
+                    working_path = pending_path(final_path)
+                    self.strategy.instrumentor.save_detailed_metrics(
+                        str(working_path)
+                    )
+                    os.replace(working_path, final_path)
+                    csv_path = str(final_path)
+                else:
+                    csv_path = str(
+                        RUNTIME_DATA_DIR / "Documentation" / filename
+                    )
+                    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+                    self.strategy.instrumentor.save_detailed_metrics(csv_path)
                 logger.info(f"📁 Detailed metrics saved to: {csv_path}")
             except Exception as e:
                 logger.warning(f"Failed to save detailed metrics: {e}")

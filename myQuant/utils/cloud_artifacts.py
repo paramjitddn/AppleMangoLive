@@ -1,10 +1,11 @@
 """Cloud artifact staging and verified laptop transfer.
 
-Trading components publish completed files into a dedicated EC2 spool.  The
-The cloud API exposes only final files; the GUI downloads each file to ``.part``,
-verifies its size, atomically renames it, and acknowledges receipt before the
-server deletes its copy. Runtime application logging uses the same lifecycle,
-with a temporary ``.log.part`` file finalized only after the session ends.
+Trading components publish completed files into a dedicated EC2 spool. The
+cloud API exposes only final files; the GUI downloads each file to ``.part``,
+verifies its size and SHA-256 digest, atomically renames it, and acknowledges
+receipt before the server deletes its copy. Runtime application logging uses
+the same lifecycle, with a temporary ``.log.part`` file finalized only after
+the session ends.
 """
 
 from __future__ import annotations
@@ -44,6 +45,12 @@ _ARTIFACT_KINDS = {
         "suffix": ".log",
         "media_type": "text/plain; charset=utf-8",
     },
+    "performance_metrics": {
+        "spool_dir": "performance-metrics",
+        "local_dir": "Performance Metrics",
+        "suffix": ".csv",
+        "media_type": "text/csv",
+    },
 }
 
 
@@ -53,6 +60,7 @@ class ReadyArtifact:
     kind: str
     filename: str
     size: int
+    sha256: str
     path: Path
     media_type: str
 
@@ -62,6 +70,7 @@ class ReadyArtifact:
             "kind": self.kind,
             "filename": self.filename,
             "size": self.size,
+            "sha256": self.sha256,
         }
 
 
@@ -226,6 +235,27 @@ def _artifact_id(kind: str, filename: str) -> str:
     return hashlib.sha256(f"{kind}/{filename}".encode("utf-8")).hexdigest()
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _matches_integrity(path: Path, expected_size: int, expected_sha256: str) -> bool:
+    try:
+        return (
+            path.is_file()
+            and path.stat().st_size == expected_size
+            and _sha256_file(path) == expected_sha256
+        )
+    except OSError:
+        # A file may disappear between the existence check and hashing. Treat
+        # that as an incomplete transfer and let the normal download retry it.
+        return False
+
+
 def list_ready_artifacts() -> list[ReadyArtifact]:
     root = artifact_spool_root()
     if root is None or not root.exists():
@@ -246,6 +276,7 @@ def list_ready_artifacts() -> list[ReadyArtifact]:
                     kind=kind,
                     filename=path.name,
                     size=path.stat().st_size,
+                    sha256=_sha256_file(path),
                     path=path,
                     media_type=str(definition["media_type"]),
                 )
@@ -267,7 +298,11 @@ def find_ready_artifact(artifact_id: str) -> Optional[ReadyArtifact]:
     )
 
 
-def acknowledge_ready_artifact(artifact_id: str, expected_size: int) -> ReadyArtifact:
+def acknowledge_ready_artifact(
+    artifact_id: str,
+    expected_size: int,
+    expected_sha256: Optional[str] = None,
+) -> ReadyArtifact:
     artifact = find_ready_artifact(artifact_id)
     if artifact is None:
         raise FileNotFoundError(f"Cloud artifact is not available: {artifact_id}")
@@ -276,6 +311,13 @@ def acknowledge_ready_artifact(artifact_id: str, expected_size: int) -> ReadyArt
             "Cloud artifact acknowledgement size mismatch: "
             f"expected {artifact.size}, received {expected_size}"
         )
+    if expected_sha256 is not None:
+        normalized_sha256 = str(expected_sha256).strip().lower()
+        if artifact.sha256 != normalized_sha256:
+            raise ValueError(
+                "Cloud artifact acknowledgement SHA-256 mismatch: "
+                f"expected {artifact.sha256}, received {normalized_sha256}"
+            )
     artifact.path.unlink()
     return artifact
 
@@ -284,11 +326,14 @@ def public_artifact_manifest() -> list[Dict[str, Any]]:
     return [artifact.public_metadata() for artifact in list_ready_artifacts()]
 
 
-def _validated_client_metadata(metadata: Mapping[str, Any]) -> tuple[str, str, str, int]:
+def _validated_client_metadata(
+    metadata: Mapping[str, Any],
+) -> tuple[str, str, str, int, str]:
     artifact_id = str(metadata["artifact_id"]).strip().lower()
     kind = str(metadata["kind"])
     filename = str(metadata["filename"])
     size = int(metadata["size"])
+    sha256 = str(metadata["sha256"]).strip().lower()
     definition = _ARTIFACT_KINDS.get(kind)
     if definition is None:
         raise ValueError(f"Unsupported cloud artifact kind: {kind!r}")
@@ -300,7 +345,9 @@ def _validated_client_metadata(metadata: Mapping[str, Any]) -> tuple[str, str, s
         raise ValueError("Cloud artifact identifier does not match its metadata")
     if size < 0:
         raise ValueError("Cloud artifact size cannot be negative")
-    return artifact_id, kind, filename, size
+    if len(sha256) != 64 or any(ch not in "0123456789abcdef" for ch in sha256):
+        raise ValueError("Cloud artifact SHA-256 is invalid")
+    return artifact_id, kind, filename, size, sha256
 
 
 def download_and_acknowledge_artifact(
@@ -309,18 +356,24 @@ def download_and_acknowledge_artifact(
     local_root: Path,
 ) -> Path:
     """Download, verify, publish locally, then acknowledge the cloud copy."""
-    artifact_id, kind, filename, expected_size = _validated_client_metadata(metadata)
+    artifact_id, kind, filename, expected_size, expected_sha256 = (
+        _validated_client_metadata(metadata)
+    )
     definition = _ARTIFACT_KINDS[kind]
     destination_dir = Path(local_root) / str(definition["local_dir"])
     destination_dir.mkdir(parents=True, exist_ok=True)
 
     destination = destination_dir / filename
-    if destination.exists() and destination.stat().st_size != expected_size:
+    if destination.exists() and not _matches_integrity(
+        destination,
+        expected_size,
+        expected_sha256,
+    ):
         destination = destination_dir / (
             f"{Path(filename).stem}-{artifact_id[:8]}{Path(filename).suffix}"
         )
 
-    if not destination.exists() or destination.stat().st_size != expected_size:
+    if not _matches_integrity(destination, expected_size, expected_sha256):
         part_path = Path(f"{destination}.part")
         response = requests.get(
             f"{cloud_url.rstrip('/')}/artifacts/{artifact_id}",
@@ -344,11 +397,17 @@ def download_and_acknowledge_artifact(
                 "Downloaded cloud artifact size mismatch: "
                 f"expected={expected_size}, received={received_size}"
             )
+        received_sha256 = _sha256_file(part_path)
+        if received_sha256 != expected_sha256:
+            raise ValueError(
+                "Downloaded cloud artifact SHA-256 mismatch: "
+                f"expected={expected_sha256}, received={received_sha256}"
+            )
         os.replace(part_path, destination)
 
     acknowledgement = requests.post(
         f"{cloud_url.rstrip('/')}/artifacts/{artifact_id}/ack",
-        json={"size": expected_size},
+        json={"size": expected_size, "sha256": expected_sha256},
         timeout=10,
     )
     acknowledgement.raise_for_status()

@@ -312,22 +312,29 @@ async def download_artifact(artifact_id: str):
 async def acknowledge_artifact(artifact_id: str, confirmation: Dict[str, Any]):
     try:
         expected_size = int(confirmation["size"])
+        expected_sha256 = str(confirmation["sha256"]).strip().lower()
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(
             status_code=422,
-            detail="Artifact acknowledgement requires an integer size",
+            detail="Artifact acknowledgement requires size and SHA-256",
         ) from exc
     try:
-        artifact = acknowledge_ready_artifact(artifact_id, expected_size)
+        artifact = acknowledge_ready_artifact(
+            artifact_id,
+            expected_size,
+            expected_sha256,
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     logger.info(
-        "Cloud artifact transferred and deleted | kind=%s | file=%s | size=%d",
+        "Cloud artifact transferred and deleted | kind=%s | file=%s | "
+        "size=%d | sha256=%s",
         artifact.kind,
         artifact.filename,
         artifact.size,
+        artifact.sha256,
     )
     logger.warning(
         format_lifecycle_banner(
@@ -335,6 +342,7 @@ async def acknowledge_artifact(artifact_id: str, confirmation: Dict[str, Any]):
             f"Type: {artifact.kind}",
             f"File: {artifact.filename}",
             f"Bytes verified: {artifact.size}",
+            f"SHA-256 verified: {artifact.sha256}",
             "Laptop acknowledgement received; EC2 copy deleted.",
         )
     )

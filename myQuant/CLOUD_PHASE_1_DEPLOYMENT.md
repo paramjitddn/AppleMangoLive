@@ -17,8 +17,10 @@ finalization.
   as unhealthy.
 
 The artifact volume is temporary durable storage. Finalized files remain there
-until the laptop downloads and acknowledges them. A later phase will strengthen
-the acknowledgement with content checksums and run-level completion state.
+until the laptop downloads them, verifies both file size and SHA-256 checksum,
+and acknowledges them. The EC2 copy is deleted only after that acknowledgement.
+Tick logs, workbooks, application logs, and detailed performance-metrics CSVs
+use this transfer path. A later phase will add run-level completion state.
 
 ## EC2 migration procedure
 
@@ -97,9 +99,9 @@ session.
 ## Rollback
 
 Keep the old image tag and the host backup until a complete paper session has
-finished and all three artifacts have been recovered. If rollback is required,
-stop the Compose-managed container and recreate the previous container with its
-former command. Do not delete either named volume during rollback.
+finished and all available artifacts have been recovered. If rollback is
+required, stop the Compose-managed container and recreate the previous container
+with its former command. Do not delete either named volume during rollback.
 
 The new `panther-artifacts` volume can remain unused without affecting the old
 runtime. SSH and the current security-group rule are intentionally unchanged in
