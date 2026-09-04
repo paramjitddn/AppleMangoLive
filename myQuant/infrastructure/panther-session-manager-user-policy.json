@@ -1,0 +1,40 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StartPantherPortForwardingSession",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:ap-south-1:433673700955:instance/i-0063b5f53f3925bb5",
+        "arn:aws:ssm:ap-south-1::document/AWS-StartPortForwardingSession"
+      ]
+    },
+    {
+      "Sid": "OpenOwnSessionDataChannel",
+      "Effect": "Allow",
+      "Action": "ssmmessages:OpenDataChannel",
+      "Resource": "arn:aws:ssm:ap-south-1:433673700955:session/${aws:userid}-*"
+    },
+    {
+      "Sid": "ManageOwnSessions",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:ResumeSession",
+        "ssm:TerminateSession"
+      ],
+      "Resource": "arn:aws:ssm:ap-south-1:433673700955:session/${aws:userid}-*"
+    },
+    {
+      "Sid": "ReadSessionAndManagedInstanceStatus",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ssm:DescribeInstanceInformation",
+        "ssm:DescribeSessions",
+        "ssm:GetConnectionStatus"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
