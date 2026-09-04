@@ -43,6 +43,38 @@ class SessionManagerTunnelContractTests(unittest.TestCase):
         )
         self.assertNotIn("*", start["Resource"])
 
+    def test_admin_shell_is_scoped_to_panther_instance_and_default_document(self):
+        policy = json.loads(
+            (
+                ROOT
+                / "infrastructure"
+                / "panther-session-manager-user-policy.json"
+            ).read_text(encoding="utf-8")
+        )
+        statements = {item["Sid"]: item for item in policy["Statement"]}
+        start = statements["StartPantherAdministrativeShellSession"]
+
+        self.assertEqual("Allow", start["Effect"])
+        self.assertEqual("ssm:StartSession", start["Action"])
+        self.assertEqual(
+            {
+                f"arn:aws:ec2:ap-south-1:433673700955:instance/{INSTANCE_ID}",
+                "arn:aws:ssm:ap-south-1:433673700955:document/SSM-SessionManagerRunShell",
+            },
+            set(start["Resource"]),
+        )
+
+    def test_admin_shell_launcher_uses_operator_profile_and_default_document(self):
+        launcher = (ROOT / "scripts" / "start_ssm_admin_shell.ps1").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn(INSTANCE_ID, launcher)
+        self.assertIn('[string]$Profile = "panther"', launcher)
+        self.assertIn('SSM-SessionManagerRunShell', launcher)
+        self.assertIn('describe-instance-information', launcher)
+        self.assertIn('sudo -u ec2-user', launcher)
+
     def test_policy_limits_session_management_to_calling_identity(self):
         policy = json.loads(
             (

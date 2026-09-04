@@ -122,6 +122,72 @@ Manager because the SSM Agent initiates the connection over outbound HTTPS.
 Retain the PEM key offline. Re-adding a narrowly scoped SSH rule remains the
 break-glass rollback while the instance has a public route.
 
+## Administrative shell and deployment verification
+
+The operator policy also permits the default `SSM-SessionManagerRunShell`
+document on this one EC2 instance. It does not grant shell access to other
+instances or permission to manage other users' sessions.
+
+Start the administrative shell from the laptop:
+
+```powershell
+Set-Location C:\Users\user\projects\Panther\myQuant
+.\scripts\start_ssm_admin_shell.ps1
+```
+
+The remote identity is `ssm-user`. The existing checkout belongs to
+`ec2-user`, so repository and Compose checks should run under that account:
+
+```bash
+whoami
+sudo -u ec2-user -H bash -lc 'cd ~/pantherCloud && git rev-parse HEAD && git status --short'
+sudo -u ec2-user -H bash -lc 'cd ~/pantherCloud/myQuant && docker compose ps'
+exit
+```
+
+An SSM shell has administrator-equivalent capability because `ssm-user` can
+use passwordless `sudo` on the instance. Keep the IAM policy restricted to the
+Panther instance and use the shell only for maintenance and deployment.
+
+## Deploy without public SSH or EC2 GitHub credentials
+
+Use Session Manager to carry SSH to the instance's loopback port. This still
+uses the retained PEM key for host authentication, but it does not use the
+instance's public address or require an inbound TCP 22 rule.
+
+In the first PowerShell window, keep this deployment tunnel open:
+
+```powershell
+Set-Location C:\Users\user\projects\Panther\myQuant
+.\scripts\start_ssm_tunnel.ps1 -Profile panther -RemotePort 22 -LocalPort 2222
+```
+
+In a second PowerShell window, transfer an exact Git bundle and fast-forward
+the EC2 checkout. Run this only after the local commit has passed its tests:
+
+```powershell
+Set-Location C:\Users\user\projects\Panther
+$key = "C:\Users\user\Downloads\PantherEC2Key.pem"
+$bundle = Join-Path $env:TEMP "panther-deploy.bundle"
+$sshOptions = @("-p", "2222", "-i", $key, "-o", "HostKeyAlias=panther-ec2-ssm", "-o", "StrictHostKeyChecking=accept-new")
+$remoteHead = (& ssh @sshOptions ec2-user@127.0.0.1 "git -C /home/ec2-user/pantherCloud rev-parse HEAD").Trim()
+git bundle create $bundle main "^$remoteHead"
+git bundle verify $bundle
+scp -P 2222 -i $key -o HostKeyAlias=panther-ec2-ssm -o StrictHostKeyChecking=accept-new $bundle ec2-user@127.0.0.1:/home/ec2-user/panther-deploy.bundle
+ssh @sshOptions ec2-user@127.0.0.1 "git -C /home/ec2-user/pantherCloud fetch /home/ec2-user/panther-deploy.bundle main && git -C /home/ec2-user/pantherCloud merge --ff-only FETCH_HEAD && rm -f /home/ec2-user/panther-deploy.bundle"
+Remove-Item -LiteralPath $bundle
+```
+
+If application/runtime files changed, rebuild and recreate the service through
+the same tunnel. Documentation, scripts, policies, and tests alone do not
+require a container restart:
+
+```powershell
+ssh @sshOptions ec2-user@127.0.0.1 "cd /home/ec2-user/pantherCloud/myQuant && docker build -t panther-bot:latest . && docker compose up -d --force-recreate --no-build && docker compose ps"
+```
+
+Press `Ctrl+C` in the first window when deployment verification is complete.
+
 ## Rollback
 
 Stop the SSM launcher with `Ctrl+C` and run the existing SSH forwarding command

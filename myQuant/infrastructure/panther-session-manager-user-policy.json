@@ -11,6 +11,15 @@
       ]
     },
     {
+      "Sid": "StartPantherAdministrativeShellSession",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:ap-south-1:433673700955:instance/i-0063b5f53f3925bb5",
+        "arn:aws:ssm:ap-south-1:433673700955:document/SSM-SessionManagerRunShell"
+      ]
+    },
+    {
       "Sid": "OpenOwnSessionDataChannel",
       "Effect": "Allow",
       "Action": "ssmmessages:OpenDataChannel",
