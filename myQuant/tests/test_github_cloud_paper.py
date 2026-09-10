@@ -228,13 +228,13 @@ class GitHubWorkflowContractTests(unittest.TestCase):
         self.assertLess(image_check, production_stop)
         self.assertLess(compose_check, production_stop)
 
-    def test_oidc_trust_is_restricted_to_panthergit_main(self):
+    def test_oidc_trust_is_restricted_to_immutable_panthergit_main(self):
         condition = self.trust_policy["Statement"][0]["Condition"][
             "StringEquals"
         ]
         self.assertEqual(
             condition["token.actions.githubusercontent.com:sub"],
-            "repo:paramjitddn/pantherGit:ref:refs/heads/main",
+            "repo:paramjitddn@273244456/pantherGit@1363446602:ref:refs/heads/main",
         )
         self.assertEqual(
             condition["token.actions.githubusercontent.com:aud"],
