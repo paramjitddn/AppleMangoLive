@@ -71,44 +71,36 @@ def _normalize_tick_size(raw_value: Any, fallback: float) -> float:
     return parsed
 
 
-def build_contract_snapshot_from_cache(
+def build_contract_snapshot_from_row(
     *,
+    row: Mapping[str, Any],
     symbol: str,
     token: str,
     exchange: str,
     instrument_type: str,
     fallback_tick_size: float,
-    master_path: str = DEFAULT_MASTER_PATH,
+    master_as_of: datetime,
 ) -> dict[str, Any]:
-    """Build one immutable session snapshot from the laptop-owned master."""
-    path = Path(master_path)
-    if not path.exists():
-        raise FileNotFoundError(
-            "Laptop Scrip Master is missing; use Update Scrip Master first"
-        )
-    rows = _read_master(path)
+    """Build one immutable session snapshot from one validated master row."""
+    if master_as_of.tzinfo is None:
+        raise ValueError("Scrip Master timestamp must be timezone-aware")
+
     selected_symbol = str(symbol).strip()
     selected_token = str(token).strip()
     selected_exchange = str(exchange).strip()
-    row = next(
-        (
-            candidate
-            for candidate in rows
-            if str(candidate.get("symbol", "")).strip() == selected_symbol
-            and str(candidate.get("token", "")).strip() == selected_token
-        ),
-        None,
-    )
-    if row is None:
-        raise ValueError(
-            "Selected symbol/token is not present in the laptop Scrip Master; refresh and reselect it"
-        )
+    row_symbol = str(row.get("symbol", "")).strip()
+    row_token = str(row.get("token", "")).strip()
+    if not selected_symbol or row_symbol != selected_symbol:
+        raise ValueError("Selected symbol does not match the Scrip Master row")
+    if not selected_token or row_token != selected_token:
+        raise ValueError("Selected token does not match the Scrip Master row")
+
     broker_exchange = str(
         row.get("exch_seg", row.get("exchange", ""))
     ).strip()
     if not broker_exchange or broker_exchange != selected_exchange:
         raise ValueError(
-            "Selected exchange does not match the laptop Scrip Master contract"
+            "Selected exchange does not match the Scrip Master contract"
         )
     try:
         lot_size = int(float(row.get("lotsize")))
@@ -116,17 +108,17 @@ def build_contract_snapshot_from_cache(
         raise ValueError("Selected contract has an invalid lot size") from exc
     if lot_size <= 0:
         raise ValueError("Selected contract has an invalid lot size")
+
     tick_size = _normalize_tick_size(
         row.get("tick_size", row.get("ticksize")),
         fallback_tick_size,
     )
-    master_as_of = datetime.fromtimestamp(
-        path.stat().st_mtime,
-        tz=market_timezone(),
-    )
     broker_instrument_type = str(
         row.get("instrumenttype", instrument_type)
     ).strip()
+    if not broker_instrument_type:
+        raise ValueError("Selected contract has no instrument type")
+
     return {
         "schema_version": CONTRACT_SNAPSHOT_SCHEMA,
         "symbol": selected_symbol,
@@ -139,6 +131,55 @@ def build_contract_snapshot_from_cache(
         "master_as_of": master_as_of.isoformat(),
         "source_row_sha256": hash_contract_row(row),
     }
+
+
+def build_contract_snapshot_from_cache(
+    *,
+    symbol: str,
+    token: str,
+    exchange: str,
+    instrument_type: str,
+    fallback_tick_size: float,
+    master_path: str = DEFAULT_MASTER_PATH,
+) -> dict[str, Any]:
+    """Build one immutable session snapshot from the local control-plane master."""
+    path = Path(master_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            "Control-plane Scrip Master is missing; refresh it first"
+        )
+    rows = _read_master(path)
+    selected_symbol = str(symbol).strip()
+    selected_token = str(token).strip()
+    selected_exchange = str(exchange).strip()
+    matches = [
+        candidate
+        for candidate in rows
+        if str(candidate.get("symbol", "")).strip() == selected_symbol
+        and str(candidate.get("token", "")).strip() == selected_token
+    ]
+    if not matches:
+        raise ValueError(
+            "Selected symbol/token is not present in the control-plane Scrip Master; "
+            "refresh and reselect it"
+        )
+    if len(matches) != 1:
+        raise ValueError(
+            "Selected symbol/token matches multiple Scrip Master rows"
+        )
+    master_as_of = datetime.fromtimestamp(
+        path.stat().st_mtime,
+        tz=market_timezone(),
+    )
+    return build_contract_snapshot_from_row(
+        row=matches[0],
+        symbol=selected_symbol,
+        token=selected_token,
+        exchange=selected_exchange,
+        instrument_type=instrument_type,
+        fallback_tick_size=fallback_tick_size,
+        master_as_of=master_as_of,
+    )
 
 def load_symbol_cache(path: str = DEFAULT_CACHE_PATH) -> dict:
     """

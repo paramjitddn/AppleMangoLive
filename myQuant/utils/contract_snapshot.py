@@ -1,7 +1,7 @@
-"""Immutable broker-contract identity passed from the GUI to a runtime.
+"""Immutable broker-contract identity passed from a control plane to a runtime.
 
-The laptop Scrip Master is the sole source used to create this snapshot.  A
-stream runtime consumes only the selected row; it never downloads or reads a
+The control-plane Scrip Master is the sole source used to create this snapshot.
+A stream runtime consumes only the selected row; it never downloads or reads a
 second Scrip Master on EC2.
 """
 
@@ -73,7 +73,7 @@ def contract_snapshot_errors(
     snapshot = instrument.get("contract_snapshot")
     if not isinstance(snapshot, Mapping):
         return [
-            "BROKER_STREAM requires instrument.contract_snapshot from the laptop Scrip Master"
+            "BROKER_STREAM requires instrument.contract_snapshot from the control-plane Scrip Master"
         ]
 
     required = (
@@ -219,5 +219,5 @@ def assert_contract_snapshot_fresh(
         raise ValueError("Contract snapshot timestamp is in the future")
     if age > max_age:
         raise ValueError(
-            "Contract snapshot is stale; update the laptop Scrip Master before starting"
+            "Contract snapshot is stale; refresh the control-plane Scrip Master before starting"
         )

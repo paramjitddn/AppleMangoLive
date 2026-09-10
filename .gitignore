@@ -5,3 +5,7 @@
 
 # Local Codex inspection workspace
 /myQuant/.codex-work/
+
+# The Angel One Scrip Master is downloaded ephemerally by the control plane.
+/smartapi/OpenAPIScripMaster.json
+/smartapi/OpenAPIScripMaster.json.tmp

@@ -1,0 +1,9 @@
+{
+  "strategy": {
+    "control_base_sl_enabled": false
+  },
+  "session": {
+    "auto_stop_enabled": true,
+    "max_loss_per_day": 500.0
+  }
+}

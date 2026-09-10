@@ -1,0 +1,10 @@
+services:
+  panther-bot:
+    image: ${PANTHER_GIT_IMAGE:-panther-git-bot:dev}
+    container_name: panther-git-bot
+
+volumes:
+  panther-data:
+    name: panther-git-data
+  panther-artifacts:
+    name: panther-git-artifacts

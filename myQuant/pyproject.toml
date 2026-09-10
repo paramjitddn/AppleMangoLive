@@ -40,4 +40,7 @@ packages = [
 include-package-data = true
 
 [tool.setuptools.package-data]
-"myQuant.config" = ["empirical_entry_rules/*.csv"]
+"myQuant.config" = [
+    "cloud_paper_overrides.json",
+    "empirical_entry_rules/*.csv",
+]
