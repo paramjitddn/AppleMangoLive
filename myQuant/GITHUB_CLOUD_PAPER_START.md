@@ -137,8 +137,11 @@ The workflow reports EC2 and Systems Manager state, container health and
 restart count, API lifecycle state, Paper profile, symbol, active-trade state,
 Paper P&L, cloud run ID, report status, and the latest available engine
 heartbeat. During the weekday 09:15-15:10 IST trading window, it also requires
-the active tick-capture file to be fresh. A failed status workflow therefore
-means the bot was not verified healthy; it does not attempt a repair.
+a recent engine heartbeat reporting `feed_entry=True` and
+`health_reason=NONE`. Tick-file age remains visible as supporting evidence but
+is not a hard gate because the active CSV writer is buffered. A failed status
+workflow therefore means the bot was not verified healthy; it does not attempt
+a repair.
 
 The status workflow uses the existing OIDC role and a fixed read-only shell
 command sent through Systems Manager. No AWS login is required on the phone.

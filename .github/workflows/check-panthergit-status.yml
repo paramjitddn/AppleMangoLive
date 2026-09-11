@@ -88,7 +88,7 @@ jobs:
           restart_count="$(docker inspect "$container" --format '{{.RestartCount}}')"
           api_json="$(python3 -c 'import json, urllib.request; get=lambda path: json.load(urllib.request.urlopen("http://127.0.0.1:8000" + path, timeout=10)); health=get("/health"); status=get("/status"); params=status.get("params") or {}; instrument=params.get("instrument") or {}; contract=instrument.get("contract_snapshot") or {}; cloud=status.get("cloud_run") or {}; feed=params.get("feed_health") or {}; result={"api_status":health.get("status"),"service":health.get("service"),"lifecycle_status":health.get("lifecycle_status"),"engine_running":health.get("engine_running"),"status":status.get("status"),"active_trade":status.get("active_trade"),"pnl":status.get("pnl"),"symbol":instrument.get("symbol"),"token":instrument.get("token"),"expiry":contract.get("expiry"),"lot_size":instrument.get("lot_size"),"run_profile":params.get("run_profile"),"execution":(params.get("execution") or {}).get("kind"),"run_id":cloud.get("run_id"),"started_at":cloud.get("started_at"),"finalization_complete":cloud.get("finalization_complete"),"finalization_errors":status.get("finalization_errors") or cloud.get("finalization_errors") or [],"artifact_count":cloud.get("artifact_count"),"pending_artifact_count":cloud.get("pending_artifact_count"),"max_monitor_staleness_seconds":feed.get("max_price_staleness_sec_monitor")}; print(json.dumps(result,separators=(",",":")))')"
           tick_age_seconds="$(docker exec "$container" python -c 'import time; from pathlib import Path; files=list(Path("/exports/tick-logs").glob("*.part")); print("" if not files else max(0, int(time.time() - max(path.stat().st_mtime for path in files))))' 2>/dev/null || true)"
-          heartbeat="$(docker logs --since 20m --tail 10000 "$container" 2>&1 | grep -F '[ENGINE HEARTBEAT]' | tail -n 1 || true)"
+          heartbeat="$(docker logs --since 90s --tail 2000 "$container" 2>&1 | grep -F '[ENGINE HEARTBEAT]' | tail -n 1 || true)"
           heartbeat_b64="$(printf '%s' "$heartbeat" | base64 | tr -d '\n')"
           weekday="$(TZ=Asia/Kolkata date +%u)"
           india_hhmm="$(TZ=Asia/Kolkata date +%H%M)"
@@ -212,16 +212,6 @@ jobs:
               freshness_limit = max(120, int(float(configured_staleness) * 2))
           except (TypeError, ValueError):
               freshness_limit = 120
-          if trading_window:
-              if tick_age is None:
-                  failures.append("no active tick-capture file was found during the trading window")
-              elif tick_age > freshness_limit:
-                  failures.append(
-                      f"tick capture is stale ({tick_age}s; limit {freshness_limit}s)"
-                  )
-          elif tick_age is None:
-              warnings.append("no active tick-capture file; check was outside the trading window")
-
           heartbeat = ""
           encoded_heartbeat = values.get("LATEST_HEARTBEAT_B64", "")
           if encoded_heartbeat:
@@ -231,6 +221,33 @@ jobs:
                   )[-1000:]
               except ValueError:
                   warnings.append("latest heartbeat could not be decoded")
+
+          heartbeat_feed_healthy = bool(
+              heartbeat
+              and "feed_entry=True" in heartbeat
+              and "health_reason=NONE" in heartbeat
+          )
+          if trading_window:
+              if not heartbeat:
+                  failures.append(
+                      "no engine heartbeat was found in the past 90 seconds"
+                  )
+              elif not heartbeat_feed_healthy:
+                  failures.append("latest engine heartbeat reports an unhealthy feed")
+          elif not heartbeat:
+              warnings.append(
+                  "no recent engine heartbeat; check was outside the trading window"
+              )
+
+          # The active CSV writer is intentionally buffered, so its filesystem
+          # modification time can lag healthy tick processing. Keep it visible
+          # as supporting evidence but never use it as the primary feed gate.
+          if tick_age is None:
+              warnings.append("active tick-capture file age is unavailable")
+          elif tick_age > freshness_limit:
+              warnings.append(
+                  f"tick-file mtime is {tick_age}s old; buffered writes may lag"
+              )
 
           summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
           rows = [
@@ -250,6 +267,7 @@ jobs:
               ("Cloud run", api.get("run_id", "unknown")),
               ("Started at", api.get("started_at", "unknown")),
               ("Tick-file age", f"{tick_age}s" if tick_age is not None else "unavailable"),
+              ("Recent healthy heartbeat", str(heartbeat_feed_healthy).lower()),
               ("Trading window", str(trading_window).lower()),
               ("Pending artifacts", api.get("pending_artifact_count", "unknown")),
               ("Finalization errors", len(api.get("finalization_errors") or [])),
@@ -279,6 +297,7 @@ jobs:
               "active_trade": api.get("active_trade"),
               "paper_pnl": api.get("pnl"),
               "tick_file_age_seconds": tick_age,
+              "feed_heartbeat_healthy": heartbeat_feed_healthy,
               "run_id": api.get("run_id"),
           }
           print(json.dumps(result, sort_keys=True))

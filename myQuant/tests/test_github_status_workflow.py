@@ -52,8 +52,11 @@ class GitHubStatusWorkflowContractTests(unittest.TestCase):
             'get("/status")',
             "docker inspect",
             "docker logs",
+            "--since 90s",
             "TICK_FILE_AGE_SECONDS",
             "ENGINE HEARTBEAT",
+            '"feed_entry=True" in heartbeat',
+            '"health_reason=NONE" in heartbeat',
             "STREAM_PAPER",
             '"PAPER"',
         )
@@ -63,6 +66,16 @@ class GitHubStatusWorkflowContractTests(unittest.TestCase):
     def test_workflow_does_not_publish_runtime_data_as_an_artifact(self):
         self.assertNotIn("actions/upload-artifact", self.workflow)
         self.assertNotIn("actions/cache", self.workflow)
+
+    def test_buffered_tick_file_age_is_not_a_hard_health_gate(self):
+        self.assertIn(
+            "buffered writes may lag",
+            self.workflow,
+        )
+        self.assertNotIn(
+            'failures.append(\n+                      f"tick capture is stale',
+            self.workflow,
+        )
 
 
 if __name__ == "__main__":
