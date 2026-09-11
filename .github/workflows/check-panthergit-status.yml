@@ -1,0 +1,291 @@
+name: Check PantherGit Status
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: panthergit-status-check
+  cancel-in-progress: false
+
+jobs:
+  check-panthergit-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AWS_REGION: ${{ vars.PANTHER_AWS_REGION || 'ap-south-1' }}
+      INSTANCE_ID: ${{ vars.PANTHER_EC2_INSTANCE_ID }}
+
+    steps:
+      - name: Validate AWS configuration
+        run: |
+          test -n "${{ vars.PANTHER_AWS_ROLE_ARN }}" || {
+            echo "Repository variable PANTHER_AWS_ROLE_ARN is required." >&2
+            exit 1
+          }
+          test -n "$INSTANCE_ID" || {
+            echo "Repository variable PANTHER_EC2_INSTANCE_ID is required." >&2
+            exit 1
+          }
+
+      - name: Authenticate to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6.2.4
+        with:
+          role-to-assume: ${{ vars.PANTHER_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: panthergit-status-${{ github.run_id }}
+
+      - name: Check EC2 and Systems Manager
+        id: infrastructure
+        shell: bash
+        run: |
+          instance_state="$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)"
+          ping_status="$(aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+            --query 'InstanceInformationList[0].PingStatus' \
+            --output text)"
+          {
+            echo "## Infrastructure"
+            echo "- EC2 instance: \`$INSTANCE_ID\`"
+            echo "- EC2 state: \`$instance_state\`"
+            echo "- Systems Manager: \`$ping_status\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$instance_state" != "running" ]]; then
+            echo "EC2 is not running; PantherGit cannot be healthy." >&2
+            exit 1
+          fi
+          if [[ "$ping_status" != "Online" ]]; then
+            echo "EC2 is running but Systems Manager is not Online." >&2
+            exit 1
+          fi
+
+      - name: Request read-only remote status
+        id: command
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shlex
+
+          instance_id = os.environ["INSTANCE_ID"]
+          inner = r'''set -euo pipefail
+          container="panther-git-bot"
+          if ! docker inspect "$container" >/dev/null 2>&1; then
+            echo "CONTAINER_PRESENT=false"
+            exit 0
+          fi
+
+          container_state="$(docker inspect "$container" --format '{{.State.Status}}')"
+          container_health="$(docker inspect "$container" --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}')"
+          restart_count="$(docker inspect "$container" --format '{{.RestartCount}}')"
+          api_json="$(python3 -c 'import json, urllib.request; get=lambda path: json.load(urllib.request.urlopen("http://127.0.0.1:8000" + path, timeout=10)); health=get("/health"); status=get("/status"); params=status.get("params") or {}; instrument=params.get("instrument") or {}; contract=instrument.get("contract_snapshot") or {}; cloud=status.get("cloud_run") or {}; feed=params.get("feed_health") or {}; result={"api_status":health.get("status"),"service":health.get("service"),"lifecycle_status":health.get("lifecycle_status"),"engine_running":health.get("engine_running"),"status":status.get("status"),"active_trade":status.get("active_trade"),"pnl":status.get("pnl"),"symbol":instrument.get("symbol"),"token":instrument.get("token"),"expiry":contract.get("expiry"),"lot_size":instrument.get("lot_size"),"run_profile":params.get("run_profile"),"execution":(params.get("execution") or {}).get("kind"),"run_id":cloud.get("run_id"),"started_at":cloud.get("started_at"),"finalization_complete":cloud.get("finalization_complete"),"finalization_errors":status.get("finalization_errors") or cloud.get("finalization_errors") or [],"artifact_count":cloud.get("artifact_count"),"pending_artifact_count":cloud.get("pending_artifact_count"),"max_monitor_staleness_seconds":feed.get("max_price_staleness_sec_monitor")}; print(json.dumps(result,separators=(",",":")))')"
+          tick_age_seconds="$(docker exec "$container" python -c 'import time; from pathlib import Path; files=list(Path("/exports/tick-logs").glob("*.part")); print("" if not files else max(0, int(time.time() - max(path.stat().st_mtime for path in files))))' 2>/dev/null || true)"
+          heartbeat="$(docker logs --since 20m --tail 10000 "$container" 2>&1 | grep -F '[ENGINE HEARTBEAT]' | tail -n 1 || true)"
+          heartbeat_b64="$(printf '%s' "$heartbeat" | base64 | tr -d '\n')"
+          weekday="$(TZ=Asia/Kolkata date +%u)"
+          india_hhmm="$(TZ=Asia/Kolkata date +%H%M)"
+          trading_window=false
+          if [[ "$weekday" -le 5 && "$india_hhmm" > "0914" && "$india_hhmm" < "1511" ]]; then
+            trading_window=true
+          fi
+
+          echo "CONTAINER_PRESENT=true"
+          echo "CONTAINER_STATE=$container_state"
+          echo "CONTAINER_HEALTH=$container_health"
+          echo "RESTART_COUNT=$restart_count"
+          echo "API_JSON=$api_json"
+          echo "TICK_FILE_AGE_SECONDS=$tick_age_seconds"
+          echo "TRADING_WINDOW=$trading_window"
+          echo "INDIA_TIME=$india_hhmm"
+          echo "LATEST_HEARTBEAT_B64=$heartbeat_b64"
+          '''
+          command = "sudo -u ec2-user -H bash -lc " + shlex.quote(inner)
+          request = {
+              "InstanceIds": [instance_id],
+              "DocumentName": "AWS-RunShellScript",
+              "Comment": "Read-only PantherGit status check",
+              "TimeoutSeconds": 120,
+              "Parameters": {"commands": [command]},
+          }
+          path = Path(os.environ["RUNNER_TEMP"]) / "panther-status-command.json"
+          path.write_text(json.dumps(request), encoding="utf-8")
+          PY
+          command_id="$(aws ssm send-command \
+            --cli-input-json "file://$RUNNER_TEMP/panther-status-command.json" \
+            --query 'Command.CommandId' \
+            --output text)"
+          echo "command_id=$command_id" >> "$GITHUB_OUTPUT"
+          rm -f -- "$RUNNER_TEMP/panther-status-command.json"
+
+      - name: Collect remote status
+        shell: bash
+        run: |
+          command_id="${{ steps.command.outputs.command_id }}"
+          invocation=""
+          status="Pending"
+          for attempt in $(seq 1 30); do
+            if ! invocation="$(aws ssm get-command-invocation \
+              --command-id "$command_id" \
+              --instance-id "$INSTANCE_ID" \
+              --output json)"; then
+              sleep 2
+              continue
+            fi
+            status="$(jq -r '.Status' <<<"$invocation")"
+            case "$status" in
+              Success|Cancelled|TimedOut|Failed|Cancelling) break ;;
+            esac
+            sleep 2
+          done
+          if [[ -z "$invocation" ]]; then
+            echo "No SSM command invocation became available." >&2
+            exit 1
+          fi
+          stdout="$(jq -r '.StandardOutputContent' <<<"$invocation")"
+          stderr="$(jq -r '.StandardErrorContent' <<<"$invocation")"
+          printf '%s\n' "$stdout" > "$RUNNER_TEMP/panther-status.txt"
+          [[ -z "$stderr" ]] || echo "$stderr" >&2
+          if [[ "$status" != "Success" ]]; then
+            echo "Read-only SSM status command ended with: $status" >&2
+            exit 1
+          fi
+
+      - name: Evaluate PantherGit health
+        shell: bash
+        run: |
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          output_path = Path(os.environ["RUNNER_TEMP"]) / "panther-status.txt"
+          values = {}
+          for line in output_path.read_text(encoding="utf-8").splitlines():
+              key, separator, value = line.partition("=")
+              if separator:
+                  values[key] = value
+
+          failures = []
+          warnings = []
+          if values.get("CONTAINER_PRESENT") != "true":
+              failures.append("panther-git-bot does not exist on EC2")
+              api = {}
+          else:
+              try:
+                  api = json.loads(values.get("API_JSON", ""))
+              except (TypeError, ValueError) as exc:
+                  api = {}
+                  failures.append(f"PantherGit API status was not valid JSON: {exc}")
+
+          expected = {
+              "container state": (values.get("CONTAINER_STATE"), "running"),
+              "container health": (values.get("CONTAINER_HEALTH"), "healthy"),
+              "API health": (api.get("api_status"), "ok"),
+              "lifecycle": (api.get("lifecycle_status"), "running"),
+              "engine": (api.get("engine_running"), True),
+              "service status": (api.get("status"), "running"),
+              "run profile": (api.get("run_profile"), "STREAM_PAPER"),
+              "execution": (api.get("execution"), "PAPER"),
+          }
+          for label, (actual, wanted) in expected.items():
+              if actual != wanted:
+                  failures.append(f"{label} is {actual!r}; expected {wanted!r}")
+
+          restart_count = values.get("RESTART_COUNT", "unknown")
+          if restart_count not in {"0", "unknown"}:
+              warnings.append(f"container restart count is {restart_count}")
+
+          tick_age_raw = values.get("TICK_FILE_AGE_SECONDS", "").strip()
+          tick_age = int(tick_age_raw) if tick_age_raw.isdigit() else None
+          trading_window = values.get("TRADING_WINDOW") == "true"
+          configured_staleness = api.get("max_monitor_staleness_seconds")
+          try:
+              freshness_limit = max(120, int(float(configured_staleness) * 2))
+          except (TypeError, ValueError):
+              freshness_limit = 120
+          if trading_window:
+              if tick_age is None:
+                  failures.append("no active tick-capture file was found during the trading window")
+              elif tick_age > freshness_limit:
+                  failures.append(
+                      f"tick capture is stale ({tick_age}s; limit {freshness_limit}s)"
+                  )
+          elif tick_age is None:
+              warnings.append("no active tick-capture file; check was outside the trading window")
+
+          heartbeat = ""
+          encoded_heartbeat = values.get("LATEST_HEARTBEAT_B64", "")
+          if encoded_heartbeat:
+              try:
+                  heartbeat = base64.b64decode(encoded_heartbeat).decode(
+                      "utf-8", errors="replace"
+                  )[-1000:]
+              except ValueError:
+                  warnings.append("latest heartbeat could not be decoded")
+
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          rows = [
+              ("Overall", "HEALTHY" if not failures else "UNHEALTHY"),
+              ("Container", values.get("CONTAINER_STATE", "missing")),
+              ("Container health", values.get("CONTAINER_HEALTH", "unknown")),
+              ("Container restarts", restart_count),
+              ("Engine", str(api.get("engine_running", "unknown")).lower()),
+              ("Lifecycle", api.get("lifecycle_status", "unknown")),
+              ("Profile", api.get("run_profile", "unknown")),
+              ("Execution", api.get("execution", "unknown")),
+              ("Symbol", api.get("symbol", "unknown")),
+              ("Token", api.get("token", "unknown")),
+              ("Expiry", api.get("expiry", "unknown")),
+              ("Active trade", str(api.get("active_trade", "unknown")).lower()),
+              ("Paper P&L", api.get("pnl", "unknown")),
+              ("Cloud run", api.get("run_id", "unknown")),
+              ("Started at", api.get("started_at", "unknown")),
+              ("Tick-file age", f"{tick_age}s" if tick_age is not None else "unavailable"),
+              ("Trading window", str(trading_window).lower()),
+              ("Pending artifacts", api.get("pending_artifact_count", "unknown")),
+              ("Finalization errors", len(api.get("finalization_errors") or [])),
+          ]
+          with summary_path.open("a", encoding="utf-8") as summary:
+              summary.write("\n## PantherGit runtime\n\n")
+              summary.write("| Check | Value |\n|---|---|\n")
+              for label, value in rows:
+                  summary.write(f"| {label} | `{value}` |\n")
+              if heartbeat:
+                  summary.write("\n### Latest engine heartbeat\n\n```text\n")
+                  summary.write(heartbeat.replace("```", "` ` `"))
+                  summary.write("\n```\n")
+              if warnings:
+                  summary.write("\n### Warnings\n\n")
+                  for warning in warnings:
+                      summary.write(f"- {warning}\n")
+              if failures:
+                  summary.write("\n### Failures\n\n")
+                  for failure in failures:
+                      summary.write(f"- {failure}\n")
+
+          result = {
+              "result": "healthy" if not failures else "unhealthy",
+              "engine_running": api.get("engine_running"),
+              "symbol": api.get("symbol"),
+              "active_trade": api.get("active_trade"),
+              "paper_pnl": api.get("pnl"),
+              "tick_file_age_seconds": tick_age,
+              "run_id": api.get("run_id"),
+          }
+          print(json.dumps(result, sort_keys=True))
+          for warning in warnings:
+              print(f"::warning::{warning}")
+          for failure in failures:
+              print(f"::error::{failure}")
+          if failures:
+              raise SystemExit(1)
+          PY

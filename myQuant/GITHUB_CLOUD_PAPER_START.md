@@ -1,7 +1,8 @@
 # PantherGit Cloud Paper startup
 
-Status: local implementation complete; the private GitHub repository has been
-created. AWS and EC2 setup have not yet been applied.
+Status: GitHub startup and read-only status workflows are implemented; the
+private repository, AWS OIDC role, and isolated PantherGit EC2 runtime are
+operational.
 
 This development path replaces only the laptop's daily startup role. It does
 not change the strategy, the `STREAM_PAPER` engine, broker credentials, report
@@ -125,6 +126,22 @@ The workflow:
 
 The full Scrip Master is not committed, cached, uploaded as an artifact, or
 sent to EC2.
+
+## Read-only phone status check
+
+After a start workflow succeeds, run **Check PantherGit Status** from the
+repository's Actions page. It does not start or stop EC2, change a container,
+start or stop the engine, place an order, or download/delete an artifact.
+
+The workflow reports EC2 and Systems Manager state, container health and
+restart count, API lifecycle state, Paper profile, symbol, active-trade state,
+Paper P&L, cloud run ID, report status, and the latest available engine
+heartbeat. During the weekday 09:15-15:10 IST trading window, it also requires
+the active tick-capture file to be fresh. A failed status workflow therefore
+means the bot was not verified healthy; it does not attempt a repair.
+
+The status workflow uses the existing OIDC role and a fixed read-only shell
+command sent through Systems Manager. No AWS login is required on the phone.
 
 ## Returning to Panther during development
 
