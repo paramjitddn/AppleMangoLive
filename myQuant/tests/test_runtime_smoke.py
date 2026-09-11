@@ -59,6 +59,8 @@ class RuntimeSmokeTests(unittest.TestCase):
 
         self.assertIn("websockets==16.1.1", requirements.splitlines())
         self.assertIn('"--ws", "websockets-sansio"', dockerfile)
+        self.assertIn("mkdir -p /data /exports", dockerfile)
+        self.assertIn("chown -R panther:panther /data /exports", dockerfile)
 
     def test_cloud_runtime_replaces_client_storage_paths(self) -> None:
         config = create_config_from_defaults(RunProfile.STREAM_PAPER)

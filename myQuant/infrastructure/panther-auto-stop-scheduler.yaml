@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Weekday 15:30 IST graceful EC2 stop for the Panther bot.
+
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+    Default: i-0063b5f53f3925bb5
+    Description: Panther bot EC2 instance to stop.
+
+Resources:
+  PantherAutoStopExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: PantherEc2AutoStopRole
+      Description: Allows EventBridge Scheduler to stop only the Panther EC2 instance.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StopPantherInstanceOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:StopInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}
+
+  PantherAutoStopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: PantherAutoStopWeekdays
+      Description: Stop the Panther bot EC2 instance at 15:30 India time on weekdays.
+      State: ENABLED
+      ScheduleExpression: 'cron(30 15 ? * MON-FRI *)'
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !Sub arn:${AWS::Partition}:scheduler:::aws-sdk:ec2:stopInstances
+        RoleArn: !GetAtt PantherAutoStopExecutionRole.Arn
+        Input: !Sub '{"InstanceIds":["${InstanceId}"]}'
+
+Outputs:
+  ScheduleName:
+    Description: EventBridge Scheduler schedule name.
+    Value: !Ref PantherAutoStopSchedule
+  ExecutionRoleArn:
+    Description: Scheduler execution role ARN.
+    Value: !GetAtt PantherAutoStopExecutionRole.Arn

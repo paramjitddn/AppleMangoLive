@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.cloud_artifacts import (
     ARTIFACT_ENV_NAME,
+    ApplicationLogCapture,
     acknowledge_ready_artifact,
     artifact_output_directory,
     download_and_acknowledge_artifact,
@@ -34,6 +36,32 @@ class _AcknowledgementResponse:
 
 
 class CloudArtifactTests(unittest.TestCase):
+    def test_application_log_is_finalized_as_a_transferable_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as spool, patch.dict(
+            os.environ,
+            {ARTIFACT_ENV_NAME: spool},
+            clear=False,
+        ):
+            capture = ApplicationLogCapture()
+            pending = capture.start()
+            self.assertIsNotNone(pending)
+            logging.getLogger("cloud-artifact-test").warning(
+                "application output is captured"
+            )
+            final = capture.finalize()
+
+            self.assertIsNotNone(final)
+            assert final is not None
+            self.assertTrue(final.exists())
+            self.assertIn("application output is captured", final.read_text())
+            metadata = next(
+                item
+                for item in public_artifact_manifest()
+                if item["kind"] == "application_log"
+            )
+            acknowledge_ready_artifact(metadata["artifact_id"], metadata["size"])
+            self.assertFalse(final.exists())
+
     def test_spool_must_be_outside_runtime_data_volume(self) -> None:
         forbidden = RUNTIME_DATA_DIR / "cloud-artifact-test"
         with patch.dict(

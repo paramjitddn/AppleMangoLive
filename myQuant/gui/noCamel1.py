@@ -4433,13 +4433,13 @@ class UnifiedTradingGUI(tk.Tk):
         paper_action_frame = ttk.Frame(btn_frame)
         paper_action_frame.pack(fill="x")
 
-        self.btn_paper_start = ttk.Button(
+        self.btn_cloud_paper_start = ttk.Button(
             paper_action_frame,
-            text="START PAPER TEST",
-            command=self._on_paper_start,
+            text="START CLOUD PAPER",
+            command=self.start_cloud_paper,
             style="RunBacktest.TButton",
         )
-        self.btn_paper_start.pack(
+        self.btn_cloud_paper_start.pack(
             side="left",
             fill="x",
             expand=True,
@@ -4460,13 +4460,13 @@ class UnifiedTradingGUI(tk.Tk):
             ipady=10,
         )
 
-        self.btn_cloud_paper_start = ttk.Button(
+        self.btn_paper_start = ttk.Button(
             paper_action_frame,
-            text="START CLOUD PAPER",
-            command=self.start_cloud_paper,
+            text="START PAPER TEST",
+            command=self._on_paper_start,
             style="RunBacktest.TButton",
         )
-        self.btn_cloud_paper_start.pack(
+        self.btn_paper_start.pack(
             side="left",
             fill="x",
             expand=True,
