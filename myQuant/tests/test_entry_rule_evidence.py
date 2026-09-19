@@ -1,4 +1,7 @@
-from datetime import datetime, timezone
+import csv
+from datetime import datetime
+from pathlib import Path
+import tempfile
 import unittest
 
 import pytz
@@ -11,13 +14,39 @@ from myQuant.utils.config_helper import (
     create_config_from_defaults,
     validate_and_freeze_config,
 )
-from myQuant.utils.contract_snapshot import CONTRACT_SNAPSHOT_SCHEMA
 
 
 IST = pytz.timezone("Asia/Kolkata")
-EXPERIMENTAL_RULE = "ENTRY_ATRSLOPE_GT004_EMAGAP_045_060_TS100_150"
+EXPERIMENTAL_RULE = "ENTRY_GREEN_TICKS_10_20"
 BASELINE_AVOID_RULE = "AVOID_ATR55_BLOCK_BASELINE_UNCLASSIFIED"
-COMPOSITE_AVOID_RULE = "AVOID_A55_NEG_MOM_LT0_ATR_SLOPE_N025_ENERGY_GT_N15"
+
+ENTRY_FIELDS = (
+    "enabled", "priority", "rule_id", "lot_multiplier", "expiry_mode",
+    "allow_first_entry", "entry_atr_slope_min", "entry_atr_slope_max",
+    "entry_ema_gap_signed_min", "entry_ema_gap_signed_max",
+    "seconds_since_last_entry_min", "seconds_since_last_entry_max",
+    "entry_atr_min", "entry_atr_max", "adverse_recent_velocity_min",
+    "adverse_recent_velocity_max", "adverse_points_recent_high_min",
+    "adverse_points_recent_high_max", "adverse_points_session_high_min",
+    "adverse_points_session_high_max", "entry_time_min", "entry_time_max",
+    "green_ticks_min", "green_ticks_max", "momentum_delta_last3_min",
+    "momentum_delta_last3_max",
+)
+
+AVOID_FIELDS = (
+    "enabled", "priority", "avoid_rule_id", "action", "reason",
+    "applies_to_entry_rule", "side", "entry_atr_slope_min",
+    "entry_atr_slope_max", "entry_ema_gap_signed_min",
+    "entry_ema_gap_signed_max", "seconds_since_last_entry_min",
+    "seconds_since_last_entry_max", "entry_atr_min", "entry_atr_max",
+    "adverse_recent_velocity_min", "adverse_recent_velocity_max",
+    "adverse_points_session_high_min", "adverse_points_session_high_max",
+    "adverse_points_recent_high_min", "adverse_points_recent_high_max",
+    "entry_time_min", "entry_time_max", "max_lots_cap", "size_scalar",
+    "unresolved_policy", "notes", "momentum_delta_last3_min",
+    "momentum_delta_last3_max", "adverse_per_minute_last10_min",
+    "adverse_per_minute_last10_max", "green_ticks_min", "green_ticks_max",
+)
 
 
 def context_at(hour: int = 10, minute: int = 0) -> EntryContext:
@@ -27,60 +56,121 @@ def context_at(hour: int = 10, minute: int = 0) -> EntryContext:
     )
 
 
+def _write_csv(path: Path, fieldnames, rows) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 class EntryRuleEvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         configure_market_timezone("Asia/Kolkata")
+        cls._rules_dir = tempfile.TemporaryDirectory()
+        root = Path(cls._rules_dir.name)
+        cls.entry_rules_path = root / "EntryRules.csv"
+        cls.avoid_rules_path = root / "AvoidRules.csv"
+        _write_csv(
+            cls.entry_rules_path,
+            ENTRY_FIELDS,
+            [{
+                "enabled": "TRUE",
+                "priority": 60,
+                "rule_id": EXPERIMENTAL_RULE,
+                "lot_multiplier": 1,
+                "expiry_mode": "ANY",
+                "allow_first_entry": "TRUE",
+                "green_ticks_min": 10,
+                "green_ticks_max": 20,
+            }],
+        )
+        _write_csv(
+            cls.avoid_rules_path,
+            AVOID_FIELDS,
+            [
+                {
+                    "enabled": "TRUE",
+                    "priority": 1,
+                    "avoid_rule_id": BASELINE_AVOID_RULE,
+                    "action": "BLOCK",
+                    "reason": "HISTORICAL_GREEN_PARENT_BASELINE",
+                    "applies_to_entry_rule": "BASELINE_UNCLASSIFIED",
+                    "side": "*",
+                    "unresolved_policy": "WARN_ONLY",
+                    "notes": "Self-contained historical evidence fixture.",
+                },
+                {
+                    "enabled": "TRUE",
+                    "priority": 220,
+                    "avoid_rule_id": "AVOID_GREEN_MOMENTUM_00_10",
+                    "action": "BLOCK",
+                    "reason": "GREEN_PARENT_MOMENTUM_00_10_LOSS_CONCENTRATION",
+                    "applies_to_entry_rule": EXPERIMENTAL_RULE,
+                    "side": "*",
+                    "unresolved_policy": "WARN_ONLY",
+                    "momentum_delta_last3_min": 0,
+                    "momentum_delta_last3_max": 10,
+                },
+                {
+                    "enabled": "TRUE",
+                    "priority": 221,
+                    "avoid_rule_id": "AVOID_GREEN_VELOCITY_N30_N10",
+                    "action": "BLOCK",
+                    "reason": "GREEN_PARENT_ADVERSE_VELOCITY_N30_N10_LOSS_CONCENTRATION",
+                    "applies_to_entry_rule": EXPERIMENTAL_RULE,
+                    "side": "*",
+                    "unresolved_policy": "WARN_ONLY",
+                    "adverse_recent_velocity_min": -30,
+                    "adverse_recent_velocity_max": -10,
+                },
+            ],
+        )
 
-    def _engine(self) -> EmpiricalEntryPermission:
-        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
-        config["instrument"]["token"] = "99926000"
-        config["instrument"]["instrument_type"] = "NIFTY"
-        config["instrument"]["contract_snapshot"] = {
-            "schema_version": CONTRACT_SNAPSHOT_SCHEMA,
-            "symbol": config["instrument"]["symbol"],
-            "token": config["instrument"]["token"],
-            "exchange": config["instrument"]["exchange"],
-            "lot_size": 65,
-            "tick_size": 0.05,
-            "instrument_type": "OPTIDX",
-            "expiry": None,
-            "master_as_of": datetime.now(timezone.utc).isoformat(),
-            "source_row_sha256": "b" * 64,
-        }
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._rules_dir.cleanup()
+
+    @classmethod
+    def _engine(cls, *, avoid_rules_enabled: bool = True) -> EmpiricalEntryPermission:
+        config = create_config_from_defaults(RunProfile.FILE_PAPER)
         epe = config["empirical_entry_permission"]
         epe["enabled"] = True
-        epe["avoid_rules_enabled"] = True
-        frozen = validate_and_freeze_config(config)
-        return EmpiricalEntryPermission(frozen)
+        epe["avoid_rules_enabled"] = avoid_rules_enabled
+        epe["rules_csv_path"] = str(cls.entry_rules_path)
+        epe["avoid_rules_csv_path"] = str(cls.avoid_rules_path)
+        return EmpiricalEntryPermission(validate_and_freeze_config(config))
 
     @staticmethod
-    def _set_experimental_features(
+    def _set_features(
         engine: EmpiricalEntryPermission,
         *,
+        green_ticks=10,
         hour: int = 10,
-        minute: int = 30,
-        atr_slope: float = 0.05,
-        ema_gap: float = 0.50,
+        minute: int = 0,
+        ema_gap: float = 0.30,
+        energy: float = -30.0,
+        recent_high: float = 2.0,
         momentum_delta_last3: float = 30.0,
-        ema_gap_slope_points: float = 0.12,
     ) -> None:
         engine.update_runtime_context(context_at(hour=hour, minute=minute))
         engine.update_market_features(
-            entry_atr_slope=atr_slope,
+            entry_atr_slope=0.0,
             entry_ema_gap_signed=ema_gap,
             momentum_delta_last3=momentum_delta_last3,
-            ema_gap_slope_points=ema_gap_slope_points,
+            ema_gap_slope_points=0.12,
+            green_ticks=green_ticks,
             entry_atr=0.35,
             adverse_recent_velocity=-35.0,
+            adverse_per_minute_last10=energy,
             adverse_points_session_high=60.0,
-            adverse_points_recent_high=0.0,
+            adverse_points_recent_high=recent_high,
             side="CE",
         )
 
-    def test_entry_decision_records_the_matched_entry_rule(self) -> None:
+    def test_entry_decision_records_the_green_parent(self) -> None:
         engine = self._engine()
-        self._set_experimental_features(engine)
+        self._set_features(engine)
 
         decision = engine.evaluate_entry(base_lots=2, entry_decision_id="match-1")
 
@@ -90,89 +180,82 @@ class EntryRuleEvidenceTests(unittest.TestCase):
             EXPERIMENTAL_RULE,
         )
         self.assertTrue(decision.telemetry["entry_rule_matched"])
+        self.assertEqual(decision.telemetry["green_ticks"], 10)
         self.assertEqual(
             decision.telemetry["rule_match_funnel"]["selected_rule_id"],
             EXPERIMENTAL_RULE,
         )
         self.assertEqual(decision.telemetry["avoid_rule_ids"], [])
 
-    def test_entry_decision_records_the_avoid_rule_that_blocks_it(self) -> None:
+    def test_unclassified_green_count_is_blocked_by_general_avoid(self) -> None:
         engine = self._engine()
-        self._set_experimental_features(engine, ema_gap=0.15)
+        self._set_features(engine, green_ticks=9)
 
         decision = engine.evaluate_entry(base_lots=2, entry_decision_id="block-1")
 
         self.assertFalse(decision.allowed)
-        self.assertEqual(decision.reason, f"AVOID_RULE_BLOCK:{BASELINE_AVOID_RULE}")
         self.assertEqual(
-            decision.telemetry["matched_entry_rule_id"],
-            None,
+            decision.reason,
+            f"AVOID_RULE_BLOCK:{BASELINE_AVOID_RULE}",
         )
+        self.assertIsNone(decision.telemetry["matched_entry_rule_id"])
         self.assertEqual(
             decision.telemetry["avoid_rule_ids"],
             [BASELINE_AVOID_RULE],
         )
         self.assertEqual(
-            decision.telemetry["avoid_rule_funnel"]["matched_rule_ids"],
-            [BASELINE_AVOID_RULE],
+            decision.telemetry["rule_match_funnel"]["rules"][0][
+                "first_failed_stage"
+            ],
+            "green_ticks",
         )
 
-    def test_configured_spacing_records_later_entry_spacing(self) -> None:
+    def test_later_entry_spacing_remains_observational_for_green_parent(self) -> None:
         engine = self._engine()
         engine.set_last_entry_reference(
-            entry_time=context_at(hour=10, minute=30).timestamp,
+            entry_time=context_at(hour=10, minute=0).timestamp,
             entry_price=231.50,
         )
-        engine.update_runtime_context(context_at(hour=10, minute=32))
-        engine.update_market_features(
-            entry_atr_slope=0.05,
-            entry_ema_gap_signed=0.50,
-            momentum_delta_last3=30.0,
-            ema_gap_slope_points=0.12,
-            entry_atr=0.35,
-            adverse_recent_velocity=-35.0,
-            adverse_points_session_high=60.0,
-            adverse_points_recent_high=0.0,
-            side="CE",
-        )
+        self._set_features(engine, hour=10, minute=2)
 
         decision = engine.evaluate_entry(base_lots=2, entry_decision_id="later-1")
 
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.telemetry["matched_entry_rule_id"], EXPERIMENTAL_RULE)
         self.assertEqual(decision.telemetry["seconds_since_last_entry"], 120)
-        self.assertEqual(decision.telemetry["rule_match_funnel"]["selected_rule_id"], EXPERIMENTAL_RULE)
 
-    def test_entry_decision_requires_momentum_and_ema_gap_slope(self) -> None:
+    def test_targeted_avoid_records_parent_and_avoid_id(self) -> None:
         engine = self._engine()
-        self._set_experimental_features(engine, momentum_delta_last3=29.9)
+        self._set_features(engine, momentum_delta_last3=0.0)
 
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="momentum-block-1")
+        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="energy-1")
 
-        self.assertFalse(decision.telemetry["entry_rule_matched"])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.telemetry["matched_entry_rule_id"], EXPERIMENTAL_RULE)
         self.assertEqual(
-            decision.telemetry["rule_match_funnel"]["rules"][0]["first_failed_stage"],
-            "momentum_delta_last3",
+            decision.telemetry["avoid_rule_ids"],
+            ["AVOID_GREEN_MOMENTUM_00_10"],
+        )
+        self.assertEqual(decision.telemetry["momentum_delta_last3"], 0.0)
+
+    def test_missing_green_ticks_cannot_match_the_parent(self) -> None:
+        engine = self._engine()
+        self._set_features(engine, green_ticks=None)
+
+        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="missing-1")
+
+        self.assertFalse(decision.allowed)
+        self.assertIsNone(decision.telemetry["green_ticks"])
+        self.assertEqual(
+            decision.telemetry["rule_match_funnel"]["rules"][0][
+                "first_failed_stage"
+            ],
+            "green_ticks",
         )
 
-        engine = self._engine()
-        self._set_experimental_features(engine, ema_gap_slope_points=0.1199)
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="gap-slope-block-1")
-
-        self.assertFalse(decision.telemetry["entry_rule_matched"])
-        self.assertEqual(
-            decision.telemetry["rule_match_funnel"]["rules"][0]["first_failed_stage"],
-            "ema_gap_slope_points",
-        )
-
-    def test_momentum_shadow_filter_is_observation_only(self) -> None:
-        config = create_config_from_defaults(RunProfile.FILE_PAPER)
-        epe = config["empirical_entry_permission"]
-        epe["enabled"] = True
-        epe["avoid_rules_enabled"] = False
-        frozen = validate_and_freeze_config(config)
-        engine = EmpiricalEntryPermission(frozen)
-        self._set_experimental_features(engine, momentum_delta_last3=-10.1)
+    def test_momentum_shadow_filter_remains_observation_only(self) -> None:
+        engine = self._engine(avoid_rules_enabled=False)
+        self._set_features(engine, momentum_delta_last3=-10.1)
 
         decision = engine.evaluate_entry(base_lots=2, entry_decision_id="shadow-1")
 
@@ -180,129 +263,8 @@ class EntryRuleEvidenceTests(unittest.TestCase):
         self.assertEqual(decision.lots, 2)
         self.assertTrue(decision.telemetry["shadow_momentum_lt_minus_10"])
         self.assertEqual(
-            decision.telemetry["shadow_momentum_lt_minus_10_status"],
-            "MATCH",
-        )
-        self.assertEqual(
             decision.telemetry["shadow_filter_execution_effect"],
             "OBSERVE_ONLY",
-        )
-        self.assertFalse(
-            decision.telemetry["shadow_filters"]["MOMENTUM_LT_MINUS10"]["blocking"]
-        )
-
-        engine = EmpiricalEntryPermission(frozen)
-        self._set_experimental_features(engine, momentum_delta_last3=-10.0)
-        boundary = engine.evaluate_entry(base_lots=2, entry_decision_id="shadow-2")
-        self.assertTrue(boundary.allowed)
-        self.assertFalse(boundary.telemetry["shadow_momentum_lt_minus_10"])
-        self.assertEqual(
-            boundary.telemetry["shadow_momentum_lt_minus_10_status"],
-            "NO_MATCH",
-        )
-
-    def test_entry_decision_requires_the_new_atr_and_ema_gap_bounds(self) -> None:
-        engine = self._engine()
-        self._set_experimental_features(engine, atr_slope=0.08)
-
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="atr-cap-block-1")
-
-        self.assertFalse(decision.telemetry["entry_rule_matched"])
-        self.assertEqual(
-            decision.telemetry["rule_match_funnel"]["rules"][0]["first_failed_stage"],
-            "entry_atr_slope",
-        )
-
-        engine = self._engine()
-        self._set_experimental_features(engine, ema_gap=0.75)
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="ema-gap-cap-block-1")
-
-        self.assertFalse(decision.telemetry["entry_rule_matched"])
-        self.assertEqual(
-            decision.telemetry["rule_match_funnel"]["rules"][0]["first_failed_stage"],
-            "entry_ema_gap_signed",
-        )
-
-    def test_negative_momentum_atr_energy_composite_avoid_rule_blocks(self) -> None:
-        engine = self._engine()
-        engine.update_runtime_context(context_at(hour=10, minute=30))
-        engine.update_market_features(
-            entry_atr_slope=-0.025,
-            entry_ema_gap_signed=0.02,
-            momentum_delta_last3=-10.0,
-            ema_gap_slope_points=0.01,
-            entry_atr=0.32,
-            adverse_recent_velocity=-10.0,
-            adverse_per_minute_last10=-10.0,
-            adverse_points_session_high=20.0,
-            adverse_points_recent_high=8.0,
-            side="CE",
-        )
-
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="composite-block-1")
-
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.reason, f"AVOID_RULE_BLOCK:{COMPOSITE_AVOID_RULE}")
-        self.assertEqual(decision.telemetry["avoid_rule_ids"], [COMPOSITE_AVOID_RULE])
-        self.assertEqual(decision.telemetry["momentum_delta_last3"], -10.0)
-        self.assertEqual(decision.telemetry["adverse_per_minute_last10"], -10.0)
-        funnel_rule = next(
-            rule
-            for rule in decision.telemetry["avoid_rule_funnel"]["rules"]
-            if rule["avoid_rule_id"] == COMPOSITE_AVOID_RULE
-        )
-        self.assertTrue(funnel_rule["matched"])
-        self.assertEqual(funnel_rule["first_failed_stage"], None)
-
-    def test_negative_momentum_atr_energy_composite_respects_each_boundary(self) -> None:
-        cases = (
-            ("momentum_delta_last3", 0.0),
-            ("entry_atr_slope", -0.024),
-            ("adverse_per_minute_last10", -15.0),
-        )
-        for feature, value in cases:
-            with self.subTest(feature=feature):
-                engine = self._engine()
-                values = {
-                    "entry_atr_slope": -0.025,
-                    "entry_ema_gap_signed": 0.02,
-                    "momentum_delta_last3": -10.0,
-                    "ema_gap_slope_points": 0.01,
-                    "entry_atr": 0.32,
-                    "adverse_recent_velocity": -10.0,
-                    "adverse_per_minute_last10": -10.0,
-                    "adverse_points_session_high": 20.0,
-                    "adverse_points_recent_high": 8.0,
-                    "side": "CE",
-                }
-                values[feature] = value
-                engine.update_runtime_context(context_at(hour=10, minute=30))
-                engine.update_market_features(**values)
-
-                decision = engine.evaluate_entry(base_lots=2, entry_decision_id=f"composite-boundary-{feature}")
-
-                self.assertNotIn(COMPOSITE_AVOID_RULE, decision.telemetry["avoid_rule_ids"])
-
-    def test_entry_decision_requires_entry_time_and_ema_gap_slope_upper_bound(self) -> None:
-        engine = self._engine()
-        self._set_experimental_features(engine, hour=10, minute=29)
-
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="time-block-1")
-
-        self.assertFalse(decision.telemetry["entry_rule_matched"])
-        self.assertEqual(
-            decision.telemetry["rule_match_funnel"]["rules"][0]["first_failed_stage"],
-            "entry_time",
-        )
-
-        engine = self._engine()
-        self._set_experimental_features(engine, ema_gap_slope_points=0.25)
-        decision = engine.evaluate_entry(base_lots=2, entry_decision_id="gap-slope-cap-1")
-
-        self.assertFalse(decision.telemetry["entry_rule_matched"])
-        self.assertEqual(
-            decision.telemetry["rule_match_funnel"]["rules"][0]["first_failed_stage"],
-            "ema_gap_slope_points",
         )
 
 

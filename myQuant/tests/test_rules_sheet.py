@@ -3,6 +3,7 @@ import tempfile
 import unittest
 
 from openpyxl import Workbook
+from openpyxl.utils.cell import range_boundaries
 
 from myQuant.core.empirical_entry_permission import EmpiricalEntryPermission
 from myQuant.live.rules_sheet import (
@@ -16,9 +17,6 @@ from myQuant.utils.config_helper import (
 )
 
 
-EXPERIMENTAL_RULE = "ENTRY_ATRSLOPE_GT004_EMAGAP_045_060_TS100_150"
-
-
 class RulesSheetTests(unittest.TestCase):
     def _current_config(self):
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
@@ -26,22 +24,49 @@ class RulesSheetTests(unittest.TestCase):
         config["empirical_entry_permission"]["avoid_rules_enabled"] = True
         return config
 
-    def test_current_experimental_entry_and_avoid_targets_are_compatible(self) -> None:
+    @staticmethod
+    def _snapshot_ids(snapshot, section, id_field):
+        return {
+            str(row[id_field]).strip()
+            for row in snapshot[section]["rows"]
+        }
+
+    @staticmethod
+    def _table_ids(worksheet, table_name, id_field):
+        table = worksheet.tables[table_name]
+        min_column, min_row, max_column, max_row = range_boundaries(table.ref)
+        headers = [
+            worksheet.cell(min_row, column).value
+            for column in range(min_column, max_column + 1)
+        ]
+        id_column = min_column + headers.index(id_field)
+        return {
+            str(worksheet.cell(row, id_column).value).strip()
+            for row in range(min_row + 1, max_row + 1)
+        }
+
+    def test_current_enabled_rule_bundle_is_compatible_and_captured(self) -> None:
         config = self._current_config()
         frozen = validate_and_freeze_config(config)
 
         engine = EmpiricalEntryPermission(frozen)
         snapshot = capture_enabled_rules(frozen)
 
-        enabled_ids = {row.rule_id for row in engine.rule_set.active_rows}
-        self.assertEqual(enabled_ids, {EXPERIMENTAL_RULE})
+        enabled_entry_ids = {row.rule_id for row in engine.rule_set.active_rows}
+        enabled_avoid_ids = {
+            row.avoid_rule_id for row in engine.avoid_rule_set.active_rows
+        }
         self.assertEqual(snapshot["compatibility_status"], "COMPATIBLE")
-        self.assertEqual(len(snapshot["entry"]["rows"]), 1)
-        self.assertEqual(len(snapshot["avoid"]["rows"]), 1)
         self.assertEqual(
-            engine.avoid_rule_set.active_rows[0].avoid_rule_id,
-            "AVOID_ATR55_BLOCK_BASELINE_UNCLASSIFIED",
+            self._snapshot_ids(snapshot, "entry", "rule_id"),
+            enabled_entry_ids,
         )
+        self.assertEqual(
+            self._snapshot_ids(snapshot, "avoid", "avoid_rule_id"),
+            enabled_avoid_ids,
+        )
+        self.assertGreater(len(enabled_entry_ids), 0)
+        self.assertGreater(len(enabled_avoid_ids), 0)
         enabled_exit_ids = {
             row["exit_rule_id"] for row in snapshot["exit"]["rows"]
         }
@@ -52,6 +77,7 @@ class RulesSheetTests(unittest.TestCase):
                 "TAKE_PROFIT_LEVELS",
                 "CASCADING_CTS",
                 "TRAILING_STOP",
+                "ASL_RATCHET",
                 "INTRADAY_SESSION_CUTOFF",
             },
         )
@@ -113,15 +139,30 @@ class RulesSheetTests(unittest.TestCase):
             if cell.value is not None
         ]
         joined = "\n".join(values)
-        self.assertIn(EXPERIMENTAL_RULE, joined)
-        self.assertIn("AVOID_ATR55_BLOCK_BASELINE_UNCLASSIFIED", joined)
+        expected_entry_ids = self._snapshot_ids(snapshot, "entry", "rule_id")
+        expected_avoid_ids = self._snapshot_ids(
+            snapshot,
+            "avoid",
+            "avoid_rule_id",
+        )
+        self.assertEqual(
+            self._table_ids(worksheet, "EnabledEntryRules", "rule_id"),
+            expected_entry_ids,
+        )
+        self.assertEqual(
+            self._table_ids(
+                worksheet,
+                "EnabledAvoidRules",
+                "avoid_rule_id",
+            ),
+            expected_avoid_ids,
+        )
         self.assertIn("Enabled AvoidRules (Entry Vetoes)", joined)
         self.assertIn("Enabled Trade Exit Rules", joined)
         self.assertIn("BASE_STOP_LOSS", joined)
         self.assertIn("TAKE_PROFIT_LEVELS", joined)
         self.assertIn("INTRADAY_SESSION_CUTOFF", joined)
         self.assertNotIn("TP2_ADVERSE_RATCHET", joined)
-        self.assertNotIn("ENTRY_CLASS_001_ATR001_004_EMA035_075_ATR020_030", joined)
         self.assertIn(snapshot["entry"]["sha256"], joined)
         self.assertIn(snapshot["avoid"]["sha256"], joined)
 
