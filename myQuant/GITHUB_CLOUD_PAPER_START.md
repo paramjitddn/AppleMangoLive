@@ -44,14 +44,41 @@ can run at a time. `scripts/activate_panthergit.sh` refuses to stop Panther when
 its `/health` response reports an active engine. It stops only an inactive
 production container and never removes a container or volume.
 
-Use one EC2-owned broker credential file outside both repositories:
+Use a PantherGit consumer file outside the repository:
 
 ```text
 /home/ec2-user/panther-secrets/.env
 ```
 
-The existing Compose `PANTHER_ENV_FILE` setting passes this file to either
-runtime. Never copy this file into Git or GitHub Actions.
+It needs only the shared SmartAPI identity:
+
+```text
+API_KEY=...
+CLIENT_ID=...
+```
+
+`PANTHER_ENV_FILE` passes this file to PantherGit. PIN and TOTP are deliberately
+absent: a trading container is a read-only session consumer and cannot log in,
+rotate the account token, or terminate it.
+
+Create one neutral authority file, shared with Janus but never mounted into
+either trading container:
+
+```text
+/home/ec2-user/smartapi-auth/.env
+
+API_KEY=...
+CLIENT_ID=...
+PASSWORD=...
+SMARTAPI_TOTP_SECRET=...
+```
+
+Restrict it to `ec2-user` (`chmod 600`). The activation scripts use it only in
+a short-lived authority container which writes the complete token bundle to
+the external Docker volume `smartapi-shared-session`. PantherGit and Janus
+mount that volume read-only. The file lock and atomic rename guarantee that
+two simultaneous starts still produce at most one `generateSession` call.
+Never copy either credential file into Git or GitHub Actions.
 
 ## One-time PantherGit deployment to EC2
 
@@ -78,6 +105,7 @@ PANTHER_EC2_INSTANCE_ID   i-0063b5f53f3925bb5
 PANTHER_AWS_REGION        ap-south-1
 PANTHER_GIT_EC2_DIR       /home/ec2-user/pantherGit/myQuant
 PANTHER_EC2_ENV_FILE      /home/ec2-user/panther-secrets/.env
+SMARTAPI_EC2_AUTH_ENV_FILE /home/ec2-user/smartapi-auth/.env
 ```
 
 These are identifiers and paths, not secrets. Do not add AWS access keys or
@@ -119,10 +147,14 @@ The workflow:
 4. Creates `CONTRACT_SNAPSHOT_V1`.
 5. Deletes the temporary snapshot file; the complete master was never written.
 6. Starts EC2 if required and waits for SSM.
-7. Refuses to switch away from an actively trading Panther container.
-8. Starts the isolated PantherGit container.
-9. Sends only the base64url contract snapshot to EC2.
-10. Uses the existing local `/start`, `/health` and `/status` API endpoints.
+7. Refuses to switch away from an actively trading legacy Panther container.
+8. Verifies that every running Janus/PantherGit consumer uses the shared,
+   read-only session contract.
+9. Reuses the existing shared token; if neither engine is active, the neutral
+   authority may issue one replacement under the shared lock.
+10. Starts the isolated PantherGit container and sends only the base64url
+    contract snapshot to EC2.
+11. Uses the existing local `/start`, `/health` and `/status` API endpoints.
 
 The full Scrip Master is not committed, cached, uploaded as an artifact, or
 sent to EC2.
@@ -146,11 +178,33 @@ a repair.
 The status workflow uses the existing OIDC role and a fixed read-only shell
 command sent through Systems Manager. No AWS login is required on the phone.
 
-## Returning to Panther during development
+## Safe migration and rollback
 
-Do not switch while PantherGit is actively trading. After its engine is
-inactive, stop only the test container and start the existing production
-container:
+Perform the first migration only while both engines are stopped:
+
+1. Stop every legacy/non-shared SmartAPI container before issuing the first
+   shared token. A legacy shutdown may call account-wide `terminateSession`.
+2. Create the neutral authority file and the two identity-only consumer files.
+3. Configure `SMARTAPI_EC2_AUTH_ENV_FILE` in both repositories.
+4. Build and deliberately redeploy PantherGit and Janus with the shared-volume
+   Compose definitions.
+5. Start one bot; it issues the token. Start the other; it reuses the same
+   session and opens its own WebSocket connection.
+
+Thereafter, startup fails closed if a running container is not a shared-session
+consumer, if its health cannot be verified, or if a token would need rotation
+while either engine is active.
+
+Returning to legacy Panther is not safe while a shared consumer is active.
+After both engines are inactive, stop the shared consumers first, then make a
+deliberate account-session transition before starting legacy Panther. Do not
+use the former direct switch sequence, because legacy Panther can terminate
+the shared account token.
+
+## Former serial rollback procedure
+
+This historical sequence is retained for reference only and must not be used
+while Janus or any other shared-session consumer is running:
 
 ```bash
 docker stop --time 120 panther-git-bot
@@ -158,7 +212,8 @@ docker start panther-bot
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-This does not delete either version's data or reports.
+This does not delete either version's data or reports, but it changes broker
+session ownership and therefore requires all shared engines to be inactive.
 
 ## Final merge
 

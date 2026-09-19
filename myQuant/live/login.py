@@ -15,6 +15,10 @@ import logging
 from pathlib import Path
 from datetime import datetime
 from myQuant.config.defaults import RUNTIME_DATA_DIR
+from myQuant.live.shared_smartapi_session import (
+    SCHEMA as SHARED_SESSION_SCHEMA,
+    load_shared_session_bundle,
+)
 from myQuant.utils.clock import now
 from typing import Optional
 
@@ -39,6 +43,15 @@ SESSION_FILE = str(
     )
 )
 
+
+def shared_session_required() -> bool:
+    return os.environ.get("MYQUANT_SHARED_SESSION_REQUIRED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
 class SmartAPISessionManager:
     def __init__(self, api_key: str, client_code: str, pin: str, totp_secret: str):
         self.api_key = api_key
@@ -49,8 +62,6 @@ class SmartAPISessionManager:
         self.session_info = {}
         if SmartConnect is None:
             raise ImportError("SmartAPI client is not installed.")
-        if pyotp is None:
-            raise ImportError("pyotp is not installed. Install with `pip install pyotp` for TOTP generation.")
 
     def login(self) -> dict:
         """
@@ -61,17 +72,24 @@ class SmartAPISessionManager:
         """
         smartapi = SmartConnect(api_key=self.api_key)
         try:
+            if pyotp is None:
+                raise ImportError(
+                    "pyotp is not installed. Install with `pip install pyotp` "
+                    "for TOTP generation."
+                )
             # Generate fresh TOTP token using the secret
             fresh_totp = pyotp.TOTP(self.totp_secret).now()
             logging.info("🔑 Generating fresh TOTP and logging in to SmartAPI...")
             
             res = smartapi.generateSession(self.client_code, self.pin, fresh_totp)
             jwt_token = res["data"]["jwtToken"]
-            feed_token = smartapi.getfeedToken()
+            feed_token = res["data"].get("feedToken") or smartapi.getfeedToken()
+            refresh_token = res["data"].get("refreshToken")
             profile = smartapi.getProfile(self.client_code)["data"]
             self.session_info = {
                 "jwt_token": jwt_token,
                 "feed_token": feed_token,
+                "refresh_token": refresh_token,
                 "client_code": self.client_code,
                 "refresh_time": now().isoformat(),
                 "profile": profile,
@@ -79,7 +97,17 @@ class SmartAPISessionManager:
             session_path = Path(SESSION_FILE)
             session_path.parent.mkdir(parents=True, exist_ok=True)
             with session_path.open("w", encoding="utf-8") as f:
-                json.dump({"data": {"auth_token": jwt_token, "client_id": self.client_code}}, f)
+                json.dump(
+                    {
+                        "schema": "SMARTAPI_SESSION_CACHE_V2",
+                        "jwt_token": jwt_token,
+                        "feed_token": feed_token,
+                        "refresh_token": refresh_token,
+                        "client_code": self.client_code,
+                        "refresh_time": self.session_info["refresh_time"],
+                    },
+                    f,
+                )
             logging.info(f"✅ SmartAPI login successful for {self.client_code}. New session token saved to {SESSION_FILE}")
             self.session = smartapi
             return self.session_info
@@ -94,9 +122,34 @@ class SmartAPISessionManager:
         if not os.path.exists(SESSION_FILE):
             logging.warning("No session token file found.")
             return None
-        with open(SESSION_FILE, "r", encoding="utf-8") as f:
-            token_data = json.load(f)
-            if "data" in token_data:
+        if shared_session_required():
+            token_data = load_shared_session_bundle(
+                SESSION_FILE,
+                api_key=self.api_key,
+                client_code=self.client_code,
+            )
+            self.session_info = {
+                "schema": SHARED_SESSION_SCHEMA,
+                "session_id": token_data["session_id"],
+                "jwt_token": token_data["jwt_token"],
+                "feed_token": token_data["feed_token"],
+                "refresh_token": token_data["refresh_token"],
+                "client_code": token_data["client_code"],
+                "issued_at": token_data["issued_at"],
+                "expires_at": token_data["expires_at"],
+            }
+        else:
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                token_data = json.load(f)
+            if token_data.get("schema") == "SMARTAPI_SESSION_CACHE_V2":
+                self.session_info = {
+                    "jwt_token": token_data.get("jwt_token"),
+                    "feed_token": token_data.get("feed_token"),
+                    "refresh_token": token_data.get("refresh_token"),
+                    "client_code": token_data.get("client_code"),
+                    "refresh_time": token_data.get("refresh_time"),
+                }
+            elif "data" in token_data:
                 # Convert Wind format to myQuant format
                 self.session_info = {
                     "jwt_token": token_data["data"]["auth_token"],
@@ -116,6 +169,9 @@ class SmartAPISessionManager:
         if not self.session_info or not self.session_info.get("jwt_token"):
             logging.debug("No cached JWT token found in session_info")
             return False
+
+        if self.session_info.get("schema") == SHARED_SESSION_SCHEMA:
+            return True
             
         try:
             import requests
@@ -143,7 +199,7 @@ class SmartAPISessionManager:
             return session_info
         return None
 
-    def get_smartconnect(self):
+    def get_smartconnect(self, *, allow_login: bool = True):
         """
         Public API to get SmartConnect object with valid session.
         ALWAYS checks cached token first to avoid rate limits, even if PIN/TOTP available.
@@ -158,10 +214,23 @@ class SmartAPISessionManager:
         if cached_session:
             logging.info(f"✅ Cached session token is VALID. Reusing to avoid rate limits (client: {cached_session.get('client_code')})")
             smartapi = SmartConnect(api_key=self.api_key)
-            smartapi._authtoken = cached_session["jwt_token"]  # Set auth token
-            smartapi.feed_token = self.session_info["feed_token"]
+            if hasattr(smartapi, "setAccessToken"):
+                smartapi.setAccessToken(cached_session["jwt_token"])
+            smartapi._authtoken = cached_session["jwt_token"]
+            if cached_session.get("refresh_token") and hasattr(
+                smartapi, "setRefreshToken"
+            ):
+                smartapi.setRefreshToken(cached_session["refresh_token"])
+            if hasattr(smartapi, "setFeedToken"):
+                smartapi.setFeedToken(cached_session["feed_token"])
+            smartapi.feed_token = cached_session["feed_token"]
             self.session = smartapi
             return smartapi
+
+        if not allow_login:
+            raise RuntimeError(
+                "A valid shared SmartAPI session is required; consumer login is disabled"
+            )
         
         # Only login if cached session is invalid/expired
         logging.warning("⚠️ Cached session token INVALID or EXPIRED. Generating fresh token...")

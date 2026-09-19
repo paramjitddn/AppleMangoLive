@@ -210,6 +210,46 @@ class GitHubWorkflowContractTests(unittest.TestCase):
         self.assertIn("name: panther-git-artifacts", self.override)
         self.assertNotIn("ports:", self.override)
 
+    def test_panthergit_is_a_read_only_shared_session_consumer(self):
+        self.assertIn('MYQUANT_SHARED_SESSION_REQUIRED: "1"', self.override)
+        self.assertIn(
+            "MYQUANT_SESSION_FILE: /shared-session/session.json",
+            self.override,
+        )
+        self.assertIn("smartapi-session:/shared-session:ro", self.override)
+        self.assertIn("external: true", self.override)
+        self.assertIn("SMARTAPI_SHARED_SESSION_VOLUME", self.override)
+
+    def test_workflow_requires_neutral_smartapi_authority_file(self):
+        self.assertIn("SMARTAPI_EC2_AUTH_ENV_FILE", self.workflow)
+        self.assertIn("SMARTAPI_AUTH_ENV_FILE", self.workflow)
+        self.assertIn(
+            "Repository variable SMARTAPI_EC2_AUTH_ENV_FILE is required",
+            self.workflow,
+        )
+
+    def test_activation_issues_once_and_fails_closed_while_active(self):
+        self.assertIn('[[ ! -f "$auth_env_file" ]]', self.activation)
+        self.assertIn(
+            'readlink -f "$auth_env_file"',
+            self.activation,
+        )
+        self.assertIn('docker volume create "$session_volume"', self.activation)
+        self.assertIn("myQuant.live.shared_smartapi_session ensure", self.activation)
+        self.assertIn("reuse_only=(--reuse-only)", self.activation)
+        self.assertIn("container_uses_shared_session", self.activation)
+        self.assertIn('mount.get("Name") == expected_volume', self.activation)
+        self.assertIn('mount.get("RW") is False', self.activation)
+        self.assertIn("refusing token issuance", self.activation)
+
+        production_stop = self.activation.index(
+            'docker stop --time 120 "$production_container"'
+        )
+        authority = self.activation.index(
+            "python -m myQuant.live.shared_smartapi_session ensure"
+        )
+        self.assertLess(production_stop, authority)
+
     def test_activation_refuses_to_stop_an_active_production_engine(self):
         self.assertIn('current_engine="$(engine_running)"', self.activation)
         self.assertIn("Production Panther is actively trading", self.activation)

@@ -2,9 +2,17 @@ services:
   panther-bot:
     image: ${PANTHER_GIT_IMAGE:-panther-git-bot:dev}
     container_name: panther-git-bot
+    environment:
+      MYQUANT_SHARED_SESSION_REQUIRED: "1"
+      MYQUANT_SESSION_FILE: /shared-session/session.json
+    volumes:
+      - smartapi-session:/shared-session:ro
 
 volumes:
   panther-data:
     name: panther-git-data
   panther-artifacts:
     name: panther-git-artifacts
+  smartapi-session:
+    external: true
+    name: ${SMARTAPI_SHARED_SESSION_VOLUME:-smartapi-shared-session}

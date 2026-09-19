@@ -336,7 +336,13 @@ class BrokerAdapter:
             for key in direct_auth_creds
         )
         
-        if has_direct_auth:
+        shared_session = os.environ.get(
+            "MYQUANT_SHARED_SESSION_REQUIRED", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+
+        if shared_session:
+            logger.info("🔐 Using SHARED SESSION CONSUMER mode (login disabled)")
+        elif has_direct_auth:
             logger.info("🔐 Using DIRECT AUTHENTICATION mode (all credentials provided)")
         else:
             logger.info("🔄 Using SESSION MANAGER mode (will attempt to reuse saved session)")
@@ -427,10 +433,18 @@ class BrokerAdapter:
         # Clean up SmartAPI session
         if self.connection:
             try:
-                # Logout from SmartAPI session
-                self.connection.terminateSession(
-                    self.credentials["client_code"]
-                )
+                shared_session = os.environ.get(
+                    "MYQUANT_SHARED_SESSION_REQUIRED", ""
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                if shared_session:
+                    logger.info(
+                        "Shared SmartAPI session retained; closed only this "
+                        "consumer's WebSocket"
+                    )
+                else:
+                    self.connection.terminateSession(
+                        self.credentials["client_code"]
+                    )
                 self.connection = None
             except Exception as e:
                 logger.warning(f"Error during SmartAPI logout: {e}")
@@ -452,8 +466,26 @@ class BrokerAdapter:
             raise ValueError("SmartAPI credentials missing: api_key and client_code required")
         
         try:
+            shared_session = os.environ.get(
+                "MYQUANT_SHARED_SESSION_REQUIRED", ""
+            ).strip().lower() in {"1", "true", "yes", "on"}
+
+            if shared_session:
+                logger.info("🔐 Loading required shared SmartAPI session...")
+                session_manager = SmartAPISessionManager(
+                    api_key=live['api_key'],
+                    client_code=live['client_code'],
+                    pin="",
+                    totp_secret="",
+                )
+                session_manager.get_smartconnect(allow_login=False)
+                session_info = session_manager.session_info
+                logger.info(
+                    "✅ Shared SmartAPI session loaded | session_id=%s",
+                    session_info.get("session_id"),
+                )
             # Try direct authentication if PIN and TOTP are provided
-            if live.get('pin') and live.get('totp_secret'):
+            elif live.get('pin') and live.get('totp_secret'):
                 logger.info("🔐 Using direct SmartAPI authentication...")
                 session_manager = SmartAPISessionManager(
                     api_key=live['api_key'],
