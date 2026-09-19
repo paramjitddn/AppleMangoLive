@@ -10,7 +10,10 @@
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:paramjitddn@273244456/pantherGit@1363446602:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": [
+            "repo:paramjitddn@273244456/pantherGit@1363446602:ref:refs/heads/main",
+            "repo:paramjitddn@273244456/Janus@1365700921:ref:refs/heads/main"
+          ]
         }
       }
     }

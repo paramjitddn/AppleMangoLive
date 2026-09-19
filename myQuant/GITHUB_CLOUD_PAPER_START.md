@@ -126,8 +126,10 @@ Create a role such as `PantherGitHubCloudPaperRole` using:
 - `infrastructure/panther-github-actions-permissions.json`
 
 The trust policy uses GitHub's immutable owner/repository IDs and allows only
-`paramjitddn/pantherGit` on `main`. The permission policy can start only the
-Panther EC2 instance and can send only
+`paramjitddn/pantherGit` and `paramjitddn/Janus` on `main`. Both repositories
+use this same narrowly scoped role because they operate the same EC2 paper
+runtime; no wildcard repository or branch is trusted. The permission policy
+can start only the Panther EC2 instance and can send only
 `AWS-RunShellScript` to that instance. It cannot stop or terminate EC2 and
 cannot open an interactive SSM session.
 
