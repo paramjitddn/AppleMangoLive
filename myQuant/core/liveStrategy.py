@@ -5,13 +5,14 @@ F&O-ready, multi-indicator, performance-focused
 No shorting, no overnight risk, all config/param driven
 Handles all signal, entry, exit, and session rules for live trading
 """
+from myQuant.core.preentry_market_window import PreentryMarketWindow
 import pandas as pd
 import numpy as np
 import logging
 import json
 import math
 import re
-from typing import Dict, Any, Optional, List, Tuple, Deque, Set, Sequence, cast
+from typing import Callable, Dict, Any, Optional, List, Tuple, Deque, Set, Sequence, cast
 from datetime import datetime, time, timedelta
 from collections import deque
 from dataclasses import replace
@@ -65,7 +66,7 @@ from types import MappingProxyType
 from myQuant.utils.logger import HighPerfLogger, increment_tick_counter, get_tick_counter, format_tick_message, LoggingProfiler
 from myQuant.utils.config_helper import ConfigAccessor
 from myQuant.core.indicators import IncrementalEMA, IncrementalMACD, IncrementalVWAP, IncrementalATR, IncrementalVRTracker, IncrementalMomentumIndicator, SwingLevelDetector
-from myQuant.core.events import TradingSignal, ExitPatternEvent, EntryContext, EntryDecision, normalize_exit_outcome
+from myQuant.core.events import TradingSignal, ExitPatternEvent, EntryContext, EntryDecision, WorkingEntryCheck, normalize_exit_outcome
 from myQuant.core.signal_generator import SignalGenerator
 from myQuant.core.context_builder import ContextBuilder
 from myQuant.utils.enhanced_error_handler import (
@@ -117,6 +118,8 @@ class ModularIntradayStrategy:
         # EPE reads runtime values through ConfigAccessor, consistent with
         # liveStrategy / PositionManager and the defaults -> GUI -> validate -> freeze workflow.
         self.entry_permission_engine = EmpiricalEntryPermission(config)
+        from myQuant.core.metric_failure_exit import load
+        self.metric_exit_rules = load(config)
         # Observer-only context helper
         self.ctx_builder = ContextBuilder()
         self.reentry_ema9_positive_streak: int = 0
@@ -143,9 +146,11 @@ class ModularIntradayStrategy:
         # derive its own sizing anymore.
         self._pending_decision: Optional[EntryDecision] = None
         self.position_entry_decision_id: Optional[str] = None
+        self._previous_completed_parent_targets = None
         self._pending_entry_analysis_event: Optional[Dict[str, Any]] = None
         self.entry_telemetry_session_high: Optional[float] = None
         self.entry_telemetry_recent_prices: Deque[float] = deque(maxlen=300)
+        self._preentry_market_window = PreentryMarketWindow()
         self._entry_tool_history = {
             "atr": deque(maxlen=10),
             "ema_gap": deque(maxlen=10),
@@ -1618,6 +1623,8 @@ class ModularIntradayStrategy:
         current_time: datetime,
         current_price: float,
         entry_health: FeedHealthSnapshot,
+        *,
+        continuing_entry: bool = False,
     ) -> bool:
         """
         Clean Micro-Scalping Entry Validation.
@@ -1661,19 +1668,21 @@ class ModularIntradayStrategy:
             session_gate_failed = True
             gating_reasons.append(f"At or after buffer end ({current_time.time()} >= {buffer_end})")
             
-        if self.daily_stats['trades_today'] >= self.max_positions_per_day:
-            gating_reasons.append(f"Exceeded max trades: {self.daily_stats['trades_today']} >= {self.max_positions_per_day}")
-
-        # 3. Green Tick Hysteresis (Micro-pullback timing)
-        if not self._check_consecutive_green_ticks():
-            gating_reasons.append(
-                f"Need {self.current_green_tick_threshold} green ticks, have {self.get_green_bars_count()}"
-            )
+        # Trade count and the standalone green-tick trigger authorize a new
+        # trade. A working BUY already passed both at submission.
+        if not continuing_entry:
+            if self.daily_stats['trades_today'] >= self.max_positions_per_day:
+                gating_reasons.append(f"Exceeded max trades: {self.daily_stats['trades_today']} >= {self.max_positions_per_day}")
+            if not self._check_consecutive_green_ticks():
+                gating_reasons.append(
+                    f"Need {self.current_green_tick_threshold} green ticks, have {self.get_green_bars_count()}"
+                )
         
         # 4. Session Loss Limit (Ultimate account protection)
-        if self.session_loss_limit_enabled:
-            if not self.check_session_loss_limit():
-                gating_reasons.append("Session loss limit exceeded")
+        if getattr(self, "position_manager", None) is not None:
+            risk_status = self.position_manager.daily_risk_status
+            if risk_status.get("paused", False):
+                gating_reasons.append(risk_status["reason"])
 
         if gating_reasons:
             self._pre_signal_audit[
@@ -1781,12 +1790,28 @@ class ModularIntradayStrategy:
 
     def reset_session_indicators(self):
         """Reset session-based indicators (like VWAP) for a new trading session."""
+        self._preentry_market_window.reset()
         self.signal_generator.reset_vwap()
         try:
             # Use perf_logger tick_debug for low-level debug in hot paths
             self.perf_logger.tick_debug(format_tick_message, get_tick_counter(), 0.0, None)
         except Exception:
             pass  # Suppress errors in session reset
+
+    def _remember_completed_parent_targets(
+        self, *, is_final_exit: bool, position_id: Any, exit_time: Any,
+        normalized_outcome: str, tp1_closed_qty: Optional[float],
+    ) -> None:
+        """Remember the immediately preceding final position in this session."""
+        if not is_final_exit or position_id is None or self.position_id != position_id:
+            return
+        entry_rule = self._active_position_management.get("entry_rule_id")
+        if not entry_rule or not isinstance(exit_time, datetime):
+            self._previous_completed_parent_targets = None
+            return
+        is_parent = entry_rule == "ENTRY_PARENT_EMA0275_040_ATR020_035_SHLT70"
+        both_targets = normalized_outcome == "TP2" and (tp1_closed_qty or 0) > 0
+        self._previous_completed_parent_targets = (exit_time, float(is_parent and both_targets))
 
     def _last_completed_setup_hit_tp2(self) -> bool:
         """Return True when the most recent completed setup exited through TP2.
@@ -3060,6 +3085,20 @@ class ModularIntradayStrategy:
             except Exception:
                 logger.exception("EXIT_ANALYSIS logging failed")
 
+            if (exit_info.get("confirmed_execution") and not exit_info["exit_order_completed"]
+                    and not is_final_exit):
+                # Report the actual reduction, but advance exit-driven strategy
+                # state once the order completes or the position is flat.
+                return
+
+            # A completed position replaces the prior sequence, including losses.
+            # Capture before clearing position state. Partial exits do not replace it.
+            self._remember_completed_parent_targets(
+                is_final_exit=is_final_exit, position_id=position_id, exit_time=exit_time,
+                normalized_outcome=current_exit_event.normalized_outcome,
+                tp1_closed_qty=tp1_closed_qty_for_exit,
+            )
+
             # Pass 1.3 authoritative controller input:
             # EPE owns all post-exit entry-permission state mutation.
             try:
@@ -3641,6 +3680,7 @@ class ModularIntradayStrategy:
         position_manager,
         *,
         checkpoint_time: datetime,
+        commit_entry: Optional[Callable[..., Optional[str]]] = None,
     ) -> Optional[str]:
         """
         Phase 1.4 / Phase 4:
@@ -3692,28 +3732,41 @@ class ModularIntradayStrategy:
         management_context = dict(
             getattr(self, "_pending_position_management_context", {}) or {}
         )
+        entry_analysis_event = getattr(self, "_pending_entry_analysis_event", None)
         management_context["high_atr_risk"] = self._early_failure_is_high_atr_risk(
             management_context
         )
-
-        position_id = position_manager.open_position(
-            symbol=symbol,
-            entry_price=entry_price,
-            timestamp=now,
-            checkpoint_time=checkpoint_time,
-            lots_override=decision.lots,
-            base_sl_points_override=decision.bsl_points,
-            entry_decision_id=str(entry_decision_id) if entry_decision_id is not None else None,
-            early_failure_context=management_context,
+        from myQuant.core.metric_failure_exit import arm
+        metric_exit_entry_telemetry = dict(decision.telemetry or {})
+        entry_window_snapshot = self._preentry_market_window.snapshot()
+        metric_exit_entry_telemetry.update(entry_window_snapshot)
+        for key in (
+            "entry_ema_gap_over_atr",
+            "entry_ema_fast_slope_points",
+            "entry_ema_slow_slope_points",
+            "entry_atr",
+        ):
+            value = management_context.get(key)
+            if value is not None:
+                metric_exit_entry_telemetry[key] = value
+        management_context["metric_exit_rule_ids"] = arm(
+            self.metric_exit_rules, metric_exit_entry_telemetry
         )
 
-        if position_id:
+        def on_opened(position_id: str) -> None:
+            if commit_entry is not None:
+                # The audit record belongs to this approved order. A later
+                # rejected signal may have cleared transient pending state.
+                self._pending_entry_analysis_event = entry_analysis_event
+            opened_position = position_manager.positions.get(position_id)
+            filled_at, filled_price = now, entry_price
+            if opened_position is not None and commit_entry is not None:
+                filled_at, filled_price = opened_position.entry_time, opened_position.entry_price
             self.in_position = True
             self.entry_funnel["entries_authorized"] += 1
             self.position_id = position_id
-            self.position_entry_time = now
-            self.position_entry_price = entry_price
-            opened_position = position_manager.positions.get(position_id)
+            self.position_entry_time = filled_at
+            self.position_entry_price = filled_price
             self.entry_permission_engine.set_last_entry_reference(
                 entry_time=self.position_entry_time,
                 entry_price=self.position_entry_price,
@@ -3722,8 +3775,8 @@ class ModularIntradayStrategy:
             self._active_position_management = {
                 **management_context,
                 "position_id": str(position_id),
-                "entry_time": now,
-                "entry_price": float(entry_price),
+                "entry_time": filled_at,
+                "entry_price": float(filled_price),
                 "stage": int(
                     getattr(opened_position, "early_failure_stage", 0) or 0
                 ),
@@ -3732,6 +3785,17 @@ class ModularIntradayStrategy:
                 ),
                 "last_action": None,
             }
+            analysis_logger.info("[METRIC_EXIT_ARM] %s", json.dumps({
+                "position_id": str(position_id),
+                "entry_atr_slope": metric_exit_entry_telemetry.get("entry_atr_slope"),
+                "atr_relative_delta5": metric_exit_entry_telemetry.get("atr_relative_delta5"),
+                "entry_ema_gap_over_atr": metric_exit_entry_telemetry.get("entry_ema_gap_over_atr"),
+                "entry_ema_fast_slope_points": metric_exit_entry_telemetry.get("entry_ema_fast_slope_points"),
+                "entry_ema_slow_slope_points": metric_exit_entry_telemetry.get("entry_ema_slow_slope_points"),
+                "entry_atr_to_median_180s": entry_window_snapshot.get("entry_atr_to_median_180s"),
+                "market_window_180s_status": entry_window_snapshot.get("market_window_180s_status"),
+                "rule_ids": management_context["metric_exit_rule_ids"],
+            }))
             self._early_management_price_history.clear()
             self._reset_exit_tool_history()
             entry_quantity = int(opened_position.initial_quantity) if opened_position is not None else 0
@@ -3742,20 +3806,20 @@ class ModularIntradayStrategy:
             try:
                 row_dict = row if isinstance(row, dict) else dict(row)
                 self._build_exit_market_snapshot(
-                    timestamp=now,
-                    current_price=float(entry_price),
+                    timestamp=filled_at,
+                    current_price=float(filled_price),
                     updated_tick=row_dict,
                 )
             except Exception:
                 logger.exception("EXIT_ANALYSIS initial snapshot failed")
             self._reset_cts_h_replay_state(
                 position_id=str(position_id),
-                entry_time=now,
-                entry_price=float(entry_price),
+                entry_time=filled_at,
+                entry_price=float(filled_price),
                 decision=decision,
             )
             self.daily_stats['trades_today'] += 1
-            self.last_signal_time = now
+            self.last_signal_time = filled_at
             self.mfp_tp1_was_hit = False
             self.mfp_tp2_was_hit = False
 
@@ -3768,9 +3832,37 @@ class ModularIntradayStrategy:
                 str(decision.reason),
             )
 
+        open_approved_entry = commit_entry if commit_entry is not None else position_manager.open_position
+        deferred = {} if commit_entry is None else {'on_first_fill': on_opened}
+        position_id = open_approved_entry(
+            symbol=symbol,
+            entry_price=entry_price,
+            timestamp=now,
+            checkpoint_time=checkpoint_time,
+            lots_override=decision.lots,
+            base_sl_points_override=decision.bsl_points,
+            entry_decision_id=str(entry_decision_id) if entry_decision_id is not None else None,
+            early_failure_context=management_context,
+            **deferred,
+        )
+
+        if position_id and commit_entry is None:
+            on_opened(position_id)
+
         self._pending_decision = None
         self._pending_position_management_context = {}
         return position_id
+
+    def update_confirmed_entry(self, position: Any) -> None:
+        # Subsequent fills update basis and quantity, not the count of entries.
+        if self.position_id != position.position_id or not self.in_position:
+            raise RuntimeError("Confirmed entry fill does not match the active strategy position")
+        self.position_entry_price = position.entry_price
+        self._active_position_management["entry_price"] = position.entry_price
+        self._get_exit_analysis_position_qty_state(position.position_id)["entry_qty"] = position.initial_quantity
+        self.entry_permission_engine.set_last_entry_reference(
+            entry_time=position.entry_time, entry_price=position.entry_price,
+        )
 
 
 
@@ -3935,6 +4027,8 @@ class ModularIntradayStrategy:
         self,
         tick: ClassifiedTick,
         entry_health: FeedHealthSnapshot,
+        *,
+        working_entry: Optional[WorkingEntryCheck] = None,
     ) -> Optional[TradingSignal]:
         self._pre_signal_audit["ticks_seen"] += 1
         if not tick.price_valid:
@@ -3961,6 +4055,7 @@ class ModularIntradayStrategy:
         return self.on_tick(
             tick.to_strategy_mapping(),
             entry_health=entry_health,
+            working_entry=working_entry,
         )
 
     def on_tick(
@@ -3968,6 +4063,7 @@ class ModularIntradayStrategy:
         tick: Dict[str, Any],
         *,
         entry_health: FeedHealthSnapshot,
+        working_entry: Optional[WorkingEntryCheck] = None,
     ) -> Optional[TradingSignal]:
         """
         Unified tick-by-tick entry point for live trading.
@@ -4068,6 +4164,12 @@ class ModularIntradayStrategy:
             else:
                 updated_tick = self.process_tick_or_bar(tick)
 
+            # Observe every processed quote, including warmup and occupied periods.
+            self._preentry_market_window.update(
+                timestamp, updated_tick.get("close", updated_tick.get("price")),
+                updated_tick.get("fast_ema"), updated_tick.get("slow_ema"), updated_tick.get("atr"),
+            )
+
             # Update BSL precursor detector state before any entry evaluation logic. 
             try:
                 if isinstance(updated_tick, dict):
@@ -4151,12 +4253,14 @@ class ModularIntradayStrategy:
                         updated_tick,
                         timestamp,
                         entry_health=entry_health,
+                        working_entry=working_entry,
                     )
             else:
                 signal = self._generate_signal_from_tick(
                     updated_tick,
                     timestamp,
                     entry_health=entry_health,
+                    working_entry=working_entry,
                 )
             
             return signal
@@ -4480,6 +4584,10 @@ class ModularIntradayStrategy:
 
         hist = self._entry_tool_history
         atr_now = self._tool_float(atr)
+        price_now = self._tool_float(current_price)
+        ema_gap_now = self._tool_float(ema_gap)
+        ema_gap_over_atr = (ema_gap_now / atr_now) if atr_now is not None and atr_now > 0 and ema_gap_now is not None else None
+        atr_pct_premium = (abs(atr_now) / abs(price_now) * 100.0) if atr_now is not None and price_now not in (None, 0) else None
         atr_delta_last3 = self._tool_delta(hist["atr"], lookback=3)
         atr_delta_last5 = self._tool_delta(hist["atr"], lookback=5)
 
@@ -4492,7 +4600,23 @@ class ModularIntradayStrategy:
             pass
 
         ema_fast_slope = self._tool_slope_per_tick(hist["ema_fast"], lookback=3)
+        # Normalize against the current candidate ATR; never fabricate zeros.
+        fast_now = self._tool_float(ema_fast)
+        valid_atr = atr_now is not None and np.isfinite(atr_now) and atr_now > 0
+        price_above_fast_atr = (
+            (price_now - fast_now) / atr_now
+            if valid_atr and price_now is not None and fast_now is not None
+            and np.isfinite(price_now) and np.isfinite(fast_now) else None
+        )
+        fast_slope_atr = (
+            ema_fast_slope / atr_now
+            if valid_atr and ema_fast_slope is not None
+            and np.isfinite(ema_fast_slope) else None
+        )
         ema_slow_slope = self._tool_slope_per_tick(hist["ema_slow"], lookback=3)
+        slow_slope_atr = (ema_slow_slope / atr_now
+                          if valid_atr and ema_slow_slope is not None
+                          and np.isfinite(ema_slow_slope) else None)
         ema_gap_slope = self._tool_slope_per_tick(hist["ema_gap"], lookback=3)
         adverse_recent_velocity = self._tool_velocity_per_minute(
             hist["adverse_recent"], hist["timestamp"], lookback=3
@@ -4529,8 +4653,14 @@ class ModularIntradayStrategy:
                 ema_fast_slope_label = "FLAT"
 
         return {
+            **self._preentry_market_window.snapshot(),
             "current_price": self._tool_float(current_price),
             "entry_atr": atr_now,
+            "price_above_fast_atr": price_above_fast_atr,
+            "slow_slope_atr": slow_slope_atr,
+            "fast_slope_atr": fast_slope_atr,
+            "ema_gap_over_atr": ema_gap_over_atr,
+            "atr_pct_premium": atr_pct_premium,
             "adverse_points_recent_high": self._tool_float(adverse_points_recent_high),
             "adverse_points_session_high": self._tool_float(adverse_points_session_high),
             "ema_fast": self._tool_float(ema_fast),
@@ -4551,6 +4681,7 @@ class ModularIntradayStrategy:
             "atr_pct_change_last3": atr_pct_change_last3,
             "atr_expanding": atr_expanding,
             "atr_contracting": atr_contracting,
+            "momentum_quality": self._tool_float(momentum_quality),
             "momentum_delta_last3": self._tool_delta(hist["momentum"], lookback=3),
             "momentum_slope_last3": self._tool_slope_per_tick(hist["momentum"], lookback=3),
             "adverse_recent_velocity": adverse_recent_velocity,
@@ -4876,6 +5007,48 @@ class ModularIntradayStrategy:
         except Exception:
             logger.exception("Early failure state logging failed")
 
+    def _check_csv_metric_exit(self, timestamp, price, tick):
+        from myQuant.core.metric_failure_exit import trigger
+        state = getattr(self, "_active_position_management", None) or {}
+        manager = getattr(self, "position_manager", None)
+        position = getattr(manager, "positions", {}).get(str(state.get("position_id")))
+        live_metrics = dict(getattr(self, "_latest_exit_market_snapshot", {}) or {})
+        rule = trigger(
+            getattr(self, "metric_exit_rules", []),
+            state,
+            position,
+            tick,
+            price,
+            live_metrics=live_metrics,
+        )
+        if rule is None:
+            return None
+        current_atr = live_metrics.get("exit_atr")
+        entry_atr = state.get("entry_atr")
+        current_gap = live_metrics.get("exit_ema_gap")
+        try:
+            current_gap_over_atr = float(current_gap) / float(current_atr)
+        except (TypeError, ValueError, ZeroDivisionError):
+            current_gap_over_atr = None
+        try:
+            atr_to_entry_atr = float(current_atr) / float(entry_atr)
+        except (TypeError, ValueError, ZeroDivisionError):
+            atr_to_entry_atr = None
+        analysis_logger.info("[METRIC_EXIT_TRIGGER] %s", json.dumps({
+            "rule_id": rule, "position_id": state.get("position_id"),
+            "timestamp": timestamp.isoformat(), "price": price,
+            "fast_ema": tick.get("fast_ema"), "slow_ema": tick.get("slow_ema"),
+            "entry_atr": entry_atr,
+            "current_atr": current_atr,
+            "current_ema_gap": current_gap,
+            "current_ema_gap_over_atr": current_gap_over_atr,
+            "current_atr_to_entry_atr": atr_to_entry_atr,
+            "current_ema_fast_slope_points": live_metrics.get("exit_ema_fast_slope_points"),
+            "current_ema_slow_slope_points": live_metrics.get("exit_ema_slow_slope_points"),
+        }))
+        return TradingSignal(action="CLOSE", timestamp=timestamp, price=price,
+                             reason="Metric Exit: " + rule, metadata={"pre_tp1_only": True})
+
     def _check_early_failure_management(
         self,
         *,
@@ -4918,14 +5091,11 @@ class ModularIntradayStrategy:
         if position is None:
             return None
 
-        tp_levels = list(getattr(position, "tp_levels", []) or [])
         tp_executed = list(getattr(position, "tp_executed", []) or [])
-        tp1_price = float(tp_levels[0]) if tp_levels else None
-        if (
-            (tp_executed and bool(tp_executed[0]))
-            or (tp1_price is not None and current_price_f >= tp1_price)
-        ):
-            state["tp1_seen"] = True
+        # Option C uses the same completion boundary for paper and provider
+        # positions. Price touches and partial fills do not change this phase.
+        state["tp1_seen"] = bool(tp_executed and tp_executed[0])
+        if state["tp1_seen"]:
             return None
 
         velocity_per_minute, stalled = self._early_failure_price_state(
@@ -5021,7 +5191,7 @@ class ModularIntradayStrategy:
                         timestamp=timestamp,
                         price=current_price_f,
                         reason=f"CTS1-EARLY-EXIT | {reason}",
-                        metadata={"early_failure_stage": 1},
+                        metadata={"early_failure_stage": 1, "pre_tp1_only": True},
                     )
             elif (
                 high_atr_risk
@@ -5046,6 +5216,7 @@ class ModularIntradayStrategy:
                         reason=f"CTS1-EARLY-REDUCE | {reason}",
                         metadata={
                             "early_failure_stage": 1,
+                            "pre_tp1_only": True,
                             "close_fraction": self.early_failure_reduce_fraction,
                         },
                     )
@@ -5093,7 +5264,7 @@ class ModularIntradayStrategy:
                         timestamp=timestamp,
                         price=current_price_f,
                         reason=f"CTS1-EARLY-EXIT | {reason}",
-                        metadata={"early_failure_stage": 2},
+                        metadata={"early_failure_stage": 2, "pre_tp1_only": True},
                     )
             elif selective_late_weakening and not state.get("reduce_applied"):
                 action = "REDUCE"
@@ -5112,6 +5283,7 @@ class ModularIntradayStrategy:
                         reason=f"CTS1-EARLY-REDUCE | {reason}",
                         metadata={
                             "early_failure_stage": stage,
+                            "pre_tp1_only": True,
                             "close_fraction": self.early_failure_late_selective_reduce_fraction,
                             "selective_late_weakening": True,
                         },
@@ -5270,6 +5442,15 @@ class ModularIntradayStrategy:
         closed_qty = self._exit_info_float_any(exit_info, [
             "closed_qty", "closed_quantity", "exit_qty", "executed_qty", "requested_qty", "quantity", "qty"
         ])
+
+        if exit_info.get("confirmed_execution"):
+            entry_qty = float(exit_info["entry_qty"])
+            remaining_qty = float(exit_info["remaining_qty"])
+            if outcome == "TP1":
+                tp1_closed_qty += float(exit_info["quantity"])
+            state.update(entry_qty=entry_qty, tp1_closed_qty=tp1_closed_qty, remaining_qty=remaining_qty)
+            return (remaining_qty == 0, closed_qty, remaining_qty, "CONFIRMED_EXECUTION_QUANTITY",
+                    entry_qty, tp1_closed_qty)
 
         if outcome == "TP1":
             # TP1 scope is determined only from actual quantity data. A one-lot
@@ -5530,6 +5711,7 @@ class ModularIntradayStrategy:
         cache_key = (timestamp, float(current_price))
         cached = getattr(self, "_last_canonical_entry_feature_snapshot", None)
         if isinstance(cached, dict) and cached.get("_cache_key") == cache_key:
+            cached.update(self._preentry_market_window.snapshot())
             return cached
 
         atr_val = tick_dict.get("atr")
@@ -5632,7 +5814,24 @@ class ModularIntradayStrategy:
         snapshot: Dict[str, Any],
     ) -> None:
         """Atomically feed the current canonical snapshot to EPE."""
+        engine = self.entry_permission_engine
+        engine.p1_signed_drift_fraction = self._preentry_market_window.signed_drift_fraction()
+        gap_change = snapshot.get("ema_gap_delta_last5")
+        gap_ratio = snapshot.get("ema_gap_over_atr")
+        if (getattr(engine, "p1_requalification_armed", False)
+                and gap_change is not None and gap_ratio is not None
+                and gap_change > 0 and gap_ratio < 1.20):
+            engine.p1_requalification_armed = False
+            logger.warning("[P1_REQUALIFIED] gap_change=%s gap_ratio=%s", gap_change, gap_ratio)
+        previous = getattr(self, "_previous_completed_parent_targets", None)
+        timestamp = snapshot.get("_timestamp")
+        previous_parent_both_targets = None
+        if previous is not None and isinstance(timestamp, datetime):
+            completed_at, previous_value = previous
+            if isinstance(completed_at, datetime) and completed_at.date() == timestamp.date() and completed_at <= timestamp:
+                previous_parent_both_targets = previous_value
         self.entry_permission_engine.update_market_features(
+            previous_parent_both_targets=previous_parent_both_targets,
             entry_atr_slope=snapshot.get("entry_atr_slope"),
             entry_ema_gap_signed=snapshot.get("entry_ema_gap_signed"),
             momentum_delta_last3=snapshot.get("momentum_delta_last3"),
@@ -5643,6 +5842,22 @@ class ModularIntradayStrategy:
             adverse_points_session_high=snapshot.get("adverse_points_session_high"),
             adverse_points_recent_high=snapshot.get("adverse_points_recent_high"),
             green_ticks=snapshot.get("green_ticks"),
+            atr_delta_last5=snapshot.get("atr_delta_last5"),
+            momentum_quality=snapshot.get("momentum_quality"),
+            adverse_per_trade_last5=snapshot.get("adverse_per_trade_last5"),
+            ema_gap_delta_last5=snapshot.get("ema_gap_delta_last5"),
+            ema_gap_delta_last3=snapshot.get("ema_gap_delta_last3"),
+            ema_fast_slope_points=snapshot.get("ema_fast_slope_points"),
+            ema_gap_over_atr=snapshot.get("ema_gap_over_atr"),
+            atr_pct_premium=snapshot.get("atr_pct_premium"),
+            price_above_fast_atr=snapshot.get("price_above_fast_atr"),
+            bearish_ema_share_180s=snapshot.get("bearish_ema_share_180s"),
+            price_range_position_180s=snapshot.get("price_range_position_180s"),
+            slow_slope_atr=snapshot.get("slow_slope_atr"),
+            entry_atr_to_median_180s=snapshot.get("entry_atr_to_median_180s"),
+            fast_slope_atr=snapshot.get("fast_slope_atr"),
+            signed_drift_fraction_180s=engine.p1_signed_drift_fraction,
+            signed_drift_fraction_30s=snapshot.get("signed_drift_fraction_30s"),
             side=self._canonical_entry_side(),
         )
 
@@ -5828,6 +6043,15 @@ class ModularIntradayStrategy:
                 decision_telemetry.get("entry_atr_slope")
             ),
             "entry_atr": fnum(decision_telemetry.get("entry_atr")),
+            "entry_ema_gap_over_atr": fnum(
+                tool_snapshot.get("ema_gap_over_atr")
+            ),
+            "entry_ema_fast_slope_points": fnum(
+                tool_snapshot.get("ema_fast_slope_points")
+            ),
+            "entry_ema_slow_slope_points": fnum(
+                tool_snapshot.get("ema_slow_slope_points")
+            ),
             "entry_momentum_delta_last3": fnum(
                 tool_snapshot.get("momentum_delta_last3")
             ),
@@ -6024,6 +6248,7 @@ class ModularIntradayStrategy:
             avoid_rule_ids = [str(value) for value in raw_rule_ids if value is not None]
 
         canonical_features = {
+            **self._preentry_market_window.snapshot(),
             "entry_atr_slope": telemetry.get("entry_atr_slope"),
             "entry_ema_gap_signed": telemetry.get("entry_ema_gap_signed"),
             "entry_atr": telemetry.get("entry_atr"),
@@ -6032,9 +6257,12 @@ class ModularIntradayStrategy:
             "adverse_per_minute_last10": telemetry.get("adverse_per_minute_last10"),
             "adverse_points_recent_high": telemetry.get("adverse_points_recent_high"),
             "adverse_points_session_high": telemetry.get("adverse_points_session_high"),
+            "session_high_drawdown": telemetry.get("session_high_drawdown"),
             "green_ticks": telemetry.get("green_ticks"),
             "seconds_since_last_entry": telemetry.get("seconds_since_last_entry"),
             "entry_time_seconds": telemetry.get("entry_time_seconds"),
+            "bearish_ema_share_180s": telemetry.get("bearish_ema_share_180s"),
+            "price_range_position_180s": telemetry.get("price_range_position_180s"),
             "side": telemetry.get("side"),
         }
 
@@ -6117,11 +6345,175 @@ class ModularIntradayStrategy:
             json.dumps(event, default=str, separators=(",", ":")),
         )
 
+    def _qualify_entry(
+        self,
+        updated_tick: Dict[str, Any],
+        timestamp: datetime,
+        price_float: float,
+        entry_health: FeedHealthSnapshot,
+        working_entry: Optional[WorkingEntryCheck] = None,
+    ) -> tuple[Optional[EntryDecision], Optional[Dict[str, Any]]]:
+        tick_dict = updated_tick
+        # Warm the canonical feature source for a candidate or working BUY.
+        # This happens before can_enter_new_position() and before raw signal
+        # evaluation so EPE readiness never depends on seeing an entry
+        # candidate first.
+        tool_snapshot = self._refresh_canonical_entry_feature_snapshot(
+            timestamp=timestamp,
+            current_price=float(price_float),
+            updated_tick=tick_dict,
+        )
+
+        # Refresh EPE runtime context before the entry filters run.
+        self._refresh_authoritative_entry_permission_state(
+            timestamp=timestamp,
+            current_price=float(price_float),
+        )
+
+        # Entry scanning is paused only until the EPE engine's current
+        # readiness contract is atomically staged. CLASSIFY_ONLY mode does
+        # not let optional positive-classification fields gate baseline.
+        metrics_ready = self._prepare_epe_entry_scanning(
+            timestamp=timestamp,
+            current_price=float(price_float),
+            snapshot=tool_snapshot,
+        )
+        if not metrics_ready and working_entry is None:
+            return None, tool_snapshot
+
+        if not self.can_enter_new_position(
+            timestamp, float(price_float), entry_health,
+            continuing_entry=working_entry is not None,
+        ):
+            self._log_entry_dev_event(
+                label="PRE_ENTRY_GATE_BLOCK",
+                timestamp=timestamp,
+                price=float(price_float),
+                updated_tick=tick_dict,
+                reason="can_enter_new_position=False",
+                every_n=100,
+            )
+            if working_entry is not None:
+                working_entry.allowed = False
+                working_entry.reason = "ENTRY_GATE_BLOCKED"
+            return None, tool_snapshot
+        if not metrics_ready:
+            return None, tool_snapshot
+
+        if working_entry is not None:
+            working_entry.allowed = False
+            working_entry.reason = "ENTRY_FILTER_BLOCKED"
+        self._pre_signal_audit["generator_invocations"] += 1
+        raw_entry_ok = self.signal_generator.evaluate_entry(
+            updated_tick,
+            timestamp=timestamp,
+            current_regime=self.current_regime,
+        )
+        if not raw_entry_ok:
+            self._log_entry_dev_event(
+                label="RAW_SIGNAL_ABSENT",
+                timestamp=timestamp,
+                price=float(price_float),
+                updated_tick=tick_dict,
+                reason="signal_generator.evaluate_entry=False",
+                every_n=500,
+            )
+            return None, tool_snapshot
+        self.entry_funnel["raw_strategy_signals"] += 1
+
+        _atr_for_decay = updated_tick.get('atr')
+        if _atr_for_decay is not None:
+            if not self.signal_generator.check_momentum_decay(
+                instant_lookback=self.momentum_instant_lookback,
+                current_atr=float(_atr_for_decay),
+                timestamp=timestamp,
+                logging_enabled=self.momentum_logging_enabled,
+            ):
+                self._log_entry_dev_event(
+                    label="MOMENTUM_DECAY_BLOCK",
+                    timestamp=timestamp,
+                    price=float(price_float),
+                    updated_tick=tick_dict,
+                    reason="check_momentum_decay=False",
+                    every_n=25,
+                )
+                return None, tool_snapshot
+
+        if hasattr(self, 'check_advanced_direction_filter_dynamic'):
+            if not self.check_advanced_direction_filter_dynamic(tick_dict, timestamp):
+                self._log_entry_dev_event(
+                    label="ADF_BLOCK",
+                    timestamp=timestamp,
+                    price=float(price_float),
+                    updated_tick=tick_dict,
+                    reason="check_advanced_direction_filter_dynamic=False",
+                    every_n=25,
+                )
+                return None, tool_snapshot
+        elif not self.check_advanced_direction_filter(tick_dict, timestamp):
+            self._log_entry_dev_event(
+                label="ADF_BLOCK",
+                timestamp=timestamp,
+                price=float(price_float),
+                updated_tick=tick_dict,
+                reason="check_advanced_direction_filter=False",
+                every_n=25,
+            )
+            return None, tool_snapshot
+
+        if working_entry is not None:
+            # This order already has size and protection. Use the original lots
+            # and prior-entry reference to evaluate current permission.
+            context = self._build_entry_permission_runtime_context(timestamp, float(price_float))
+            self.entry_permission_engine.update_runtime_context(context)
+            decision = self.entry_permission_engine.evaluate_entry(
+                base_lots=working_entry.lots, working_entry=working_entry,
+            )
+            working_entry.allowed = decision.allowed
+            working_entry.reason = decision.reason
+            return None, tool_snapshot
+
+        if self.control_base_sl_enabled:
+            self.last_exit_was_base_sl = False
+
+        base_lots = 0
+        base_quantity = 0
+        try:
+            stop_loss_price = float(price_float) - float(self.base_sl_points)
+            base_lots, base_quantity, _ = self.position_manager.calculate_position_size_in_lots(
+                float(price_float), stop_loss_price
+            )
+        except Exception as e:
+            self._log_entry_dev_event(
+                label="BASE_LOTS_CALC_FAILED",
+                timestamp=timestamp,
+                price=float(price_float),
+                updated_tick=tick_dict,
+                reason=f"{type(e).__name__}: {e}",
+                every_n=1,
+            )
+            base_lots = 0
+            base_quantity = 0
+
+        # The current tick's canonical snapshot was already warmed,
+        # readiness-validated, and atomically fed before entry scanning.
+        # Do not rebuild or feed it here; doing so would couple readiness to
+        # raw entry candidates and could duplicate history samples.
+
+        self.epe_entry_call_count += 1
+        decision = self._evaluate_authoritative_entry_permission(
+            timestamp=timestamp,
+            current_price=float(price_float),
+            base_lots=int(base_lots),
+        )
+        return decision, tool_snapshot
+
     def _generate_signal_from_tick(
         self,
         updated_tick: pd.Series,
         timestamp: datetime,
         entry_health: FeedHealthSnapshot,
+        working_entry: Optional[WorkingEntryCheck] = None,
     ) -> Optional[TradingSignal]:
         try:
             price = None
@@ -6137,6 +6529,15 @@ class ModularIntradayStrategy:
 
             tick_dict = updated_tick if isinstance(updated_tick, dict) else updated_tick.to_dict()  # type: ignore[union-attr]
 
+            if working_entry is not None and working_entry.allowed is None and entry_health.entry_allowed:
+                try:
+                    self._qualify_entry(
+                        tick_dict, timestamp, float(price_float), entry_health, working_entry,
+                    )
+                except Exception:
+                    working_entry.allowed = None
+                    logger.exception("Working BUY permission unavailable")
+
             if self.in_position:
                 self._update_cts_h_replay_state(timestamp=timestamp, current_price=float(price_float))
                 try:
@@ -6147,6 +6548,9 @@ class ModularIntradayStrategy:
                     )
                 except Exception:
                     logger.exception("EXIT_ANALYSIS tick snapshot failed")
+                metric_signal = self._check_csv_metric_exit(timestamp, float(price_float), tick_dict)
+                if metric_signal is not None:
+                    return metric_signal
                 early_failure_signal = self._check_early_failure_management(
                     timestamp=timestamp,
                     current_price=float(price_float),
@@ -6188,138 +6592,14 @@ class ModularIntradayStrategy:
                     )
                 return None
 
-            # Warm the authoritative canonical feature source on every flat tick.
-            # This happens before can_enter_new_position() and before raw signal
-            # evaluation so EPE readiness never depends on seeing an entry
-            # candidate first.
-            tool_snapshot = self._refresh_canonical_entry_feature_snapshot(
-                timestamp=timestamp,
-                current_price=float(price_float),
-                updated_tick=tick_dict,
-            )
-
-            # Refresh EPE runtime context while flat, before raw entry scanning.
-            self._refresh_authoritative_entry_permission_state(
-                timestamp=timestamp,
-                current_price=float(price_float),
-            )
-
-            # Entry scanning is paused only until the EPE engine's current
-            # readiness contract is atomically staged. CLASSIFY_ONLY mode does
-            # not let optional positive-classification fields gate baseline.
-            if not self._prepare_epe_entry_scanning(
-                timestamp=timestamp,
-                current_price=float(price_float),
-                snapshot=tool_snapshot,
-            ):
+            if working_entry is not None:
                 return None
 
-            if not self.can_enter_new_position(
-                timestamp,
-                float(price_float),
-                entry_health,
-            ):
-                self._log_entry_dev_event(
-                    label="PRE_ENTRY_GATE_BLOCK",
-                    timestamp=timestamp,
-                    price=float(price_float),
-                    updated_tick=tick_dict,
-                    reason="can_enter_new_position=False",
-                    every_n=100,
-                )
-                return None
-
-            self._pre_signal_audit["generator_invocations"] += 1
-            raw_entry_ok = self.signal_generator.evaluate_entry(
-                updated_tick,
-                timestamp=timestamp,
-                current_regime=self.current_regime,
+            decision, tool_snapshot = self._qualify_entry(
+                tick_dict, timestamp, float(price_float), entry_health,
             )
-            if not raw_entry_ok:
-                self._log_entry_dev_event(
-                    label="RAW_SIGNAL_ABSENT",
-                    timestamp=timestamp,
-                    price=float(price_float),
-                    updated_tick=tick_dict,
-                    reason="signal_generator.evaluate_entry=False",
-                    every_n=500,
-                )
+            if decision is None:
                 return None
-            self.entry_funnel["raw_strategy_signals"] += 1
-
-            _atr_for_decay = updated_tick.get('atr')
-            if _atr_for_decay is not None:
-                if not self.signal_generator.check_momentum_decay(
-                    instant_lookback=self.momentum_instant_lookback,
-                    current_atr=float(_atr_for_decay),
-                    timestamp=timestamp,
-                    logging_enabled=self.momentum_logging_enabled,
-                ):
-                    self._log_entry_dev_event(
-                        label="MOMENTUM_DECAY_BLOCK",
-                        timestamp=timestamp,
-                        price=float(price_float),
-                        updated_tick=tick_dict,
-                        reason="check_momentum_decay=False",
-                        every_n=25,
-                    )
-                    return None
-
-            if hasattr(self, 'check_advanced_direction_filter_dynamic'):
-                if not self.check_advanced_direction_filter_dynamic(tick_dict, timestamp):
-                    self._log_entry_dev_event(
-                        label="ADF_BLOCK",
-                        timestamp=timestamp,
-                        price=float(price_float),
-                        updated_tick=tick_dict,
-                        reason="check_advanced_direction_filter_dynamic=False",
-                        every_n=25,
-                    )
-                    return None
-            elif not self.check_advanced_direction_filter(tick_dict, timestamp):
-                self._log_entry_dev_event(
-                    label="ADF_BLOCK",
-                    timestamp=timestamp,
-                    price=float(price_float),
-                    updated_tick=tick_dict,
-                    reason="check_advanced_direction_filter=False",
-                    every_n=25,
-                )
-                return None
-
-            if self.control_base_sl_enabled:
-                self.last_exit_was_base_sl = False
-
-            base_lots = 0
-            base_quantity = 0
-            try:
-                stop_loss_price = float(price_float) - float(self.base_sl_points)
-                base_lots, base_quantity, _ = self.position_manager.calculate_position_size_in_lots(
-                    float(price_float), stop_loss_price
-                )
-            except Exception as e:
-                self._log_entry_dev_event(
-                    label="BASE_LOTS_CALC_FAILED",
-                    timestamp=timestamp,
-                    price=float(price_float),
-                    updated_tick=tick_dict,
-                    reason=f"{type(e).__name__}: {e}",
-                    every_n=1,
-                )
-                base_lots = 0
-                base_quantity = 0
-
-            # The current tick's canonical snapshot was already warmed,
-            # readiness-validated, and atomically fed before entry scanning.
-            # Do not rebuild or feed it here; doing so would couple readiness to
-            # raw entry candidates and could duplicate history samples.
-
-            self.epe_entry_call_count += 1
-            decision = self._evaluate_authoritative_entry_permission(
-                timestamp=timestamp,
-                current_price=float(price_float),
-                base_lots=int(base_lots),
-            )
             if not bool(decision.allowed):
                 self._pending_decision = None
                 self._pending_entry_analysis_event = None
@@ -6362,7 +6642,7 @@ class ModularIntradayStrategy:
                 price=float(price_float),
                 updated_tick=updated_tick,
                 decision=self._pending_decision,
-                tool_snapshot=locals().get("tool_snapshot"),
+                tool_snapshot=tool_snapshot,
             )
 
             decision_telemetry = dict(self._pending_decision.telemetry or {})
@@ -6459,6 +6739,7 @@ class ModularIntradayStrategy:
         self._pending_entry_analysis_event = None
         self._pending_position_management_context = {}
         self._active_position_management = {}
+        self._previous_completed_parent_targets = None
         self._early_management_price_history.clear()
         self._cts_h_replay_state = {}
         self.position_entry_decision_id = None
@@ -6466,6 +6747,7 @@ class ModularIntradayStrategy:
             self.entry_permission_engine.on_session_start()
         self.entry_telemetry_session_high = None
         self.entry_telemetry_recent_prices.clear()
+        self._preentry_market_window.reset()
         for history_values in self._entry_tool_history.values():
             history_values.clear()
         self._last_canonical_entry_feature_snapshot = None

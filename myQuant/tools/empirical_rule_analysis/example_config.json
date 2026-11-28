@@ -1,0 +1,30 @@
+{
+  "results_folder": "C:/Users/user/Desktop/BotResults/results/Forward Test/data/Analysis/NewParent1030Ema040075",
+  "output_dir": "C:/Users/user/Desktop/BotResults/results/Forward Test/data/Analysis/NewParent1030Ema040075/empirical_rule_analysis",
+  "expected_entry_rule_ids": [
+    "ENTRY_PARENT_MDL10_30_SH35_110_EMA040_075"
+  ],
+  "expected_config_hashes": [],
+  "expected_entry_rules_hashes": [],
+  "expected_avoid_rules_hashes": [],
+  "projected_cohort": {},
+  "parent_bounds": {
+    "momentum_delta_last3": [10, 30],
+    "adverse_points_session_high": [35, 110],
+    "entry_ema_gap_signed": [0.4, 0.75]
+  },
+  "accepted_rule_csv": "config/empirical_entry_rules/Entry/EntryRulesAv203RatCT.csv",
+  "min_final_pnl": 50000,
+  "min_sample": 20,
+  "allow_time": false,
+  "candidate_grids": {
+    "entry_ema_gap_signed": [-1.0, -0.5, -0.25, -0.1, 0.0, 0.1, 0.25, 0.5, 0.75, 1.0],
+    "entry_atr": [0.0, 0.2, 0.3, 0.4, 0.6, 0.8, 1.0],
+    "green_ticks": [0, 3, 5, 8, 10, 15, 20],
+    "adverse_recent_velocity": [-150, -100, -70, -40, -20, 0, 20, 50]
+  },
+  "prior_results_folder": null,
+  "cache_dir": "C:/Users/user/Desktop/BotResults/results/Forward Test/data/Analysis/.empirical_rule_cache",
+  "top_candidates": 5,
+  "workers": 4
+}

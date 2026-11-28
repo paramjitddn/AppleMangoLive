@@ -52,6 +52,13 @@ def shared_session_required() -> bool:
         "on",
     }
 
+
+def _rest_access_token(value: str) -> str:
+    token = str(value or '').strip()
+    while token.lower().startswith('bearer '):
+        token = token[7:].strip()
+    return token
+
 class SmartAPISessionManager:
     def __init__(self, api_key: str, client_code: str, pin: str, totp_secret: str):
         self.api_key = api_key
@@ -85,7 +92,7 @@ class SmartAPISessionManager:
             jwt_token = res["data"]["jwtToken"]
             feed_token = res["data"].get("feedToken") or smartapi.getfeedToken()
             refresh_token = res["data"].get("refreshToken")
-            profile = smartapi.getProfile(self.client_code)["data"]
+            profile = smartapi.getProfile(refresh_token)["data"]
             self.session_info = {
                 "jwt_token": jwt_token,
                 "feed_token": feed_token,
@@ -163,11 +170,13 @@ class SmartAPISessionManager:
 
     def is_session_valid(self) -> bool:
         """
-        Simple Wind-style token validation with API test.
-        Returns True if cached token is still valid (within 20-hour window).
+        Validate a cached token against the broker profile and account identity.
         """
         if not self.session_info or not self.session_info.get("jwt_token"):
             logging.debug("No cached JWT token found in session_info")
+            return False
+        token = _rest_access_token(self.session_info['jwt_token'])
+        if not token:
             return False
 
         if self.session_info.get("schema") == SHARED_SESSION_SCHEMA:
@@ -176,14 +185,23 @@ class SmartAPISessionManager:
         try:
             import requests
             test_url = "https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getProfile"
-            headers = {"Authorization": f"Bearer {self.session_info['jwt_token']}"}
+            client = SmartConnect(api_key=self.api_key)
+            headers = client.requestHeaders()
+            headers['Authorization'] = f'Bearer {token}'
             logging.debug("Testing cached token validity with API call...")
-            response = requests.get(test_url, headers=headers)
-            is_valid = response.status_code == 200
+            response = requests.get(test_url, headers=headers, timeout=10, allow_redirects=False)
+            payload = response.json()
+            data = payload.get('data') if isinstance(payload, dict) else None
+            is_valid = (
+                response.status_code == 200 and isinstance(payload, dict)
+                and payload.get('status') is True and payload.get('errorcode') in (None, '')
+                and isinstance(data, dict)
+                and str(data.get('clientcode', '')).upper() == self.client_code.upper()
+            )
             if is_valid:
                 logging.debug("✅ Cached token is VALID (API test passed)")
             else:
-                logging.debug(f"❌ Cached token INVALID (API returned status {response.status_code})")
+                logging.debug(f"Cached token failed broker profile validation (HTTP {response.status_code})")
             return is_valid
         except Exception:
             logging.debug("❌ Token validation failed (exception during API test)")
@@ -214,9 +232,10 @@ class SmartAPISessionManager:
         if cached_session:
             logging.info(f"✅ Cached session token is VALID. Reusing to avoid rate limits (client: {cached_session.get('client_code')})")
             smartapi = SmartConnect(api_key=self.api_key)
+            access_token = _rest_access_token(cached_session['jwt_token'])
             if hasattr(smartapi, "setAccessToken"):
-                smartapi.setAccessToken(cached_session["jwt_token"])
-            smartapi._authtoken = cached_session["jwt_token"]
+                smartapi.setAccessToken(access_token)
+            smartapi._authtoken = access_token
             if cached_session.get("refresh_token") and hasattr(
                 smartapi, "setRefreshToken"
             ):

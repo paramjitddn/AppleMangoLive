@@ -1,0 +1,241 @@
+{
+  "raw_files_seen": 126,
+  "raw_valid_files_processed": 100,
+  "raw_invalid_files": 26,
+  "raw_valid_by_option_type": {
+    "CALL": 46,
+    "PUT": 44,
+    "": 10
+  },
+  "positions_total": 11884,
+  "positions_matched_to_raw_file": 11752,
+  "positions_excursion_complete": 11720,
+  "positions_excursion_incomplete": 164,
+  "complete_winners": 6183,
+  "complete_losers": 5480,
+  "complete_cts1h": 1695,
+  "position_match_counts": {
+    "token_date_span": 11417,
+    "date_only_date_span": 335,
+    "ambiguous_raw_file_for_date_span": 132
+  },
+  "excursion_status_counts": {
+    "token_date_span": 11386,
+    "date_only_date_span": 334,
+    "ambiguous_raw_file_for_date_span": 132,
+    "raw_tick_gap_too_large": 32
+  },
+  "warnings": [],
+  "position_time_normalization": {
+    "position_time_rows": 11884,
+    "entry_time_parseable": 11884,
+    "exit_time_parseable": 11884,
+    "exit_before_entry_initial": 0,
+    "exit_time_missing_initial": 0,
+    "auto_repair_enabled": true,
+    "repair_mode": "entry_plus_duration",
+    "duration_column_used": "",
+    "rows_repaired": 0,
+    "exit_before_entry_after": 0,
+    "exit_time_missing_after": 0
+  },
+  "normalized_extension_fields": {
+    "enabled": true,
+    "basis": "past_only_prior_position_rows_within_session",
+    "session_column": "source_file",
+    "window": 50,
+    "min_periods": 20,
+    "base_fields": [
+      "entry_ema_gap",
+      "entry_ema_gap_abs",
+      "entry_atr",
+      "entry_momentum_quality"
+    ],
+    "fields_written": [
+      "entry_atr_extension_state",
+      "entry_atr_trail50_bucket",
+      "entry_atr_trail50_pctile",
+      "entry_atr_trail50_z",
+      "entry_ema_gap_abs_extension_state",
+      "entry_ema_gap_abs_trail50_bucket",
+      "entry_ema_gap_abs_trail50_pctile",
+      "entry_ema_gap_abs_trail50_z",
+      "entry_ema_gap_extension_state",
+      "entry_ema_gap_trail50_bucket",
+      "entry_ema_gap_trail50_pctile",
+      "entry_ema_gap_trail50_z",
+      "entry_momentum_quality_extension_state",
+      "entry_momentum_quality_trail50_bucket",
+      "entry_momentum_quality_trail50_pctile",
+      "entry_momentum_quality_trail50_z"
+    ],
+    "fields_missing_from_input": [],
+    "note": "Percentile/z-score are based on prior Slice Explorer entry rows, not raw tick/bar indicator series."
+  },
+  "checkpoint_enrichment": {
+    "enabled": true,
+    "checkpoint_seconds": [
+      5,
+      10,
+      15,
+      20,
+      25,
+      30,
+      45,
+      60,
+      75
+    ],
+    "columns_written": 54,
+    "checkpoint_available_counts": {
+      "checkpoint_available_t5": 11685,
+      "checkpoint_available_t10": 11540,
+      "checkpoint_available_t15": 11372,
+      "checkpoint_available_t20": 11163,
+      "checkpoint_available_t25": 10939,
+      "checkpoint_available_t30": 10734,
+      "checkpoint_available_t45": 10092,
+      "checkpoint_available_t60": 9444,
+      "checkpoint_available_t75": 8883
+    },
+    "ema_gap_checkpoints_available": false,
+    "schema_presence": {
+      "all_checkpoint_columns_expected": 54,
+      "all_checkpoint_columns_present": 54,
+      "all_checkpoint_columns_missing": 0,
+      "missing_all_checkpoint_columns": [],
+      "readiness_columns_expected": 27,
+      "readiness_columns_present": 27,
+      "readiness_columns_missing": 0,
+      "missing_readiness_columns": []
+    },
+    "note": "Raw price logs support price/MAE/MFE-to-date checkpoints and optional armed-stop raw-path replay. EMA-gap checkpoints require separate indicator time-series input and are not reconstructed here."
+  },
+  "armed_stop_replay_enrichment": {
+    "enabled": true,
+    "checkpoint_seconds": [
+      5,
+      10,
+      15,
+      20,
+      25,
+      30,
+      45,
+      60,
+      75
+    ],
+    "stop_distances": [
+      0.5,
+      1.0
+    ],
+    "columns_expected": 72,
+    "columns_present": 72,
+    "missing_columns": [],
+    "hit_counts": {
+      "armed_stop_hit_t5_d05": 9702,
+      "armed_stop_hit_t5_d10": 8434,
+      "armed_stop_hit_t10_d05": 9476,
+      "armed_stop_hit_t10_d10": 8182,
+      "armed_stop_hit_t15_d05": 9266,
+      "armed_stop_hit_t15_d10": 7948,
+      "armed_stop_hit_t20_d05": 8996,
+      "armed_stop_hit_t20_d10": 7625,
+      "armed_stop_hit_t25_d05": 8738,
+      "armed_stop_hit_t25_d10": 7279,
+      "armed_stop_hit_t30_d05": 8411,
+      "armed_stop_hit_t30_d10": 6930,
+      "armed_stop_hit_t45_d05": 7467,
+      "armed_stop_hit_t45_d10": 5898,
+      "armed_stop_hit_t60_d05": 6270,
+      "armed_stop_hit_t60_d10": 4514,
+      "armed_stop_hit_t75_d05": 2339,
+      "armed_stop_hit_t75_d10": 1697
+    },
+    "execution_note": "If a checkpoint condition triggers, Phase D can arm a stop at current_points_tXX - distance and use the first later raw tick crossing as the simulated exit."
+  },
+  "afm_event_feature_enrichment": {
+    "enabled": true,
+    "target_use": "Adverse Failure Manager target = BSL OR CTS1-H with position_mae_points >= 7",
+    "adverse_thresholds": [
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      10.0,
+      12.0
+    ],
+    "favorable_thresholds": [
+      1.0,
+      1.5,
+      2.0,
+      3.0,
+      4.0,
+      5.0
+    ],
+    "recovery_thresholds": [
+      3.0,
+      4.0,
+      5.0,
+      7.0
+    ],
+    "velocity_windows": [
+      [
+        0,
+        10
+      ],
+      [
+        0,
+        15
+      ],
+      [
+        10,
+        20
+      ],
+      [
+        15,
+        30
+      ]
+    ],
+    "max_velocity_windows": [
+      5,
+      10
+    ],
+    "giveback_triggers": [
+      [
+        1.5,
+        1.0
+      ],
+      [
+        2.0,
+        1.5
+      ],
+      [
+        3.0,
+        2.0
+      ]
+    ],
+    "columns_expected": 92,
+    "columns_present": 92,
+    "missing_columns": [],
+    "boolean_true_counts": {
+      "recovered_to_breakeven_after_mae_ge_3": 1305,
+      "recovered_to_tp1_after_mae_ge_3": 586,
+      "recovered_to_breakeven_after_mae_ge_4": 627,
+      "recovered_to_tp1_after_mae_ge_4": 269,
+      "recovered_to_breakeven_after_mae_ge_5": 303,
+      "recovered_to_tp1_after_mae_ge_5": 136,
+      "recovered_to_breakeven_after_mae_ge_7": 71,
+      "recovered_to_tp1_after_mae_ge_7": 36,
+      "had_mfe_ge_1_before_mae_ge_3": 1777,
+      "had_mfe_ge_1_5_before_mae_ge_3": 1273,
+      "had_mfe_ge_2_before_mae_ge_4": 694,
+      "had_mfe_ge_3_before_mae_ge_5": 107,
+      "had_mfe_ge_2_before_mae_ge_7": 145,
+      "mfe_peak_before_mae_ge_4": 2982,
+      "mfe_peak_before_mae_ge_7": 1164
+    },
+    "note": "Phase E AFM features are raw option-price path events. They do not reconstruct EMA/ATR/momentum-at-event without a separate timestamped indicator series."
+  }
+}

@@ -26,6 +26,7 @@ from myQuant.utils.contract_snapshot import (
     assert_contract_snapshot_fresh,
     contract_snapshot_errors,
 )
+from myQuant.utils.trading_scope import trading_scope_errors
 
 # Import Angel One compatibility validation
 try:
@@ -227,6 +228,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     errors = _validate_run_profile(cfg)
+    errors.extend(trading_scope_errors(cfg))
     required_sections = [
         'strategy',
         'risk',
@@ -267,6 +269,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "min_consecutive_healthy_ticks_before_entry",
                 "max_price_staleness_sec_entry",
                 "max_price_staleness_sec_monitor",
+                "live_bid_max_age_sec",
                 "max_clock_delta_sec",
                 "max_price_jump_fraction",
                 "max_contract_snapshot_age_sec",
@@ -299,6 +302,9 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     monitor_staleness = float(
                         feed_health["max_price_staleness_sec_monitor"]
                     )
+                    if isinstance(feed_health["live_bid_max_age_sec"], bool):
+                        raise TypeError
+                    live_bid_age = float(feed_health["live_bid_max_age_sec"])
                     clock_delta = float(
                         feed_health["max_clock_delta_sec"]
                     )
@@ -333,6 +339,7 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     numeric_values = (
                         entry_staleness,
                         monitor_staleness,
+                        live_bid_age,
                         clock_delta,
                         price_jump,
                         contract_snapshot_age,
@@ -362,6 +369,8 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                         errors.append(
                             "feed-health monitor staleness must be greater than entry staleness"
                         )
+                    if live_bid_age <= 0.0:
+                        errors.append("feed_health.live_bid_max_age_sec must be > 0")
                     if clock_delta <= 0.0:
                         errors.append(
                             "feed_health.max_clock_delta_sec must be > 0"
@@ -457,20 +466,36 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         errors.append("Invalid capital.dummy_capital")
 
     try:
-        risk_per_trade_percent = float(
-            cfg["risk"]["risk_per_trade_percent"]
-        )
-        if (
-            risk_per_trade_percent <= 0.0
-            or risk_per_trade_percent > 100.0
-        ):
+        per_trade_percent = cfg["risk"]["risk_per_trade_percent"]
+        if isinstance(per_trade_percent, bool) or not 0.0 <= float(per_trade_percent) <= 100.0:
             errors.append(
-                "risk.risk_per_trade_percent must be greater than 0 "
-                "and no more than 100"
+                "risk.risk_per_trade_percent must be between 0 and 100 "
+                "(0 disables the per-trade sizing cap)"
             )
-    except Exception:
+    except (KeyError, TypeError, ValueError):
         errors.append("Invalid risk.risk_per_trade_percent")
 
+
+    try:
+        daily_percent = cfg['risk']['daily_loss_limit_percent']
+        if isinstance(daily_percent, bool) or not math.isfinite(float(daily_percent)) or not 0 < float(daily_percent) <= 100:
+            errors.append("risk.daily_loss_limit_percent must be greater than 0 and no more than 100")
+    except (KeyError, TypeError, ValueError):
+        errors.append("risk.daily_loss_limit_percent must be a finite positive percentage")
+
+    try:
+        live_charge = cfg['risk']['live_estimated_charge_per_executed_order']
+        if isinstance(live_charge, bool) or not math.isfinite(float(live_charge)) or float(live_charge) < 0:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        errors.append("risk.live_estimated_charge_per_executed_order must be a finite nonnegative amount")
+
+    from myQuant.live.bsl_protection import BslPolicy
+
+    try:
+        BslPolicy.from_risk(cfg['risk'])
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(f"Invalid risk BSL arming policy: {exc}")
 
     # Session Loss Limit validation
     if cfg.get('risk', {}).get('session_loss_limit_enabled'):

@@ -1,0 +1,153 @@
+Use this daily workflow.
+
+## 1. Start EC2
+
+Start instance `i-0063b5f53f3925bb5` from the AWS mobile app or console.
+
+Wait until it is **Running** and SSM becomes **Online**.
+
+No inbound-rule or “My IP” change is required.
+
+## 2. Open PowerShell window 1 — authenticate
+
+```powershell
+aws sts get-caller-identity --profile panther --region ap-south-1
+```
+
+If the command succeeds and shows:
+
+```text
+user/panther-operator
+```
+
+continue.
+
+If the session has expired:
+
+```powershell
+aws logout --profile panther
+aws login --remote --profile panther --region ap-south-1
+```
+
+Complete the browser login as `panther-operator`, paste the authorization code into PowerShell, then verify again:
+
+```powershell
+aws sts get-caller-identity --profile panther --region ap-south-1
+```
+
+## 3. Start the SSM tunnel
+
+In the same PowerShell window:
+
+```powershell
+Set-Location "C:\Users\user\projects\Panther\myQuant"
+
+.\scripts\start_ssm_tunnel.ps1 -Profile panther
+```
+
+Keep this window open.
+
+Wait for:
+
+```text
+Port 8000 opened
+Waiting for connections...
+```
+
+## 4. Open PowerShell window 2 — verify the service
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/health"
+```
+
+Expected:
+
+```text
+status : ok
+```
+
+Check the current lifecycle:
+
+```powershell
+$s = Invoke-RestMethod "http://127.0.0.1:8000/status"
+
+$s | Format-List status,active_trade,pnl,cloud_run,artifacts
+```
+
+If `status` is `running`, do not start another run.
+
+## 5. Open PowerShell window 3 — start the GUI
+
+```powershell
+Set-Location "C:\Users\user\projects\Panther"
+
+py -m myQuant.gui.noCamel1
+```
+
+On the **Paper Test** tab:
+
+1. Disable file simulation.
+2. Disable serial simulation.
+3. Click **Update Paper Scrip Master**.
+4. Wait for the refresh to complete.
+5. Enter the symbol filter.
+6. Click **Load**.
+7. Click the exact contract in the results list.
+8. Confirm the correct symbol and token are populated.
+9. Click **START CLOUD PAPER**.
+10. Confirm the prompt.
+
+Start before the effective **15:10 IST** cutoff. Starting after that time will cause an immediate, zero-trade finalization.
+
+## 6. Confirm the run
+
+In PowerShell window 2:
+
+```powershell
+$s = Invoke-RestMethod "http://127.0.0.1:8000/status"
+
+[pscustomobject]@{
+    Status        = $s.status
+    RunProfile    = $s.params.run_profile
+    ExecutionKind = $s.params.execution.kind
+    ActiveTrade   = $s.active_trade
+    PnL           = $s.pnl
+}
+```
+
+Expected:
+
+```text
+Status        : running
+RunProfile    : STREAM_PAPER
+ExecutionKind : PAPER
+```
+
+## 7. At the end of the day
+
+The bot stops trading around **15:10 IST**. EventBridge stops EC2 at **15:30 IST**.
+
+Before closing the GUI, verify:
+
+```powershell
+$s = Invoke-RestMethod "http://127.0.0.1:8000/status"
+
+$s.cloud_run | Format-List status,finalization_complete,artifact_count,pending_artifact_count,transfer_complete
+```
+
+Expected:
+
+```text
+status                  : stopped
+finalization_complete   : True
+pending_artifact_count  : 0
+transfer_complete       : True
+```
+
+Reports are saved locally under:
+
+```text
+C:\Users\user\Desktop\BotResults\Cloud Paper
+```
+
+Then close the GUI and press `Ctrl+C` in the SSM tunnel window.

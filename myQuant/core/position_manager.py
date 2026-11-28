@@ -15,8 +15,9 @@ from datetime import datetime, time, timedelta, timezone
 import json
 import math
 import os
-from typing import Dict, List, Mapping, Optional, Tuple, Any, cast, Union
-from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Mapping, Optional, Tuple, Any, TypeVar, cast, Union
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from enum import Enum
 import logging
 import uuid
@@ -36,12 +37,38 @@ class PantherJSONEncoder(json.JSONEncoder):
         return super().default(obj)
 from myQuant.utils.config_helper import ConfigAccessor, calculate_config_hash
 from myQuant.utils.clock import trading_date
+from myQuant.core.daily_risk import DailyRisk
 from myQuant.utils.time_utils import apply_buffer_to_time
+from myQuant.live.bsl_protection import tp1_stop_level
+from myQuant.live.execution_contract import Fill, FundsObservation, OrderObservation, OrderRequest, OrderStatus, Side, identifier
+from myQuant.live.execution_updates import ExecutionReconciliationRequired
 
 logger = logging.getLogger(__name__)
 
-CHECKPOINT_SCHEMA_VERSION = 3
+CHECKPOINT_SCHEMA_VERSION = 4
 CHECKPOINT_ENABLED_RUN_PROFILES = frozenset({"STREAM_LIVE", "STREAM_PAPER"})
+PAPER_CHARGE_KEYS = (
+    'commission_percent', 'commission_per_trade', 'stt_percent',
+    'exchange_charges_percent', 'gst_percent',
+)
+_Money = TypeVar('_Money', float, Decimal)
+
+
+def paper_order_costs(
+    turnover: _Money, rates: Mapping[str, _Money], *, is_buy: bool,
+) -> Dict[str, _Money]:
+    commission = max(rates['commission_per_trade'], turnover * (rates['commission_percent'] / 100))
+    stt = turnover * (rates['stt_percent'] / 100) if not is_buy else turnover * 0
+    exchange_charges = turnover * (rates['exchange_charges_percent'] / 100)
+    gst = (commission + exchange_charges) * (rates['gst_percent'] / 100)
+    return {
+        'commission': commission,
+        'stt': stt,
+        'exchange_charges': exchange_charges,
+        'gst': gst,
+        'total_costs': commission + stt + exchange_charges + gst,
+        'turnover': turnover,
+    }
 
 
 @dataclass(frozen=True)
@@ -58,7 +85,7 @@ def compute_number_of_lots(
     stop_loss_price: float,
     lot_size_override: Optional[int] = None,
 ) -> int:
-    """Return the lower of risk-limited and margin-affordable lots."""
+    """Return affordable lots, applying a per-trade risk cap when configured."""
     try:
         sizing_capital = float(sizing_capital)
         entry_price = float(entry_price)
@@ -96,14 +123,15 @@ def compute_number_of_lots(
         risk_per_trade_percent = float(
             cfg_accessor.get_risk_param("risk_per_trade_percent")
         )
+        margin_limited_lots = int(sizing_capital // margin_per_lot)
+        if risk_per_trade_percent == 0.0:
+            return margin_limited_lots
+
         risk_budget = (
             sizing_capital * risk_per_trade_percent / 100.0
         )
         risk_per_lot = units_per_lot * stop_distance
         risk_limited_lots = int(risk_budget // risk_per_lot)
-        margin_limited_lots = int(
-            sizing_capital // margin_per_lot
-        )
         return max(0, min(risk_limited_lots, margin_limited_lots))
     except Exception:
         logger.exception("compute_number_of_lots failed")
@@ -183,6 +211,12 @@ class Position:
 
     exit_transactions: List[Dict] = field(default_factory=list)
     pending_calendar_exit: Optional[str] = None
+    # Confirmed execution projection: exact cost basis/gross result are known;
+    # net P&L and cash settlement are explicitly deferred, never assumed free.
+    execution_managed: bool = False
+    confirmed_average_price: Optional[Decimal] = None
+    confirmed_realized_gross_pnl: Optional[Decimal] = None
+    accounting_pending: bool = False
 
     def update_unrealized_pnl(self, current_price: float):
         if self.current_quantity > 0:
@@ -191,6 +225,8 @@ class Position:
             self.unrealized_pnl = 0.0
 
     def get_total_pnl(self, current_price: float) -> float:
+        if self.accounting_pending:
+            raise RuntimeError("Confirmed execution cash/charge settlement is pending")
         self.update_unrealized_pnl(current_price)
         return self.realized_pnl + self.unrealized_pnl
 
@@ -239,6 +275,13 @@ class Trade:
             self.lots_traded = self.quantity // self.lot_size
         else:
             self.lots_traded = self.quantity
+
+@dataclass(frozen=True)
+class PositionOrderBinding:
+    request: OrderRequest
+    position_id: str
+    entry_decision_id: str
+
 
 class PositionManager:
     def _extract_safe_int(self, value: Any, param_name: str) -> int:
@@ -309,12 +352,16 @@ class PositionManager:
         capital_provider: Any,
         strategy_callback=None,
         shadow_mode: bool = False,
+        paper_funds: Optional[Callable[[], FundsObservation]] = None,
         **kwargs,
     ):
         # Existing initialization...
         self.config = frozen_cfg
         self.config_accessor = ConfigAccessor(frozen_cfg)
         self.capital_provider = capital_provider
+        if paper_funds is not None and frozen_cfg['run_profile'] != 'FILE_PAPER':
+            raise ValueError("Provider paper accounting requires FILE_PAPER")
+        self._paper_funds = paper_funds
         self.config_hash = calculate_config_hash(frozen_cfg)
         self.strategy_callback = strategy_callback
         self.shadow_mode = shadow_mode
@@ -348,11 +395,6 @@ class PositionManager:
             self.use_trailing_stop = self.config_accessor.get_risk_param('use_trail_stop')
             self.trailing_activation_points = self.config_accessor.get_risk_param('trail_activation_points')
             self.trailing_distance_points = self.config_accessor.get_risk_param('trail_distance_points')
-            self.commission_percent = self.config_accessor.get_risk_param('commission_percent')
-            self.commission_per_trade = self.config_accessor.get_risk_param('commission_per_trade')
-            self.stt_percent = self.config_accessor.get_risk_param('stt_percent')
-            self.exchange_charges_percent = self.config_accessor.get_risk_param('exchange_charges_percent')
-            self.gst_percent = self.config_accessor.get_risk_param('gst_percent')
             
             # --- NEW: ASL Ratchet Configuration ---
             self.asl_ratchet_enabled = self.config_accessor.get_risk_param('asl_ratchet_enabled', False)
@@ -444,8 +486,18 @@ class PositionManager:
             raise
 
         self.positions: Dict[str, Position] = {}
+        self._execution_bindings: Dict[str, PositionOrderBinding] = {}
+        self._confirmed_fills: Dict[Tuple[str, str], Fill] = {}
+        # Identity/history index, not another active book. positions contains
+        # the same records only while quantity is positive. Retain closed
+        # identity so late fills cannot silently attach to a newer trade.
+        self._confirmed_positions: Dict[str, Position] = {}
+        self._confirmed_account_id: Optional[str] = None
         self.completed_trades: List[Trade] = []
         self.daily_pnl = 0.0
+        self.daily_risk = DailyRisk(frozen_cfg['risk']['daily_loss_limit_percent'])
+        self.daily_risk_status = self.daily_risk.snapshot()
+        self.risk_recovery_blocked = False
         self.session_config = frozen_cfg['session']
         self.tick_count = 0 # Add tick counter for interval checks
         self.recovery_outcome = RecoveryOutcome()
@@ -498,6 +550,7 @@ class PositionManager:
                 'run_profile': self.config["run_profile"],
                 'config_hash': self.config_hash,
                 'pnl': self.daily_pnl,
+                'daily_risk': getattr(self, 'daily_risk', None).state if getattr(self, 'daily_risk', None) else None,
                 'reserved_capital': self.reserved_capital,
                 'positions': positions_dump,
                 'timestamp': self._ensure_timezone(checkpoint_time).isoformat(),
@@ -647,6 +700,7 @@ class PositionManager:
                 'run_profile': self.config["run_profile"],
                 'config_hash': self.config_hash,
                 'pnl': self.daily_pnl,
+                'daily_risk': getattr(self, 'daily_risk', None).state if getattr(self, 'daily_risk', None) else None,
                 'reserved_capital': self.reserved_capital,
                 'completed_trades': [
                     {
@@ -688,6 +742,9 @@ class PositionManager:
         now = self._require_aware(now, "recovery_now")
         self._log_checkpoint_path()
         self.recovery_outcome = self._load_checkpoint(now)
+        self.risk_recovery_blocked = bool(
+            self.recovery_outcome.needs_operator and not self.recovery_outcome.recovered_position_ids
+        )
         return self.recovery_outcome
 
     def _load_checkpoint(self, now: datetime) -> RecoveryOutcome:
@@ -796,6 +853,11 @@ class PositionManager:
                 )
                 restored_trades.append(Trade(**restored_trade))
 
+            if len(restored_positions) > 1:
+                raise ValueError("Checkpoint violates the single-open-position rule")
+            if hasattr(self, 'daily_risk'):
+                self.daily_risk.restore(state.get('daily_risk'), trading_date(now))
+                self.daily_risk_status = self.daily_risk.snapshot()
             self.reserved_capital = float(state['reserved_capital'])
             self.positions = restored_positions
             self.completed_trades = restored_trades
@@ -890,11 +952,243 @@ class PositionManager:
 
     def _sizing_capital(self) -> float:
         """Return capital currently available to size a new position."""
+        if self._paper_funds is not None:
+            return float(self._paper_funds().available)
         return max(0.0, self._capital_basis() - self.reserved_capital)
+
+    @property
+    def confirmed_accounting_pending(self) -> bool:
+        return any(position.accounting_pending for position in self._confirmed_positions.values())
+
+    @property
+    def confirmed_executions(self) -> Tuple[Fill, ...]:
+        """Immutable execution facts for the separate cash/charges integration."""
+        return tuple(self._confirmed_fills.values())
+
+    @property
+    def confirmed_realized_gross_pnl(self) -> Decimal:
+        return sum((p.confirmed_realized_gross_pnl for p in self._confirmed_positions.values()), Decimal(0))
+
+    def confirmed_realized_gross_pnl_on(self, at: datetime) -> Decimal:
+        day = trading_date(at)
+        return sum(
+            (transaction['gross_pnl']
+             for position in self._confirmed_positions.values()
+             for transaction in position.exit_transactions
+             if trading_date(transaction['timestamp']) == day),
+            Decimal(0),
+        )
+
+    def _require_settled_financials(self) -> None:
+        if self.confirmed_accounting_pending:
+            raise RuntimeError("Confirmed execution cash/charge settlement is pending; net reports unavailable")
+
+    def bind_execution_order(
+        self, order: OrderObservation, *, position_id: str, entry_decision_id: Optional[str] = None,
+    ) -> None:
+        """Bind identity before consuming fills; this is NOT entry permission.
+
+        The resolver/provider owns authorization, risk and the pending slot.
+        This method creates no holding and changes no cash or charges. Entry
+        authorization belongs to current metrics, not a remembered quote.
+        """
+        if not isinstance(order, OrderObservation):
+            raise ValueError("Expected a provider order observation")
+        identifier(position_id, "position_id")
+        if order.status == OrderStatus.REJECTED or (not order.working and not order.filled_quantity):
+            raise ValueError("An unexecuted terminal order has no position execution to bind")
+        if ((self.completed_trades and not self._execution_bindings)
+                or any(not p.execution_managed for p in self.positions.values())):
+            raise ValueError("Do not mix legacy and confirmed execution ownership in one manager")
+        parents = [binding for binding in self._execution_bindings.values()
+                   if binding.position_id == position_id and binding.request.side == Side.BUY]
+        if parents:
+            parent = parents[0]
+            if (order.request.account_id != parent.request.account_id
+                    or order.request.contract != parent.request.contract
+                    or (entry_decision_id is not None and entry_decision_id != parent.entry_decision_id)):
+                raise ExecutionReconciliationRequired("Order contradicts its position identity")
+            entry_decision_id = parent.entry_decision_id
+        elif order.request.side == Side.SELL:
+            raise ExecutionReconciliationRequired("Exit has no bound entry position")
+        identifier(entry_decision_id, "entry_decision_id")
+        if self._confirmed_account_id is not None and order.request.account_id != self._confirmed_account_id:
+            raise ExecutionReconciliationRequired("Execution account changed")
+        binding = PositionOrderBinding(order.request, position_id, entry_decision_id)
+        previous = self._execution_bindings.get(order.order_id)
+        if previous is not None and previous != binding:
+            raise ExecutionReconciliationRequired("Order identity was rebound to different facts")
+        self._execution_bindings[order.order_id] = binding
+        self._confirmed_account_id = order.request.account_id
+
+    def apply_confirmed_execution(
+        self, order: OrderObservation, execution: Fill, *,
+        paper_charge: Optional[Decimal] = None, stop_distance: Optional[float] = None,
+        early_failure_context: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Project one confirmed Fill into existing position records, once.
+
+        No request/ack/tick creates exposure. Do not rerun entry price or metric
+        qualification against an executed fact. An authorized exit remains an
+        exit when its execution price is adverse; never wait for a better price
+        here. Repricing/cancel mechanics belong to the request resolver.
+
+        The FILE_PAPER route supplies the charge already posted by
+        the provider. The manager projects it into net reporting and risk.
+        Other callers can still project gross facts with settlement pending.
+        Caller must serialize this with the engine's other position updates.
+        """
+        if not isinstance(order, OrderObservation) or not isinstance(execution, Fill):
+            raise ValueError("Expected an order observation and confirmed Fill")
+        binding = self._execution_bindings.get(execution.order_id)
+        if (binding is None or order.order_id != execution.order_id or order.request != binding.request
+                or execution.account_id != binding.request.account_id
+                or execution.contract != binding.request.contract or execution.side != binding.request.side):
+            raise ExecutionReconciliationRequired("Execution does not match its bound order/position")
+        key = (execution.order_id, execution.fill_id)
+        previous = self._confirmed_fills.get(key)
+        if previous is not None:
+            if previous != execution:
+                raise ExecutionReconciliationRequired("Execution identity reused with changed facts")
+            return False
+        posted_quantity = sum(fill.quantity for fill in self._confirmed_fills.values()
+                              if fill.order_id == execution.order_id)
+        earliest = binding.request.created_at
+        if self.config["run_profile"] == "STREAM_LIVE":
+            # Angel One reports filltime at whole-second resolution.
+            earliest = earliest.replace(microsecond=0)
+        if (execution.executed_at < earliest or order.observed_at < execution.executed_at
+                or order.status == OrderStatus.REJECTED
+                or posted_quantity + execution.quantity > order.filled_quantity):
+            raise ExecutionReconciliationRequired("Order does not confirm this execution quantity/time")
+        position_id = binding.position_id
+        if any(pid != position_id for pid in self.positions):
+            raise ExecutionReconciliationRequired("A different position already occupies the single slot")
+        if any(fill.side != execution.side and fill.executed_at > execution.executed_at
+               and self._execution_bindings[fill.order_id].position_id == position_id
+               for fill in self._confirmed_fills.values()):
+            raise ExecutionReconciliationRequired("Delayed execution would rewind realized cost basis")
+        position = self._confirmed_positions.get(position_id)
+        settled_paper = self._paper_funds is not None
+        if settled_paper:
+            if not isinstance(paper_charge, Decimal) or not paper_charge.is_finite() or paper_charge < 0:
+                raise ExecutionReconciliationRequired("Paper fill requires a confirmed nonnegative charge")
+            if execution.side == Side.BUY and position is not None and position.exit_transactions:
+                raise ExecutionReconciliationRequired("Paper entry remainder must be cancelled before selling")
+        elif paper_charge is not None:
+            raise ExecutionReconciliationRequired("No paper settlement source is bound")
+        trade = None
+        if execution.side == Side.BUY:
+            prior_quantity = 0 if position is None else position.current_quantity
+            prior_notional = Decimal(0) if position is None else position.confirmed_average_price * prior_quantity
+            quantity = prior_quantity + execution.quantity
+            average = (prior_notional + execution.price * execution.quantity) / quantity
+            if position is None:
+                # Only the settled paper route supplies protection context.
+                position = Position(
+                    position_id=position_id, symbol=execution.contract.symbol,
+                    entry_time=execution.executed_at, entry_price=float(average),
+                    initial_quantity=execution.quantity, current_quantity=quantity,
+                    lot_size=execution.contract.lot_size, tick_size=float(execution.contract.tick_size),
+                    entry_decision_id=binding.entry_decision_id,
+                    execution_managed=True, confirmed_average_price=average, accounting_pending=not settled_paper,
+                    confirmed_realized_gross_pnl=Decimal(0),
+                    highest_price=float(execution.price),
+                    **(self._entry_protection(float(average), None if stop_distance is None
+                                              else float(average) - stop_distance) if settled_paper
+                       else {"base_sl_enabled": False}),
+                )
+                if settled_paper:
+                    position.entry_cost_total = position.total_commission = float(paper_charge)
+                    position.early_failure_context = dict(early_failure_context or {})
+                    if position.cascading_cts_enabled:
+                        self._arm_cts_leg(position, 0, execution.executed_at)
+            else:
+                position = replace(position, entry_time=min(position.entry_time, execution.executed_at),
+                                   entry_price=float(average), confirmed_average_price=average,
+                                   initial_quantity=position.initial_quantity + execution.quantity,
+                                   current_quantity=quantity, highest_price=max(position.highest_price, float(execution.price)),
+                                   status=PositionStatus.PARTIALLY_CLOSED if position.exit_transactions else PositionStatus.OPEN)
+                if settled_paper:
+                    position.entry_cost_total += float(paper_charge)
+                    position.total_commission += float(paper_charge)
+                    # Keep CTS timing and trailing state. Rebase entry-relative levels
+                    # on the weighted confirmed price while the entry is still filling.
+                    position.stop_loss_price = None if stop_distance is None else float(average) - stop_distance
+                    position.tp_levels = [float(average) + points for points in self.tp_points]
+        else:
+            if position is None or execution.quantity > position.current_quantity:
+                raise ExecutionReconciliationRequired("Exit execution exceeds its confirmed long exposure")
+            quantity = position.current_quantity - execution.quantity
+            gross = (execution.price - position.confirmed_average_price) * execution.quantity
+            transaction = dict(timestamp=execution.executed_at, price=float(execution.price),
+                               quantity=execution.quantity, quantity_before_close=position.current_quantity,
+                               quantity_after_close=quantity, reason=binding.request.reason,
+                               gross_pnl=gross, pnl=None, accounting_pending=True,
+                               order_id=execution.order_id, execution_id=execution.fill_id)
+            position = replace(position, current_quantity=quantity,
+                               confirmed_realized_gross_pnl=position.confirmed_realized_gross_pnl + gross,
+                               status=PositionStatus.CLOSED if quantity == 0 else PositionStatus.PARTIALLY_CLOSED,
+                               exit_transactions=[*position.exit_transactions, transaction])
+            position.update_unrealized_pnl(float(execution.price))
+            if settled_paper:
+                unallocated = max(Decimal(0), Decimal(str(position.entry_cost_total))
+                                  - Decimal(str(position.entry_cost_allocated)))
+                entry_share = unallocated * execution.quantity / (quantity + execution.quantity) if quantity else unallocated
+                charges = entry_share + paper_charge
+                net = float(gross - charges)
+                position.realized_pnl += net
+                position.total_commission += float(paper_charge)
+                if quantity:
+                    position.entry_cost_allocated += float(entry_share)
+                else:
+                    position.entry_cost_allocated = position.entry_cost_total
+                transaction.update(pnl=net, accounting_pending=False,
+                                   entry_decision_id=position.entry_decision_id)
+                trade = Trade(
+                    trade_id=str(uuid.uuid4())[:8], position_id=position_id, symbol=position.symbol,
+                    entry_time=position.entry_time, exit_time=execution.executed_at,
+                    entry_price=position.entry_price, exit_price=float(execution.price),
+                    quantity=execution.quantity, gross_pnl=float(gross), commission=float(charges),
+                    net_pnl=net, exit_reason=binding.request.reason,
+                    duration_minutes=int((execution.executed_at - position.entry_time).total_seconds() / 60),
+                    lot_size=position.lot_size, entry_decision_id=position.entry_decision_id,
+                )
+        # Commit only after all identity/quantity/cost-basis checks passed.
+        self._confirmed_positions[position_id] = position
+        if position.current_quantity:
+            self.positions[position_id] = position
+        else:
+            self.positions.pop(position_id, None)
+        self._confirmed_fills[key] = execution
+        if trade is not None:
+            order_completed = posted_quantity + execution.quantity == binding.request.quantity
+            if order_completed and trade.exit_reason.startswith("Take Profit "):
+                tp_index = int(trade.exit_reason.removeprefix("Take Profit ")) - 1
+                self._commit_take_profit_state(position, tp_index, execution.executed_at,
+                                               execution.quantity, quantity + execution.quantity,
+                                               order.observed_at)
+            self.completed_trades.append(trade)
+            self.daily_pnl = self.daily_realized_pnl(execution.executed_at)
+            self.refresh_daily_risk(execution.executed_at, float(execution.price), trusted=True)
+            if self.strategy_callback:
+                self.strategy_callback({
+                    'position_id': position_id, 'entry_decision_id': trade.entry_decision_id,
+                    'exit_reason': trade.exit_reason, 'exit_price': trade.exit_price,
+                    'entry_price': trade.entry_price, 'quantity': trade.quantity,
+                    'quantity_before': trade.quantity + quantity, 'quantity_after': quantity,
+                    'remaining_qty': quantity, 'is_final_exit': quantity == 0,
+                    'is_partial_exit': quantity > 0, 'confirmed_execution': True,
+                    'exit_order_completed': order_completed,
+                    'entry_qty': position.initial_quantity,
+                    'pnl': trade.net_pnl, 'timestamp': trade.exit_time,
+                })
+        return True
 
     def daily_realized_pnl(self, at: datetime) -> float:
         """Derive realized P&L from the persisted ledger for one market date."""
         at = self._require_aware(at, "daily_pnl_at")
+        self._require_settled_financials()
         target_date = trading_date(at)
         return sum(
             float(trade.net_pnl)
@@ -916,6 +1210,8 @@ class PositionManager:
             for position in self.positions.values()
             if trading_date(position.entry_time) == target_date
         )
+        position_ids.update(p.position_id for p in self._confirmed_positions.values()
+                            if trading_date(p.entry_time) == target_date)
         return len(position_ids)
 
     def rollover_to_trading_date(self, now: datetime) -> None:
@@ -932,6 +1228,43 @@ class PositionManager:
                     position,
                     "SESSION_ROLLOVER_EXIT",
                 )
+
+    def refresh_daily_risk(self, at: datetime, price: Optional[float] = None,
+                           trusted: bool = False) -> Dict[str, Any]:
+        if self.confirmed_accounting_pending:
+            self.daily_risk_status = {"initialized": False, "paused": True,
+                                      "reason": "Confirmed execution cash/charge settlement is pending"}
+            return self.daily_risk_status
+        if self.risk_recovery_blocked:
+            self.daily_risk_status = {"initialized": False, "paused": True,
+                                      "reason": "Checkpoint ownership unresolved"}
+            return self.daily_risk_status
+        at = self._require_aware(at, "daily risk observation")
+        changed = self.daily_risk.start(trading_date(at), self._capital_basis())
+        if self.positions and trusted and price is not None:
+            for position in self.positions.values():
+                position.update_unrealized_pnl(price)
+        realized = self.daily_realized_pnl(at)
+        open_pnl = sum(min(p.unrealized_pnl, 0.0) for p in self.positions.values())
+        if self._paper_funds is not None:
+            open_pnl -= sum(max(0.0, p.entry_cost_total - p.entry_cost_allocated)
+                            for p in self.positions.values())
+        changed = self.daily_risk.assess(realized, open_pnl, not self.positions or trusted) or changed
+        self.daily_risk_status = self.daily_risk.snapshot()
+        if changed:
+            logger.warning("[DAILY RISK] %s", self.daily_risk_status)
+            self._save_checkpoint(at)
+        return self.daily_risk_status
+
+    def authorize_daily_allowance(self, amount: float, request_id: str,
+                                  day: str, at: datetime) -> None:
+        at = self._require_aware(at, "daily allowance authorization")
+        if self.risk_recovery_blocked or trading_date(at).isoformat() != day:
+            raise ValueError("Resolve recovery and confirm the current trading date first")
+        if self.daily_risk.extend(amount, request_id, day, at):
+            self.daily_risk_status = self.daily_risk.snapshot()
+            self._save_checkpoint(at)
+            logger.warning("[DAILY ALLOWANCE AUTHORIZED] %s", self.daily_risk_status)
 
     def _apply_lot_caps(
         self,
@@ -1044,58 +1377,50 @@ class PositionManager:
             return 0, 0, 0
 
     def calculate_total_costs(self, price: float, quantity: int, is_buy: bool = True) -> Dict[str, float]:
-        turnover = price * quantity
-        commission = max(self.commission_per_trade, turnover * (self.commission_percent / 100))
-        stt = turnover * (self.stt_percent / 100) if not is_buy else 0.0
-        exchange_charges = turnover * (self.exchange_charges_percent / 100)
-        taxable_amount = commission + exchange_charges
-        gst = taxable_amount * (self.gst_percent / 100)
-        total_costs = commission + stt + exchange_charges + gst
-        return {
-            'commission': commission,
-            'stt': stt,
-            'exchange_charges': exchange_charges,
-            'gst': gst,
-            'total_costs': total_costs,
-            'turnover': turnover
-        }
+        if self.config['run_profile'] == 'STREAM_LIVE':
+            raise RuntimeError('Live charges must come from broker observations')
+        return paper_order_costs(price * quantity, self.config['risk'], is_buy=is_buy)
 
     # TP2 recovery state tracker removed.
     # PositionManager remains the only owner of lot-to-quantity conversion.
 
-    def open_position(self, symbol: str, entry_price: float, timestamp: datetime,
-                      checkpoint_time: datetime,
-                      order_type: OrderType = OrderType.MARKET,
-                      base_sl_points_override: Optional[float] = None,
-                      lots_override: Optional[int] = None,
-                      entry_decision_id: Optional[str] = None,
-                      early_failure_context: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """
-        Open a new long position.
-        
-        Args:
-            symbol: Trading symbol
-            entry_price: Entry price
-            timestamp: Entry timestamp
-            order_type: Market or limit order
-            base_sl_points_override: Optional override for base_sl_points (used by SL Regression)
-            lots_override: Optional final lot count from the entry permission controller.
-                PositionManager is the only place that converts lots to quantity.
-        
-        Returns:
-            Position ID if successful, None otherwise
-        """
+    def _entry_protection(self, price: float, stop_loss_price: Optional[float]) -> Dict[str, Any]:
+        return {
+            'stop_loss_price': stop_loss_price,
+            'base_sl_enabled': self.base_sl_enabled,
+            'tp_levels': [price + points for points in self.tp_points],
+            'tp_percentages': list(self.tp_percentages),
+            'tp_executed': [False] * len(self.tp_points),
+            'trailing_enabled': self.use_trailing_stop,
+            'trailing_activation_points': self.trailing_activation_points,
+            'trailing_distance_points': self.trailing_distance_points,
+            'cascading_cts_enabled': self.cascading_cts_enabled,
+            'cts_timers_seconds': self.cts_timers_seconds,
+        }
+
+    def plan_position_entry(
+        self, entry_price: float, timestamp: datetime, checkpoint_time: datetime,
+        *, base_sl_points_override: Optional[float] = None,
+        lots_override: Optional[int] = None, entry_decision_id: Optional[str] = None,
+    ) -> Optional[Tuple[int, int, Optional[float]]]:
+        # Both paper routes run the same sizing and admission checks before commitment.
         timestamp = self._ensure_timezone(timestamp)
+        if self.positions:
+            logger.warning("Entry rejected: only one open position is permitted")
+            return None
+        risk_status = self.refresh_daily_risk(timestamp)
+        if risk_status.get('paused', True):
+            logger.warning("Entry paused: %s", risk_status.get('reason'))
+            return None
         # Slippage is intentionally deferred. It will be modeled only after
         # empirical execution data establishes a defensible method.
-        actual_entry_price = entry_price
-    
+
         stop_loss_price = None
         if self.base_sl_enabled:
             base_sl = base_sl_points_override if base_sl_points_override is not None else self.base_sl_points
             if base_sl <= 0.0:
                 raise ValueError("Base SL enabled but resolved stop points <= 0")
-            stop_loss_price = actual_entry_price - base_sl
+            stop_loss_price = entry_price - base_sl
 
         if lots_override is not None or base_sl_points_override is not None:
             logger.info(
@@ -1103,8 +1428,6 @@ class PositionManager:
                 f"base_sl_points_override={base_sl_points_override} | "
                 f"entry_decision_id={entry_decision_id}"
             )
-
-        position_id = str(uuid.uuid4())[:8]
 
         lot_size_obj = (
             self.contract_lot_size
@@ -1132,13 +1455,13 @@ class PositionManager:
                 return None
 
             risk_lots, _, _ = self.calculate_position_size_in_lots(
-                actual_entry_price,
+                entry_price,
                 stop_loss_price if stop_loss_price is not None else 0.0,
             )
             lots = min(requested_lots, risk_lots)
             if lots < requested_lots:
                 logger.info(
-                    "Entry lots capped by risk_per_trade_percent: "
+                    "Entry lots capped by position sizing: "
                     "%s -> %s",
                     requested_lots,
                     lots,
@@ -1147,7 +1470,7 @@ class PositionManager:
             lots = self._apply_first_trade_lot_cap(
                 lots,
                 timestamp,
-                actual_entry_price,
+                entry_price,
             )
 
             quantity = int(lots) * int(lot_size) if int(lot_size) > 0 else int(lots)
@@ -1157,14 +1480,14 @@ class PositionManager:
                 return None
         else:
             lots, quantity, lot_size_calc = self.calculate_position_size_in_lots(
-                actual_entry_price, stop_loss_price if stop_loss_price is not None else 0.0)
-            
+                entry_price, stop_loss_price if stop_loss_price is not None else 0.0)
+
             lot_size = lot_size_calc # ensure lot_size is consistent
 
             lots = self._apply_first_trade_lot_cap(
                 lots,
                 timestamp,
-                actual_entry_price,
+                entry_price,
             )
             quantity = int(lots) * int(lot_size) if int(lot_size) > 0 else int(lots)
 
@@ -1172,6 +1495,53 @@ class PositionManager:
                 logger.warning("Cannot open position: invalid lot size calculated")
                 return None
 
+        stop_distance = entry_price - (stop_loss_price if stop_loss_price is not None else 0.0)
+        daily_lots = int(self.daily_risk.remaining // (lot_size * stop_distance))
+        lots = min(lots, daily_lots)
+        quantity = lots * lot_size
+        if lots < 1:
+            self.daily_risk.pause("Remaining daily allowance cannot cover one lot")
+            self.daily_risk_status = self.daily_risk.snapshot()
+            self._save_checkpoint(checkpoint_time)
+            logger.warning("Entry paused: %s", self.daily_risk_status['reason'])
+            return None
+        return quantity, lot_size, stop_loss_price
+
+    def open_position(self, symbol: str, entry_price: float, timestamp: datetime,
+                      checkpoint_time: datetime,
+                      order_type: OrderType = OrderType.MARKET,
+                      base_sl_points_override: Optional[float] = None,
+                      lots_override: Optional[int] = None,
+                      entry_decision_id: Optional[str] = None,
+                      early_failure_context: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """
+        Open a new long position.
+
+        Args:
+            symbol: Trading symbol
+            entry_price: Entry price
+            timestamp: Entry timestamp
+            order_type: Market or limit order
+            base_sl_points_override: Optional override for base_sl_points (used by SL Regression)
+            lots_override: Optional final lot count from the entry permission controller.
+                PositionManager is the only place that converts lots to quantity.
+
+        Returns:
+            Position ID if successful, None otherwise
+        """
+        if self._execution_bindings:
+            raise RuntimeError("Provider-bound positions must be created by confirmed executions")
+        timestamp = self._ensure_timezone(timestamp)
+        plan = self.plan_position_entry(
+            entry_price, timestamp, checkpoint_time, base_sl_points_override=base_sl_points_override,
+            lots_override=lots_override, entry_decision_id=entry_decision_id,
+        )
+        if plan is None:
+            return None
+        quantity, lot_size, stop_loss_price = plan
+        lots = quantity // lot_size
+        actual_entry_price = entry_price
+        position_id = str(uuid.uuid4())[:8]
         entry_costs = self.calculate_total_costs(actual_entry_price, quantity, is_buy=True)
         required_capital = entry_costs['turnover'] + entry_costs['total_costs']
         sizing_capital = self._sizing_capital()
@@ -1187,7 +1557,6 @@ class PositionManager:
                 f"{sizing_capital:,.2f}"
             )
             return None
-        tp_levels = [actual_entry_price + tp for tp in self.tp_points]
         
         # Get tick_size from SSOT and ensure it's a float
         tick_size_obj = self.config_accessor.get_current_instrument_param('tick_size')
@@ -1203,22 +1572,13 @@ class PositionManager:
             lot_size=lot_size,
             tick_size=tick_size,
             entry_decision_id=entry_decision_id,
-            stop_loss_price=stop_loss_price,
-            base_sl_enabled=self.base_sl_enabled,
-            tp_levels=tp_levels,
-            tp_percentages=list(self.tp_percentages),
-            tp_executed=[False] * len(self.tp_points),
-            trailing_enabled=self.use_trailing_stop,
-            trailing_activation_points=self.trailing_activation_points,
-            trailing_distance_points=self.trailing_distance_points,
             highest_price=actual_entry_price,
             total_commission=entry_costs['total_costs'],
             entry_cost_total=entry_costs['total_costs'],
             entry_cost_allocated=0.0,
             original_reserved_capital=required_capital,
-            cascading_cts_enabled=self.cascading_cts_enabled,
-            cts_timers_seconds=self.cts_timers_seconds,
             early_failure_context=dict(early_failure_context or {}),
+            **self._entry_protection(actual_entry_price, stop_loss_price),
         )
         # EQUITY ACCOUNTING FIX:
         # Do NOT deduct capital on entry. Capital represents "Account Value" (Equity).
@@ -1240,7 +1600,7 @@ class PositionManager:
             logger.info("Stop loss: %.2f", stop_loss_price)
         else:
             logger.info("Stop loss: DISABLED")
-        logger.info("Take profit levels: %s", [f'{tp:.2f}' for tp in tp_levels])
+        logger.info("Take profit levels: %s", [f'{tp:.2f}' for tp in position.tp_levels])
         # Format numeric value with grouping first, then pass as %s to logger to avoid %-format parsing issues.
         logger.info("Position value: %s", f"{quantity * actual_entry_price:,.2f}")
         return position_id
@@ -1272,6 +1632,8 @@ class PositionManager:
             )
             return False
         position = self.positions[position_id]
+        if position.execution_managed:
+            raise RuntimeError("Provider-bound positions must be reduced by confirmed executions")
         if quantity_to_close <= 0 or quantity_to_close > position.current_quantity:
             logger.error(
                 "[EXIT REJECTED] position=%s | reason=%s | requested_qty=%s | "
@@ -1379,7 +1741,12 @@ class PositionManager:
                 exit_price,
             )
         
+        position.update_unrealized_pnl(exit_price)
         self.daily_pnl += net_pnl
+        if hasattr(self, 'daily_risk') and self.daily_risk.state is not None:
+            self.daily_risk.assess(self.daily_realized_pnl(timestamp),
+                sum(min(p.unrealized_pnl, 0.0) for p in self.positions.values()), True)
+            self.daily_risk_status = self.daily_risk.snapshot()
         self._save_checkpoint(checkpoint_time)
         logger.info(
             "[EXIT EXECUTED] position=%s | reason=%s | requested_qty=%s | "
@@ -1467,6 +1834,8 @@ class PositionManager:
             return []
         position = self.positions[position_id]
         exits = []
+        if position.execution_managed and position.accounting_pending:
+            raise RuntimeError("Confirmed positions require provider exit/protection routing")
         
         # Update trailing stop
         if position.update_trailing_stop(current_price):
@@ -1695,18 +2064,9 @@ class PositionManager:
 
         if self.asl_ratchet_enabled and position.stop_loss_price is not None:
             if tp_index == 0:
-                original_risk = (
-                    position.entry_price - position.stop_loss_price
+                position.stop_loss_price = tp1_stop_level(
+                    position.entry_price, position.stop_loss_price, self.asl_tp1_risk_reduction_pct,
                 )
-                reduction_factor = (
-                    self.asl_tp1_risk_reduction_pct / 100.0
-                )
-                new_sl = (
-                    position.stop_loss_price
-                    + (original_risk * reduction_factor)
-                )
-                if new_sl > position.stop_loss_price:
-                    position.stop_loss_price = new_sl
             elif tp_index == 1:
                 new_sl = (
                     position.entry_price
@@ -1765,9 +2125,12 @@ class PositionManager:
         row: Mapping[str, Any],
         timestamp: datetime,
         checkpoint_time: datetime,
+        *,
+        commit_exit: Optional[Callable[[str, float, int, datetime, str, datetime], bool]] = None,
     ) -> None:
         """Evaluate SL, TP, trailing and momentum using a trusted current price."""
         current_price = row['close']
+        reduce = commit_exit if commit_exit is not None else self.close_position_partial
         self.tick_count += 1
         timestamp = self._ensure_timezone(timestamp)
 
@@ -1783,14 +2146,15 @@ class PositionManager:
                         position,
                         float(current_price),
                     )
-                closed = self.close_position_full(
+                closed = reduce(
                     position_id,
                     float(current_price),
+                    position.current_quantity,
                     timestamp,
                     pending_reason,
                     checkpoint_time,
                 )
-                if closed:
+                if closed and commit_exit is None:
                     position.pending_calendar_exit = None
                 continue
 
@@ -1817,7 +2181,7 @@ class PositionManager:
                     quantity_before_close = (
                         current_position.current_quantity
                     )
-                    closed = self.close_position_partial(
+                    closed = reduce(
                         position_id,
                         float(current_price),
                         exit_quantity,
@@ -1827,7 +2191,7 @@ class PositionManager:
                     )
                     if not closed:
                         break
-                    if exit_reason.startswith("Take Profit "):
+                    if commit_exit is None and exit_reason.startswith("Take Profit "):
                         tp_index = int(
                             exit_reason.removeprefix("Take Profit ")
                         ) - 1
@@ -1852,9 +2216,10 @@ class PositionManager:
                         current_price=float(current_price),
                         current_atr=current_atr,
                     ):
-                        self.close_position_full(
+                        reduce(
                             position_id,
                             float(current_price),
+                            self.positions[position_id].current_quantity,
                             timestamp,
                             "Momentum Exit",
                             checkpoint_time,
@@ -1873,6 +2238,13 @@ class PositionManager:
         )
 
     def get_portfolio_value(self, current_price: float) -> float:
+        self._require_settled_financials()
+        if self._paper_funds is not None:
+            for position in self.positions.values():
+                position.update_unrealized_pnl(current_price)
+            return float(self._paper_funds().cash) + sum(
+                p.current_quantity * current_price for p in self.positions.values()
+            )
         total_value = self._capital_basis()
         for position in self.positions.values():
             if position.status != PositionStatus.CLOSED:
@@ -1888,7 +2260,7 @@ class PositionManager:
         open_positions = []
         for position in self.positions.values():
             if position.status != PositionStatus.CLOSED:
-                open_positions.append({
+                row = {
                     'id': position.position_id,
                     'symbol': position.symbol,
                     'type': 'long',
@@ -1900,10 +2272,17 @@ class PositionManager:
                     'trailing_active': position.trailing_activated,
                     'trailing_stop': position.trailing_stop_price,
                     'unrealized_pnl': position.unrealized_pnl
-                })
+                }
+                if position.execution_managed:
+                    row.update(accounting_pending=position.accounting_pending,
+                               realized_gross_pnl=float(position.confirmed_realized_gross_pnl))
+                    if position.accounting_pending:
+                        row.update(net_pnl=None, unrealized_pnl=None)
+                open_positions.append(row)
         return open_positions
 
     def get_trade_history(self) -> List[Dict[str, Any]]:
+        self._require_settled_financials()
         trades = []
         for trade in self.completed_trades:
             trades.append({
@@ -1926,6 +2305,7 @@ class PositionManager:
         return trades
 
     def get_performance_summary(self) -> Dict[str, Any]:
+        self._require_settled_financials()
         if not self.completed_trades:
             return {
                 'total_trades': 0,
@@ -1961,6 +2341,8 @@ class PositionManager:
         }
 
     def reset(self) -> None:
+        if self._execution_bindings:
+            raise RuntimeError("Do not erase a provider-bound session; reconcile/rebuild its execution history")
         self.reserved_capital = 0.0
         self.daily_pnl = 0.0
         self.positions.clear()

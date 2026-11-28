@@ -9,6 +9,7 @@ Exports forward test results to Excel with:
 SIMPLE RULE: GUI passes dialog_text, we paste it into Excel. That's it.
 """
 import os
+import json
 import re
 import pandas as pd
 from datetime import datetime, date, time
@@ -571,7 +572,9 @@ class ForwardTestResults:
 
         lines.append(f"Max Trades/Day: {risk.get('max_positions_per_day', 'N/A')}")
 
-        lines.append(f"Risk per Trade: {risk.get('risk_per_trade_percent', 0)}%")
+        per_trade_cap = risk.get('risk_per_trade_percent', 0)
+        cap_display = 'Off' if float(per_trade_cap) == 0 else f'{per_trade_cap}%'
+        lines.append(f"Risk per Trade: {cap_display}")
 
         lines.append("")
 
@@ -1125,6 +1128,7 @@ class ForwardTestResults:
         """
 
         config_data = []
+        config_data.append(("Daily Risk Status", json.dumps(self.position_manager.daily_risk_status, sort_keys=True)))
 
         
 
@@ -1254,11 +1258,11 @@ class ForwardTestResults:
 
         if session.get('auto_stop_enabled') is not None:
 
-            config_data.append(("Auto Stop", "Enabled" if session.get('auto_stop_enabled') else "Disabled"))
+            config_data.append(("Daily risk policy", "Percentage of starting available capital; user-authorized extensions"))
 
         if session.get('max_loss_per_day') is not None:
 
-            config_data.append(("Max Loss/Day", session.get('max_loss_per_day')))
+            config_data.append(("Legacy absolute loss field", "Superseded by daily percentage allowance"))
 
     
 
@@ -1335,7 +1339,9 @@ class ForwardTestResults:
 
         if risk.get('risk_per_trade_percent') is not None:
 
-            config_data.append(("Risk per Trade", f"{risk.get('risk_per_trade_percent')}%"))
+            per_trade_cap = risk['risk_per_trade_percent']
+            cap_display = 'Off' if float(per_trade_cap) == 0 else f'{per_trade_cap}%'
+            config_data.append(("Risk per Trade", cap_display))
 
         if risk.get('commission_percent') is not None:
 

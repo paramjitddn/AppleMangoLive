@@ -15,13 +15,14 @@ import json
 import os
 import queue
 import threading
-from collections import defaultdict
 import pandas as pd
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Callable, Dict, Mapping, Optional, Union
 from types import MappingProxyType
 from myQuant.core.position_manager import PositionManager, RecoveryOutcome
+from myQuant.core.events import WorkingEntryCheck
 from myQuant.core.tick_gate import (
     ClassifiedTick,
     FeedHealthSnapshot,
@@ -31,7 +32,18 @@ from myQuant.live.feed_health_monitor import FeedHealthMonitor
 from myQuant.live.forward_test_results import ForwardTestResults
 from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.live.runtime_composition import RuntimeComponents
-from myQuant.utils.clock import now as runtime_now, to_market_time
+from myQuant.live.execution_contract import (
+    AccountObservation, OptionContract, OrderKind, OrderObservation, OrderRequest, OrderStatus, Side, decimal_value,
+)
+from myQuant.live.paper_executor import PaperExecutor
+from myQuant.live.profiles.stream_live import BrokerAccountView
+from myQuant.live.broker_order_updates import BrokerUpdateEvent
+from myQuant.live.broker_execution_reconciliation import apply_broker_executions
+from myQuant.live.execution_journal import JournalError
+from myQuant.live.execution_updates import ExecutionReconciliationRequired
+from myQuant.live.live_bid import LiveBid
+from myQuant.live.live_risk import LiveRisk
+from myQuant.utils.clock import now as runtime_now, to_market_time, trading_date
 from myQuant.utils.cloud_artifacts import (
     artifact_output_directory,
     pending_path,
@@ -64,12 +76,50 @@ class ConnectionEngineEvent:
 class OperatorEngineEvent:
     command: str
     reason: str
+    amount: Optional[float] = None
+    request_id: str = ""
+    trading_date: str = ""
+
+
+@dataclass
+class PaperWorkingOrder:
+    order_id: Optional[str]
+    position_id: Optional[str]
+    stop_distance: Optional[float]
+    early_failure_context: Optional[Dict[str, Any]]
+    on_first_fill: Optional[Callable[[str], None]]
+    exit_all: bool
+    last_attempt_tick: Optional[int] = None
+    last_attempt_at: Optional[datetime] = None
+    entry_request: Optional[OrderRequest] = None
+    exit_request: Optional[OrderRequest] = None
+    entry_decision_id: Optional[str] = None
+    submission_attempted: bool = False
+    previous_entry_time: Optional[datetime] = None
+    entry_cancel_reason: Optional[str] = None
+    entry_cancel_attempted: bool = False
+    entry_amendment_price: Optional[Decimal] = None
+
+
+@dataclass(frozen=True)
+class PaperEntryObservationEngineEvent:
+    intent_id: str
+    order: OrderObservation
+
+
+@dataclass(frozen=True)
+class PaperExitObservationEngineEvent:
+    intent_id: str
+    order: OrderObservation
 
 
 EngineEvent = Union[
     RawTickEngineEvent,
     ConnectionEngineEvent,
     OperatorEngineEvent,
+    BrokerUpdateEvent,
+    PaperEntryObservationEngineEvent,
+    PaperExitObservationEngineEvent,
 ]
 
 
@@ -113,6 +163,13 @@ class LiveTrader:
         components: RuntimeComponents,
         dialog_text: Optional[str] = None,
         customfilename: Optional[str] = None,
+        *,
+        paper_round_trip_contract: Optional[OptionContract] = None,
+        paper_fill_quantity: Optional[Callable[[OrderObservation, Decimal, datetime], int]] = None,
+        paper_buy_amend_price: Optional[Callable[[OrderObservation, ClassifiedTick], Optional[Decimal]]] = None,
+        paper_buy_amend_ceiling_points: Optional[Decimal] = None,
+        intent_journal=None,
+        live_risk_contract: Optional[OptionContract] = None,
     ) -> None:
         if not isinstance(frozen_config, MappingProxyType):
             raise TypeError(
@@ -126,7 +183,40 @@ class LiveTrader:
             )
 
         config = frozen_config
+        if intent_journal is not None:
+            from myQuant.live.execution_journal import IntentJournal
+            if not isinstance(intent_journal, IntentJournal) or intent_journal.state['run_profile'] != config['run_profile']:
+                raise ValueError('Execution journal must match the run profile')
+            if config['run_profile'] == 'FILE_PAPER' and paper_round_trip_contract is None:
+                raise ValueError('Journal paper tests require the explicit provider round trip')
+        self.intent_journal = intent_journal
+        self._journal_risk_restored = False
+        if paper_round_trip_contract is not None and (
+            config["run_profile"] != "FILE_PAPER"
+            or not isinstance(components.executor, PaperExecutor)
+            or not isinstance(paper_round_trip_contract, OptionContract)
+        ):
+            raise ValueError("The provider round trip requires FILE_PAPER and an explicit paper contract")
+        if paper_fill_quantity is not None and (
+            paper_round_trip_contract is None or not callable(paper_fill_quantity)
+        ):
+            raise ValueError("Paper fill scenarios require the explicit FILE_PAPER contract")
+        if paper_buy_amend_price is not None and (
+            paper_round_trip_contract is None or not callable(paper_buy_amend_price)
+        ):
+            raise ValueError("Paper BUY amendment scenarios require the explicit FILE_PAPER contract")
+        if paper_buy_amend_ceiling_points is not None:
+            if paper_round_trip_contract is None or paper_buy_amend_price is not None:
+                raise ValueError("A BUY amendment ceiling requires the explicit FILE_PAPER route and its own price policy")
+            paper_buy_amend_ceiling_points = decimal_value(
+                paper_buy_amend_ceiling_points, 'paper BUY amendment ceiling in points',
+            )
         self.config = config
+        self._paper_round_trip_contract = paper_round_trip_contract
+        self._paper_fill_quantity = paper_fill_quantity
+        self._paper_buy_amend_price = paper_buy_amend_price
+        self._paper_buy_amend_ceiling_points = paper_buy_amend_ceiling_points
+        self._paper_working: Optional[PaperWorkingOrder] = None
         # Snapshot the exact enabled rule rows before ticks advance.  Result
         # workbooks use this immutable copy even if a CSV is edited mid-session.
         self.rules_snapshot = capture_enabled_rules(config)
@@ -170,6 +260,11 @@ class LiveTrader:
         self._last_classified_tick: Optional[ClassifiedTick] = None
         self._critical_health_announced = False
         self._stop_after_flatten = False
+        # One persistent objective, shared by manual Flatten and Stop. A local
+        # position disappearing is not proof that outstanding orders settled.
+        self._flatten_reason: Optional[str] = None
+        self._flatten_cancel_attempted: set[str] = set()
+        self.completion_blockers: tuple[str, ...] = ()
         self._shutdown_requested = False
         self._shutdown_reason = ""
         self._shutdown_detail = ""
@@ -182,6 +277,10 @@ class LiveTrader:
         self._recovery_notification_pending = False
         self._recovery_notification_message = ""
         self._last_reconciliation_at: Optional[datetime] = None
+        self._broker_account: Optional[BrokerAccountView] = None
+        self._broker_revision = -1
+        self._broker_execution_blocker = None
+        self._broker_fill_wait_since = None
         self.skip_excel_export = False
         
         # Pass complete frozen config to strategy (not partial params)
@@ -221,7 +320,6 @@ class LiveTrader:
             name="EntryTelemetryWriter",
             daemon=True,
         )
-        self._entry_telemetry_thread.start()
         
         # Pass frozen config directly to PositionManager with strategy callback
         self.position_manager = PositionManager(
@@ -229,7 +327,12 @@ class LiveTrader:
             capital_provider=self.capital,
             strategy_callback=self.strategy.on_position_exit,
             contract_lot_size=contract_lot_size,
+            paper_funds=self.executor.funds if paper_round_trip_contract is not None else None,
         )
+        self._live_risk = None
+        if live_risk_contract is not None:
+            self._attach_live_risk(live_risk_contract)
+        self._entry_telemetry_thread.start()
         # Set position_manager reference in strategy for session loss limit checks
         self.strategy.position_manager = self.position_manager
         self.gui_notification_callback = None  # Will be set by GUI
@@ -246,11 +349,27 @@ class LiveTrader:
         self.is_running = False
         self.active_position_id = None
         self.loss_limit_approval_given = False
+        self._daily_risk_notification_key = None
         
         self.tick_count = 0
         self.last_price = None  # Track last seen price for heartbeat logging
         self.last_processed_time = None  # Track last processed tick time for accurate close timestamps
         self._last_no_tick_log = 0  # Initialize to 0 instead of None to prevent TypeError
+
+    def _attach_live_risk(self, contract: OptionContract) -> None:
+        from myQuant.live.websocket_stream import _resolve_feed_mode
+
+        if self.config['run_profile'] != 'STREAM_LIVE' or self.intent_journal is None:
+            raise ValueError('Live risk requires a live profile and journal')
+        if _resolve_feed_mode(self.config['data_source']['feed_type']) != 3:
+            raise ValueError('Live risk requires the Angel One SnapQuote subscription')
+        if (not isinstance(contract, OptionContract)
+                or contract != OptionContract.from_snapshot(
+                    self.contract_snapshot, freeze_quantity=contract.freeze_quantity)):
+            raise ValueError('Live risk contract must match the verified stream contract')
+        self._live_risk = LiveRisk(self, contract)
+        self._live_bid = LiveBid(contract, self.config['feed_health']['live_bid_max_age_sec'])
+        self._live_capital_event = None
 
     def _build_raw_tick(
         self,
@@ -315,19 +434,165 @@ class LiveTrader:
             )
         )
 
+    def _enqueue_broker_update(self, event: BrokerUpdateEvent) -> None:
+        # Frozen observations only. Socket/REST threads never mutate strategy,
+        # risk, journal, or engine completion state.
+        self._engine_events.put(event)
+
+    def _invalidate_live_view_if_needed(self, now: datetime) -> None:
+        if (self.config['run_profile'] == 'STREAM_LIVE'
+                and getattr(self.source, 'broker_updates_active', False)
+                and not self.source.is_broker_account_current(self._broker_revision)):
+            self._broker_account = None
+            self.feed_health_monitor.record_reconciliation_observation(
+                as_of=now, matched=False, reason='BROKER_ACCOUNT_REFRESH_PENDING')
+
+    def _process_broker_update(self, event: BrokerUpdateEvent, now: datetime) -> None:
+        if self.config['run_profile'] != 'STREAM_LIVE':
+            raise RuntimeError('Broker account events cannot enter paper execution')
+        if event.reason == 'BROKER_FUNDS_OBSERVED':
+            if self.source.is_broker_connection_current(event.connection_epoch):
+                if event.capital is not None:
+                    self.feed_health_monitor.record_capital_observation(
+                        as_of=event.capital.as_of, available_capital=event.capital.available_capital)
+                elif event.capital_error:
+                    self.feed_health_monitor.record_capital_observation(
+                        as_of=event.at, available_capital=None, error='MARGIN_FETCH_FAILED')
+                if getattr(self, '_live_risk', None) is not None:
+                    self._live_capital_event = event if event.capital is not None else None
+                    self._refresh_attached_live_risk(now)
+            return
+        if event.revision < self._broker_revision:
+            return
+        self._broker_account = None
+        confirmed = (event.account is not None
+                     and self.source.is_broker_account_current(event.revision)
+                     and 0 <= (now - event.account.as_of).total_seconds()
+                     <= float(self.config['feed_health']['max_reconciliation_staleness_sec']))
+        if confirmed:
+            self._broker_account = event.account
+            self._broker_revision = event.revision
+            self._last_reconciliation_at = event.account.as_of
+        self.feed_health_monitor.record_reconciliation_observation(
+            as_of=event.account.as_of if confirmed else now, matched=confirmed,
+            reason=None if confirmed else event.reason)
+        if not confirmed:
+            if event.reason.startswith('ORDER_UPDATES_') or event.reason == 'ORDER_UPDATE_INVALID':
+                self.feed_health_monitor.record_capital_observation(
+                    as_of=event.at, available_capital=None, error=event.reason)
+                self._broker_fill_wait_since = None
+            logger.warning('[BROKER UPDATES] %s | entries blocked', event.reason)
+            self._refresh_attached_live_risk(now)
+            return
+        self._reconcile_live_executions(event)
+        self._refresh_attached_live_risk(now)
+        if self._flatten_reason is not None:
+            self._progress_flatten(at=now)
+
+    def _reconcile_live_executions(self, event: BrokerUpdateEvent) -> None:
+        journal = getattr(self, 'intent_journal', None)
+        if journal is None:
+            return
+        try:
+            unresolved_buy = journal.recover_live_entry(event.account)
+            unresolved_sell = journal.recover_live_exit(event.account)
+            unresolved_order = unresolved_buy or unresolved_sell
+            pending, applied = apply_broker_executions(
+                event.account, event.at, journal, self.position_manager)
+        except (ExecutionReconciliationRequired, JournalError, KeyError, TypeError, ValueError) as exc:
+            self._broker_execution_blocker = 'Broker executions need operator review'
+            logger.warning('[BROKER EXECUTIONS] %s', type(exc).__name__)
+            return
+        if unresolved_order and unresolved_order != getattr(self, '_broker_execution_blocker', None):
+            logger.warning('[BROKER RECOVERY] %s | entries blocked', unresolved_order)
+        self._broker_execution_blocker = unresolved_order or (
+            'Tracked broker executions await reconciliation' if pending else None)
+        since = getattr(self, '_broker_fill_wait_since', None)
+        if since is None:
+            since = event.notification_monotonic
+        if applied and event.published_monotonic is not None:
+            confirmed_ms = None if since is None else round((event.published_monotonic - since) * 1000, 1)
+            applied_ms = round((time.monotonic() - event.published_monotonic) * 1000, 1)
+            logger.info(
+                '[BROKER EXECUTIONS] fills=%d | notification_to_confirmation_ms=%s | confirmation_to_application_ms=%s',
+                applied, confirmed_ms, applied_ms,
+            )
+        self._broker_fill_wait_since = since if pending else None
+        if pending:
+            self.source.request_account_refresh(force=True)
+
     def _process_connection_event(
         self,
         event: ConnectionEngineEvent,
         *,
         now: datetime,
     ) -> None:
+        if event.status == 'LIVE_BID_INVALID_FRAME':
+            if getattr(self, '_live_risk', None) is not None:
+                self._live_bid.record_invalid_frame(event.connection_generation)
+                self._refresh_attached_live_risk(now)
+            return
         self.feed_health_monitor.record_connection_event(
             status=event.status,
             connection_generation=event.connection_generation,
             as_of=now,
         )
+        if getattr(self, '_live_risk', None) is not None:
+            self._live_bid.connection_changed(event.status.strip().upper(), event.connection_generation)
+            self._refresh_attached_live_risk(now)
+
+    def _refresh_attached_live_risk(self, at: datetime) -> None:
+        risk = getattr(self, '_live_risk', None)
+        if risk is None:
+            return
+        mark = self._live_bid.current(at, self.source.connection_generation, self.feed_health_monitor)
+        funds = self._live_capital_event
+        capital = (funds.capital if funds is not None
+                   and self.source.is_broker_connection_current(funds.connection_epoch) else None)
+        risk.refresh(at=at, capital=capital, mark=mark)
+
+    def _refresh_daily_risk(self, at: datetime, trusted: bool) -> None:
+        if self.config.get('run_profile') == 'STREAM_LIVE':
+            self._refresh_attached_live_risk(at)
+            return
+        manager = self.position_manager
+        if getattr(manager, "daily_risk", None) is None:
+            return
+        journal = getattr(self, 'intent_journal', None)
+        if journal is not None and not self._journal_risk_restored:
+            saved_risk = journal.state['daily_risk']
+            if saved_risk is not None and saved_risk['trading_date'] == trading_date(at).isoformat():
+                manager.daily_risk.restore(saved_risk, trading_date(at))
+            self._journal_risk_restored = True
+        tick = self._last_classified_tick
+        status = manager.refresh_daily_risk(
+            at, tick.price if tick is not None else None, trusted,
+        )
+        if journal is not None:
+            journal.save_daily_risk(manager.daily_risk.state)
+        key = (status.get("trading_date"), status.get("paused"), status.get("authorized_limit"))
+        if status.get("paused") and key != self._daily_risk_notification_key:
+            logger.warning("[DAILY RISK WARNING] %s", status)
+            if self.gui_notification_callback is not None:
+                self.gui_notification_callback("daily_risk_warning", {
+                    "message": status.get("reason"), "action": "daily_risk_warning",
+                })
+            self._daily_risk_notification_key = key
+
+    def request_daily_allowance(self, amount: float, request_id: str, day: str) -> None:
+        from myQuant.core.daily_risk import DailyRisk
+        amount = DailyRisk.positive(amount, "additional allowance")
+        if not request_id or len(request_id) > 128:
+            raise ValueError("A request_id of 1 to 128 characters is required")
+        self._engine_events.put(OperatorEngineEvent(
+            command="DAILY_ALLOWANCE", reason="User authorized additional daily allowance",
+            amount=amount, request_id=request_id, trading_date=day,
+        ))
 
     def _process_clock_event(self, now: datetime) -> None:
+        self._last_runtime_now = now
+        self._refresh_paper_entry(now)
+        self._refresh_paper_exit(now)
         self._refresh_live_account_health(
             now,
             force_reconciliation=False,
@@ -338,15 +603,25 @@ class LiveTrader:
             now=now,
             has_open_position=bool(self.active_position_id),
         )
+        session_exit_detail = self._get_session_exit_detail(now)
         if (
             self.active_position_id
             and health.price_exit_allowed
             and self._last_classified_tick is not None
+            and session_exit_detail is None
+            and not self._shutdown_requested
+            and self._flatten_reason is None
         ):
+            # Cutoff/flatten uses the shared resolver below. Other calendar
+            # exits must also post fills through the selected paper provider.
+            commit = {}
+            if getattr(self, "_paper_round_trip_contract", None) is not None:
+                commit["commit_exit"] = self._close_paper_position
             self.position_manager.process_price_exits(
                 self._last_classified_tick.to_strategy_mapping(),
                 now,
                 now,
+                **commit,
             )
             self._finalize_position_if_closed(
                 "Calendar or risk management"
@@ -368,7 +643,7 @@ class LiveTrader:
         elif not health.operator_critical:
             self._critical_health_announced = False
 
-        session_exit_detail = self._get_session_exit_detail(now)
+        self._refresh_daily_risk(now, health.price_exit_allowed)
         if session_exit_detail is not None:
             self._begin_graceful_shutdown(
                 reason="Session End",
@@ -376,9 +651,10 @@ class LiveTrader:
                 detail=session_exit_detail,
             )
             return
-        if self._shutdown_requested:
-            self._progress_graceful_shutdown()
+        if self._shutdown_requested or self._flatten_reason is not None:
+            self._progress_flatten(at=now)
             return
+        self._cancel_paper_entry_if_needed(now, health)
 
         # Keep the authoritative engine visibly alive while stream ticks are
         # arriving. The supplied engine time is the only clock used here.
@@ -462,8 +738,8 @@ class LiveTrader:
                 exc,
             )
         self.active_position_id = None
-        if self._stop_after_flatten:
-            self.is_running = False
+        # Only _progress_flatten may stop after flattening: provider orders or
+        # pending execution facts may still exist after this local close.
 
     def _process_existing_position(
         self,
@@ -474,12 +750,606 @@ class LiveTrader:
             return
         self.position_manager.process_calendar_exits(tick.ingest_ts)
         if health.price_exit_allowed and tick.exchange_ts is not None:
+            commit = {}
+            if getattr(self, "_paper_round_trip_contract", None) is not None:
+                commit["commit_exit"] = self._close_paper_position
             self.position_manager.process_price_exits(
                 tick.to_strategy_mapping(),
                 tick.exchange_ts,
                 tick.ingest_ts,
+                **commit,
             )
         self._finalize_position_if_closed("Risk Management")
+
+    def _resolve_tick_actions(
+        self,
+        signal: Any,
+        tick: ClassifiedTick,
+        health: FeedHealthSnapshot,
+        *,
+        evaluated_position_id: Optional[str],
+    ) -> None:
+        """Commit the current paper tick's actions in their existing order.
+
+        Calendar/price exits precede the previously evaluated strategy signal.
+        A partial exit leaves that signal applicable to the same position's
+        actual remainder; a final exit consumes it. An exit evaluated for a
+        different position must never be redirected to the current position.
+
+        The opt-in file-paper round trip submits here and projects explicit
+        simulated fills. The ordinary path keeps its existing commit calls.
+        """
+        if threading.get_ident() != self._engine_thread_id:
+            raise RuntimeError("Tick actions may only be committed by the engine thread")
+        if self._shutdown_requested or self._flatten_reason is not None:
+            self._progress_flatten(at=tick.ingest_ts)
+            return
+        self._process_existing_position(tick, health)
+        if signal is not None and signal.action in {"CLOSE", "CLOSE_PARTIAL"}:
+            if self.active_position_id is None:
+                return
+            if evaluated_position_id != self.active_position_id:
+                logger.warning(
+                    "[SIGNAL REJECTED] action=%s | stage=resolution | "
+                    "reason=EXIT_POSITION_CHANGED | evaluated_position_id=%s | "
+                    "active_position_id=%s",
+                    signal.action,
+                    evaluated_position_id,
+                    self.active_position_id,
+                )
+                return
+            # Evaluation precedes price-exit execution. Recheck Option C at
+            # commit for both paper routes: TP1 may have completed this tick.
+            if (signal.metadata or {}).get("pre_tp1_only"):
+                position = self.position_manager.positions[self.active_position_id]
+                if position.tp_executed and position.tp_executed[0]:
+                    logger.info("[SIGNAL REJECTED] action=%s | reason=TP1_ALREADY_EXECUTED", signal.action)
+                    return
+        self._execute_signal(signal, tick, health)
+
+    def notify_paper_entry_observation(self, intent_id: str, order: OrderObservation) -> None:
+        """Queue an explicitly linked simulator observation; never search a book.
+
+        This FILE_PAPER hook is for controlled execution delivery. It is not a
+        live broker identity resolver and cannot enable broker submission.
+        """
+        if (self.config['run_profile'] != 'FILE_PAPER'
+                or self._paper_round_trip_contract is None
+                or not isinstance(order, OrderObservation)):
+            raise ValueError('Entry observation requires the explicit paper provider route')
+        self._engine_events.put(PaperEntryObservationEngineEvent(intent_id, order))
+
+    def _observe_paper_entry(self, intent_id: str, observation: OrderObservation, at: datetime) -> bool:
+        working = self._paper_working
+        if working is None or working.entry_request is None:
+            return False  # Duplicate after completion cannot reactivate an entry.
+        request = working.entry_request
+        if (intent_id != request.intent_id or not isinstance(observation, OrderObservation)
+                or observation.request != request
+                or working.order_id not in (None, observation.order_id)):
+            logger.warning('[ENTRY OBSERVATION IGNORED] intent=%s | identity mismatch', request.intent_id)
+            return False
+        try:
+            # The queued acknowledgement may be older than fills already known
+            # to the provider. Consume its current exact-ID observation instead.
+            order = self.executor.get_order(observation.order_id)
+            if (order.request != request or order.order_id != observation.order_id
+                    or order.observed_at < observation.observed_at or order.observed_at > at):
+                raise ValueError('Entry observation is not current or has changed identity')
+        except Exception as exc:
+            # A failed/missing observation never releases the occupied slot.
+            logger.warning('[ENTRY OBSERVATION UNRESOLVED] intent=%s | error=%s',
+                           request.intent_id, type(exc).__name__)
+            return False
+        working.order_id = order.order_id  # Actual paper handle, never an invented broker ID.
+        journal = getattr(self, 'intent_journal', None)
+        if journal is not None:
+            journal.observe_order(order)
+        if order.status == OrderStatus.SUBMISSION_UNKNOWN:
+            return True
+        if not order.working and order.filled_quantity == 0:
+            logger.info('[ENTRY RESOLVED] intent=%s | status=%s | filled=0', intent_id, order.status.value)
+            self._paper_working = None
+            return True
+        working.position_id = working.position_id or order.order_id
+        self.position_manager.bind_execution_order(
+            order, position_id=working.position_id, entry_decision_id=working.entry_decision_id)
+        posted = {fill.fill_id for fill in self.position_manager.confirmed_executions
+                  if fill.order_id == order.order_id}
+        for execution in self.executor.fills():
+            if execution.order_id != order.order_id or execution.fill_id in posted:
+                continue
+            first_buy = not posted
+            applied = self.position_manager.apply_confirmed_execution(
+                order, execution,
+                paper_charge=self.executor.charge_for_fill(order.order_id, execution.fill_id),
+                stop_distance=working.stop_distance, early_failure_context=working.early_failure_context)
+            posted.add(execution.fill_id)
+            if not applied:
+                continue
+            position = self.position_manager.positions[working.position_id]
+            if first_buy:
+                self.active_position_id = working.position_id
+                working.on_first_fill(working.position_id)
+                self.enqueue_executed_entry_telemetry(working.position_id, position.current_quantity)
+            else:
+                self.strategy.update_confirmed_entry(position)
+            logger.info('[PAPER FILL APPLIED] order=%s | fill=%s | side=BUY | position=%s | '
+                        'qty=%s | price=%s | charge=%s | outstanding=%s',
+                        order.order_id, execution.fill_id, working.position_id, execution.quantity,
+                        execution.price, self.executor.charge_for_fill(order.order_id, execution.fill_id),
+                        order.remaining_quantity)
+        posted_quantity = sum(fill.quantity for fill in self.position_manager.confirmed_executions
+                              if fill.order_id == order.order_id)
+        if not order.working and posted_quantity == order.filled_quantity:
+            self._paper_working = None
+        return True
+
+    def _refresh_paper_entry(self, at: datetime) -> None:
+        working = getattr(self, '_paper_working', None)
+        if working is None or working.entry_request is None or working.order_id is None:
+            return
+        try:
+            observation = self.executor.get_order(working.order_id)
+        except Exception as exc:
+            logger.warning('[ENTRY OBSERVATION UNAVAILABLE] error=%s', type(exc).__name__)
+            return
+        self._observe_paper_entry(working.entry_request.intent_id, observation, at)
+
+    def notify_paper_exit_observation(self, intent_id: str, order: OrderObservation) -> None:
+        """Queue an explicitly linked paper SELL observation on the engine thread.
+
+        This testable FILE_PAPER hook is not a live broker identity resolver.
+        A response or order count alone never creates a simulated fill.
+        """
+        if (self.config['run_profile'] != 'FILE_PAPER'
+                or self._paper_round_trip_contract is None
+                or not isinstance(order, OrderObservation)):
+            raise ValueError('Exit observation requires the explicit paper provider route')
+        self._engine_events.put(PaperExitObservationEngineEvent(intent_id, order))
+
+    def _observe_paper_exit(self, intent_id: str, observation: OrderObservation, at: datetime) -> Optional[OrderObservation]:
+        working = self._paper_working
+        if working is None or working.exit_request is None:
+            return None  # A duplicate cannot recreate a completed exit.
+        request = working.exit_request
+        if (intent_id != request.intent_id or not isinstance(observation, OrderObservation)
+                or observation.request != request
+                or working.order_id not in (None, observation.order_id)):
+            logger.warning('[EXIT OBSERVATION IGNORED] intent=%s | identity mismatch', request.intent_id)
+            return None
+        try:
+            # An old ACK cannot rewind later executions or a cancellation.
+            order = self.executor.get_order(observation.order_id)
+            if (order.request != request or order.order_id != observation.order_id
+                    or order.observed_at < observation.observed_at or order.observed_at > at):
+                raise ValueError('Exit observation is not current or has changed identity')
+        except Exception as exc:
+            logger.warning('[EXIT OBSERVATION UNRESOLVED] intent=%s | error=%s',
+                           request.intent_id, type(exc).__name__)
+            return None
+        working.order_id = order.order_id  # Paper handle only, not an inferred broker ID.
+        journal = getattr(self, 'intent_journal', None)
+        if journal is not None:
+            journal.observe_order(order)
+        if order.status == OrderStatus.SUBMISSION_UNKNOWN:
+            return order
+        if order.working or order.filled_quantity:
+            self.position_manager.bind_execution_order(order, position_id=working.position_id)
+            posted = {fill.fill_id for fill in self.position_manager.confirmed_executions
+                      if fill.order_id == order.order_id}
+            for execution in self.executor.fills():
+                if execution.order_id != order.order_id or execution.fill_id in posted:
+                    continue
+                charge = self.executor.charge_for_fill(order.order_id, execution.fill_id)
+                applied = self.position_manager.apply_confirmed_execution(order, execution, paper_charge=charge)
+                posted.add(execution.fill_id)
+                if applied:
+                    logger.info('[PAPER FILL APPLIED] order=%s | fill=%s | side=SELL | position=%s | '
+                                'qty=%s | price=%s | charge=%s | outstanding=%s',
+                                order.order_id, execution.fill_id, working.position_id,
+                                execution.quantity, execution.price, charge, order.remaining_quantity)
+        posted_quantity = sum(fill.quantity for fill in self.position_manager.confirmed_executions
+                              if fill.order_id == order.order_id)
+        if not order.working and posted_quantity == order.filled_quantity:
+            # A cancelled/rejected full risk exit is still an objective. Do not
+            # convert a partial TP into a full exit or infer a missing fill.
+            if (working.exit_all and posted_quantity < request.quantity
+                    and not request.reason.startswith('Take Profit ')
+                    and working.position_id in self.position_manager.positions):
+                self.position_manager.arm_pending_exit_all(request.reason.strip() or 'Paper Exit')
+            self._paper_working = None
+        return order
+
+    def _refresh_paper_exit(self, at: datetime) -> None:
+        working = getattr(self, '_paper_working', None)
+        if working is None or working.exit_request is None or working.order_id is None:
+            return
+        try:
+            observation = self.executor.get_order(working.order_id)
+        except Exception as exc:
+            logger.warning('[EXIT OBSERVATION UNAVAILABLE] error=%s', type(exc).__name__)
+            return
+        if self._observe_paper_exit(working.exit_request.intent_id, observation, at):
+            self._finalize_position_if_closed(working.exit_request.reason)
+
+    def _submit_paper_order(
+        self, request: OrderRequest, *, position_id: Optional[str] = None,
+        entry_decision_id: Optional[str] = None, stop_distance: Optional[float] = None,
+        early_failure_context: Optional[Dict[str, Any]] = None,
+        on_first_fill: Optional[Callable[[str], None]] = None, exit_all: bool = False,
+    ) -> Optional[str]:
+        if self._paper_working is not None:
+            raise RuntimeError("Resolve the working paper order before submitting another")
+        executor = self.executor
+        journal = getattr(self, 'intent_journal', None)
+        if request.side == Side.BUY:
+            if not entry_decision_id or not callable(on_first_fill):
+                raise ValueError('Paper entry requires its approved decision and first-fill callback')
+            working = PaperWorkingOrder(
+                None, position_id, stop_distance, early_failure_context, on_first_fill, exit_all,
+                entry_request=request, entry_decision_id=entry_decision_id,
+                previous_entry_time=self.strategy.entry_permission_engine.last_entry_time)
+            self._paper_working = working  # Occupy the slot BEFORE dispatch.
+            def sending():
+                working.submission_attempted = True
+            try:
+                if journal is None:
+                    sending()
+                    order = executor.submit(request)
+                else:
+                    order = journal.submit(executor, request, before_send=sending)
+            except Exception as exc:
+                if not working.submission_attempted:
+                    self._paper_working = None  # Known pre-send refusal, not a lost response.
+                    raise
+                logger.warning('[ENTRY SUBMISSION UNRESOLVED] intent=%s | error=%s | no automatic resend',
+                               request.intent_id, type(exc).__name__)
+                return None
+            observed = self._observe_paper_entry(request.intent_id, order, request.created_at)
+            if not observed or order.status == OrderStatus.SUBMISSION_UNKNOWN:
+                logger.warning('[ENTRY SUBMISSION UNRESOLVED] intent=%s | awaiting confirmed outcome', request.intent_id)
+            elif order.status not in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
+                logger.info('[PAPER ORDER ACCEPTED] order=%s | intent=%s | side=BUY | qty=%s | limit=%s',
+                            order.order_id, request.intent_id, request.quantity, request.limit_price)
+            if self._paper_working is working and working.order_id is not None:
+                self._advance_paper_order(request.limit_price, request.created_at)
+            return working.position_id
+        if request.side != Side.SELL or not position_id:
+            raise ValueError('Paper exit requires a known position and SELL request')
+        working = PaperWorkingOrder(
+            None, position_id, stop_distance, early_failure_context, on_first_fill, exit_all,
+            exit_request=request)
+        self._paper_working = working  # Retain the exact exit before dispatch.
+        def sending():
+            working.submission_attempted = True
+        try:
+            if journal is None:
+                sending()
+                order = executor.submit(request)
+            else:
+                order = journal.submit(executor, request, before_send=sending)
+        except Exception as exc:
+            if not working.submission_attempted:
+                self._paper_working = None
+                raise  # A known pre-send refusal is not a lost response.
+            logger.warning('[EXIT SUBMISSION UNRESOLVED] intent=%s | error=%s | no automatic resend',
+                           request.intent_id, type(exc).__name__)
+            return None
+        current = self._observe_paper_exit(request.intent_id, order, request.created_at)
+        if current is None:
+            logger.warning('[EXIT SUBMISSION UNRESOLVED] intent=%s | awaiting confirmed outcome', request.intent_id)
+        else:
+            # Report the current provider state, not a possibly older response.
+            if current.status == OrderStatus.SUBMISSION_UNKNOWN:
+                logger.warning('[EXIT SUBMISSION UNRESOLVED] intent=%s | awaiting confirmed outcome', request.intent_id)
+            elif current.status == OrderStatus.REJECTED:
+                logger.warning('[PAPER ORDER REJECTED] side=SELL | reason=%s', current.reason)
+                return None
+            else:
+                logger.info('[PAPER ORDER OBSERVED] order=%s | intent=%s | side=SELL | status=%s | qty=%s | limit=%s',
+                            current.order_id, request.intent_id, current.status.value, request.quantity, request.limit_price)
+        if self._paper_working is working and working.order_id is not None:
+            self._advance_paper_order(request.limit_price, request.created_at)
+        return position_id
+
+    def _request_paper_buy_amendment(
+        self, working: PaperWorkingOrder, order: OrderObservation,
+        tick: ClassifiedTick, price: Decimal, at: datetime,
+    ) -> bool:
+        """Evaluate an explicit replay policy on the already authorized tick."""
+        ceiling = self._paper_buy_amend_ceiling_points
+        if ceiling is not None:
+            if not order.active_limit_price < price <= order.request.limit_price + ceiling:
+                return False
+            proposed = price
+        elif self._paper_buy_amend_price is not None:
+            proposed = self._paper_buy_amend_price(order, tick)
+        else:
+            return False
+        if proposed is None or proposed == order.active_limit_price:
+            return False
+        # Record the attempt before dispatch. A timeout needs provider evidence
+        # for this exact price before the simulator can resume filling the BUY.
+        proposed = decimal_value(proposed, 'paper BUY amendment price', positive=True)
+        working.entry_amendment_price = proposed
+        logger.info("[PAPER BUY AMENDMENT REQUESTED] order=%s | price=%s", order.order_id, proposed)
+        try:
+            self.executor.amend_buy_limit(order.order_id, proposed, at)
+        except Exception as exc:
+            logger.warning("[PAPER BUY AMENDMENT UNRESOLVED] order=%s | error=%s",
+                           order.order_id, type(exc).__name__)
+        self._refresh_paper_entry(at)
+        return True  # Amendment and simulated execution are separate events.
+
+    def _advance_paper_order(
+        self, price: Decimal, at: datetime, *, entry_tick: Optional[ClassifiedTick] = None,
+    ) -> None:
+        working = self._paper_working
+        # Clock events can progress an exit without incrementing the tick count.
+        # Repeated calls within the same engine event still get one attempt.
+        if working is None or working.order_id is None or working.entry_cancel_reason or (
+            working.last_attempt_tick == self._engine_tick_count
+            and working.last_attempt_at == at
+        ):
+            return
+        executor = self.executor
+        try:
+            order = executor.get_order(working.order_id)
+        except Exception as exc:
+            logger.warning('[PAPER ORDER UNAVAILABLE] error=%s', type(exc).__name__)
+            return
+        request = order.request
+        if order.observed_at > at:
+            return
+        if working.exit_request is not None:
+            current = self._observe_paper_exit(request.intent_id, order, at)
+            if current is None or self._paper_working is not working:
+                return
+            order = current  # Re-read may have advanced past the first snapshot.
+        if working.entry_request is not None or working.exit_request is not None:
+            posted = sum(fill.quantity for fill in self.position_manager.confirmed_executions
+                         if fill.order_id == order.order_id)
+            if posted != order.filled_quantity:
+                return  # Wait for explicit records, never synthesize the missing executions.
+        if (order.status not in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED)
+                or order.cancel_requested or price % request.contract.tick_size):
+            return
+        if working.entry_request is not None:
+            if request != working.entry_request:
+                return
+            amendment = order.paper_buy_amendment
+            if amendment is not None and amendment.accepted is None:
+                return
+            if working.entry_amendment_price is not None and (
+                amendment is None or amendment.price != working.entry_amendment_price
+            ):
+                return
+            if (entry_tick is not None and order.status == OrderStatus.OPEN
+                    and amendment is None and working.entry_amendment_price is None
+                    and self._request_paper_buy_amendment(working, order, entry_tick, price, at)):
+                return
+        limit = order.active_limit_price
+        if ((request.side == Side.BUY and price > limit)
+                or (request.side == Side.SELL and price < limit)):
+            return
+        working.last_attempt_tick = self._engine_tick_count
+        working.last_attempt_at = at
+        quantity = (order.remaining_quantity if self._paper_fill_quantity is None
+                    else self._paper_fill_quantity(order, price, at))
+        if type(quantity) is not int or not 0 <= quantity <= order.remaining_quantity or quantity % request.contract.lot_size:
+            raise ValueError("Paper fill scenario must return a lot-aligned quantity within the order remainder")
+        if quantity == 0:
+            return
+        if quantity == order.remaining_quantity:
+            order = executor.fill(order.order_id, price, at)
+        else:
+            order = executor.fill(order.order_id, price, at, quantity=quantity)
+        if working.entry_request is not None:
+            self._observe_paper_entry(request.intent_id, order, at)
+            return
+        self._observe_paper_exit(request.intent_id, order, at)
+
+    def _cancel_paper_entry_if_needed(
+        self, at: datetime, health: FeedHealthSnapshot, reason: Optional[str] = None,
+    ) -> None:
+        working = getattr(self, "_paper_working", None)
+        if working is None or working.entry_request is None:
+            return
+        if working.entry_cancel_reason is None:
+            if self.position_manager.daily_risk_status.get("paused"):
+                reason = "DAILY_RISK_HALT"
+            elif self._recovery_needs_operator:
+                reason = "RECOVERY_ACKNOWLEDGMENT_REQUIRED"
+            elif not health.entry_allowed and (
+                health.strategy_ready or not health.entry_streak_ready
+                or not health.current_price_trusted or not health.capital_trusted
+                or not health.reconciliation_trusted or not health.contract_snapshot_trusted
+            ):
+                reason = health.entry_reason or "ENTRY_HEALTH_CHANGED"
+            if reason is not None:
+                working.entry_cancel_reason = reason
+                logger.info("[PAPER ENTRY WITHDRAWN] intent=%s | reason=%s",
+                            working.entry_request.intent_id, reason)
+        if working.entry_cancel_reason is not None:
+            self._cancel_working_paper_order(at)
+
+    def _cancel_working_paper_order(self, at: datetime) -> bool:
+        self._refresh_paper_entry(at)
+        self._refresh_paper_exit(at)
+        working = self._paper_working
+        if working is None:
+            return True
+        if working.order_id is None:
+            return False
+        try:
+            order = self.executor.get_order(working.order_id)
+        except Exception as exc:
+            logger.warning('[PAPER ORDER UNAVAILABLE] error=%s', type(exc).__name__)
+            return False
+        if order.observed_at > at:
+            return False
+        if order.working:
+            if (order.status not in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED)
+                    or order.cancel_requested):
+                return False
+            if working.entry_request is not None:
+                if working.entry_cancel_attempted or order.order_id in self._flatten_cancel_attempted:
+                    return False
+                working.entry_cancel_attempted = True
+            # The simulator can explicitly confirm cancellation. A response
+            # fixture may leave it pending or add an execution during the call.
+            journal = getattr(self, 'intent_journal', None)
+            try:
+                if journal is None:
+                    self.executor.cancel(order.order_id, at)
+                else:
+                    journal.cancel(self.executor, order.order_id, at)
+                order = self.executor.get_order(order.order_id)
+                if order.working and order.cancel_requested and order.observed_at <= at:
+                    order = self.executor.confirm_cancel(order.order_id, at, filled_quantity=order.filled_quantity)
+            except Exception as exc:
+                if working.entry_request is None:
+                    raise
+                logger.warning("[PAPER ENTRY CANCELLATION UNRESOLVED] order=%s | error=%s",
+                               order.order_id, type(exc).__name__)
+                return False
+            if order.observed_at > at:
+                return False
+            # Apply racing fills before clearing the working order or sizing a SELL.
+            if working.entry_request is not None:
+                self._refresh_paper_entry(at)
+            else:
+                self._refresh_paper_exit(at)
+            if self._paper_working is None:
+                return True
+            if order.working:
+                return False
+            logger.info("[PAPER CANCEL CONFIRMED] order=%s | filled=%s", order.order_id, order.filled_quantity)
+        # A later response can resolve cancellation between engine events.
+        # Retire its paper intent only after all reported fills are posted.
+        posted_quantity = sum(
+            fill.quantity for fill in self.position_manager.confirmed_executions
+            if fill.order_id == order.order_id
+        )
+        if posted_quantity != order.filled_quantity:
+            return False
+        self._paper_working = None
+        return True
+
+    def _progress_paper_order(self, tick: ClassifiedTick) -> None:
+        working = self._paper_working
+        if working is None or working.order_id is None:
+            return
+        price = Decimal(str(tick.price))
+        try:
+            order = self.executor.get_order(working.order_id)
+        except Exception as exc:
+            logger.warning('[PAPER ORDER UNAVAILABLE] error=%s', type(exc).__name__)
+            return
+        if order.status == OrderStatus.SUBMISSION_UNKNOWN or order.observed_at > tick.ingest_ts:
+            return  # Neither acknowledgement nor absence of fill is known yet.
+        if (order.request.side == Side.SELL and price < order.request.limit_price
+                and (working.exit_all or not order.request.reason.startswith("Take Profit "))):
+            self._close_paper_position(working.position_id, tick.price, order.remaining_quantity,
+                                       tick.exchange_ts, order.request.reason, tick.ingest_ts, reprice=True)
+        else:
+            self._advance_paper_order(price, tick.exchange_ts)
+        if order.request.side == Side.SELL:
+            self._finalize_position_if_closed(order.request.reason)
+
+    def _open_paper_position(
+        self, *, symbol: str, entry_price: float, timestamp: datetime, checkpoint_time: datetime,
+        lots_override: Optional[int], base_sl_points_override: Optional[float],
+        entry_decision_id: Optional[str], early_failure_context: Dict[str, Any],
+        on_first_fill: Callable[[str], None],
+    ) -> Optional[str]:
+        if not entry_decision_id:
+            raise ValueError("Provider paper entry requires an approved entry decision ID")
+        plan = self.position_manager.plan_position_entry(
+            entry_price, timestamp, checkpoint_time, lots_override=lots_override,
+            base_sl_points_override=base_sl_points_override, entry_decision_id=entry_decision_id,
+        )
+        if plan is None:
+            return None
+        quantity, lot_size, stop_price = plan
+        contract = self._paper_round_trip_contract
+        if lot_size != contract.lot_size:
+            raise ValueError("Replay sizing lot size does not match the explicit paper contract")
+        position_id = self._submit_paper_order(
+            OrderRequest(f"BUY:{entry_decision_id}", self.executor.account_id, contract, Side.BUY,
+                         quantity, OrderKind.LIMIT, timestamp, Decimal(str(entry_price))),
+            entry_decision_id=entry_decision_id,
+            stop_distance=None if stop_price is None else entry_price - stop_price,
+            early_failure_context=early_failure_context,
+            on_first_fill=on_first_fill,
+        )
+        return position_id if position_id in self.position_manager.positions else None
+
+    def _close_paper_position(
+        self, position_id: str, price: float, quantity: int, timestamp: datetime,
+        reason: str, checkpoint_time: datetime, *, reprice: bool = False, partial_signal: bool = False,
+    ) -> bool:
+        if timestamp != checkpoint_time:
+            raise ValueError("Paper round-trip execution must use the replay tick time")
+        self._refresh_paper_exit(timestamp)
+        position = self.position_manager.positions.get(position_id)
+        if position is None:
+            return False
+        contract = self._paper_round_trip_contract
+        limit = Decimal(str(price))
+        if quantity <= 0 or quantity > position.current_quantity or quantity % contract.lot_size or limit % contract.tick_size:
+            return False
+        exit_all = quantity == position.current_quantity
+        working = self._paper_working
+        if working is not None:
+            if working.entry_request is not None:
+                # A valid exit also withdraws permission for the outstanding BUY.
+                working.entry_cancel_reason = working.entry_cancel_reason or reason
+            else:
+                if working.order_id is None:
+                    return False
+                try:
+                    order = self.executor.get_order(working.order_id)
+                except Exception as exc:
+                    logger.warning('[PAPER ORDER UNAVAILABLE] error=%s', type(exc).__name__)
+                    return False
+                if order.observed_at > timestamp or order.status == OrderStatus.SUBMISSION_UNKNOWN:
+                    return False
+                if working.exit_all and exit_all and limit >= order.request.limit_price:
+                    self._advance_paper_order(limit, timestamp)
+                    # A terminal rejection/cancellation is not a completed exit.
+                    return self._paper_working is None and position_id not in self.position_manager.positions
+                if not reprice and (
+                    not exit_all or (reason.startswith("Take Profit ") and not working.exit_all)
+                ):
+                    return False
+            if not self._cancel_working_paper_order(timestamp):
+                return False
+            # A racing BUY can increase the holding. Keep a partial exit's
+            # planned quantity and use the current holding for a full exit.
+            position = self.position_manager.positions.get(position_id)
+            if position is None:
+                return False
+            final_target = f"Take Profit {len(position.tp_levels)}"
+            full_exit = exit_all and not partial_signal and (
+                not reason.startswith("Take Profit ") or reason == final_target
+            )
+            quantity = position.current_quantity if full_exit else min(quantity, position.current_quantity)
+            exit_all = quantity == position.current_quantity
+        before_quantity = position.current_quantity
+        accepted = self._submit_paper_order(
+            OrderRequest(f"SELL:{position_id}:{reason}:{self._engine_tick_count}:{quantity}",
+                         self.executor.account_id, contract, Side.SELL, quantity, OrderKind.LIMIT,
+                         timestamp, limit, reason=reason),
+            position_id=position_id, exit_all=exit_all,
+        )
+        # Completion means this requested quantity actually filled, not merely
+        # that a rejected/cancelled order became terminal.
+        remaining = self.position_manager.positions.get(position_id)
+        remaining_quantity = 0 if remaining is None else remaining.current_quantity
+        return (accepted is not None and self._paper_working is None
+                and before_quantity - remaining_quantity == quantity)
 
     def _execute_signal(
         self,
@@ -499,6 +1369,19 @@ class LiveTrader:
             )
             return
         if signal.action == "BUY":
+            journal = getattr(self, 'intent_journal', None)
+            if journal is not None and journal.entry_block_reason():
+                self.strategy.cancel_pending_entry('PILOT_ENTRY_BLOCKED')
+                logger.warning('[PILOT ENTRY BLOCKED] %s', journal.entry_block_reason())
+                return
+            if self._shutdown_requested or self._flatten_reason is not None:
+                self.strategy.cancel_pending_entry("FLATTEN_IN_PROGRESS")
+                return
+            blockers = self._completion_blockers(tick.ingest_ts)
+            if blockers:
+                self.strategy.cancel_pending_entry("EXECUTION_NOT_SETTLED")
+                logger.warning("[SIGNAL REJECTED] action=BUY | execution=%s", '; '.join(blockers))
+                return
             if self._recovery_needs_operator:
                 self.strategy.cancel_pending_entry(
                     "RECOVERY_ACKNOWLEDGMENT_REQUIRED"
@@ -543,9 +1426,17 @@ class LiveTrader:
                     "reason=POSITION_ALREADY_OPEN"
                 )
                 return
+            commit = {}
+            entry_price = signal.price
+            if getattr(self, "_paper_round_trip_contract", None) is not None:
+                if not tick.price_valid or tick.price is None:
+                    self.strategy.cancel_pending_entry("ENTRY_PRICE_UNAVAILABLE")
+                    return
+                entry_price = tick.price
+                commit["commit_entry"] = self._open_paper_position
             tick_row = self._create_tick_row(
                 tick.to_strategy_mapping(),
-                signal.price,
+                entry_price,
                 trade_ts,
             )
             self.active_position_id = self.strategy.open_long(
@@ -553,14 +1444,15 @@ class LiveTrader:
                 trade_ts,
                 self.position_manager,
                 checkpoint_time=tick.ingest_ts,
+                **commit,
             )
-            if self.active_position_id:
+            if self.active_position_id and not commit:
                 qty = self.position_manager.positions[self.active_position_id].current_quantity
                 self.enqueue_executed_entry_telemetry(self.active_position_id, qty)
                 logger.info(
                     f"[SIGNAL ACCEPTED] action=BUY | [ENTRY_DECISION] "
                     f"ts={trade_ts.strftime('%Y-%m-%d %H:%M:%S')} | "
-                    f"price={float(signal.price):.2f} | qty={qty} | "
+                    f"price={float(entry_price):.2f} | qty={qty} | "
                     f"state={getattr(signal, 'state', getattr(self.strategy, 'current_reentry_state', 'UNKNOWN'))} | "
                     f"reason={signal.reason}"
                 )
@@ -619,13 +1511,19 @@ class LiveTrader:
                 close_fraction,
                 signal.reason,
             )
-            self.position_manager.close_position_partial(
+            reduce = self.position_manager.close_position_partial
+            kwargs = {}
+            if getattr(self, "_paper_round_trip_contract", None) is not None:
+                reduce = self._close_paper_position
+                kwargs["partial_signal"] = True
+            reduce(
                 self.active_position_id,
                 float(tick.price),
                 requested_quantity,
                 tick.exchange_ts,
                 signal.reason,
                 tick.ingest_ts,
+                **kwargs,
             )
             self._finalize_position_if_closed(
                 "Early CTS failure management"
@@ -673,6 +1571,10 @@ class LiveTrader:
                 raise ValueError("Stream ticks require one aware engine observed_at")
             raw_tick["ingest_ts"] = observed_at
 
+        live_risk_attached = getattr(self, '_live_risk', None) is not None
+        if live_risk_attached and raw_tick["connection_generation"] != self.source.connection_generation:
+            self._refresh_attached_live_risk(observed_at)
+            return
         tick = self.tick_classifier.classify(
             raw_tick,
             connection_generation=int(
@@ -687,7 +1589,17 @@ class LiveTrader:
                 connection_generation=tick.connection_generation,
                 as_of=tick.exchange_ts,
             )
+        # Queued entry observations are also engine events. Keep replay's
+        # current event time advancing so finalization cannot use an older ACK.
+        self._last_runtime_now = max(self._last_runtime_now or tick.ingest_ts, tick.ingest_ts)
+        self._refresh_paper_entry(tick.ingest_ts)
+        self._refresh_paper_exit(tick.ingest_ts)
+        self._invalidate_live_view_if_needed(tick.ingest_ts)
         health = self.feed_health_monitor.record_tick(tick)
+        if live_risk_attached:
+            self._live_bid.observe(tick)
+            self._refresh_attached_live_risk(tick.ingest_ts)
+            health = self.feed_health_monitor.get_snapshot()
 
         event_time = tick.exchange_ts if tick.exchange_ts is not None else tick.ingest_ts
         if self._run_start_time is None:
@@ -720,10 +1632,17 @@ class LiveTrader:
                 detail=session_exit_detail,
             )
             return
-        if self._shutdown_requested:
-            self._progress_graceful_shutdown()
+        if self._shutdown_requested or self._flatten_reason is not None:
+            self._progress_flatten(at=tick.ingest_ts)
             return
 
+        working = getattr(self, "_paper_working", None)
+        pending_buy = working if working is not None and working.entry_request is not None else None
+        if (working is not None and pending_buy is None and health.price_exit_allowed
+                and tick.exchange_ts is not None and tick.price is not None):
+            self._progress_paper_order(tick)
+        if not live_risk_attached:
+            self._refresh_daily_risk(event_time, health.price_exit_allowed)
         self.strategy.observe_classified_tick(tick)
 
         strategy_ready, readiness_reasons = (
@@ -735,23 +1654,50 @@ class LiveTrader:
             reasons=readiness_reasons,
         )
 
-        if tick.timestamp_valid:
-            signal = self.strategy.evaluate_tick(
-                tick,
-                entry_health=health,
+        evaluated_position_id = self.active_position_id
+        entry_check = None
+        if pending_buy is not None:
+            request = pending_buy.entry_request
+            entry_check = WorkingEntryCheck(
+                request.quantity // request.contract.lot_size, pending_buy.previous_entry_time,
+                allowed=False if pending_buy.entry_cancel_reason else None,
+                reason=pending_buy.entry_cancel_reason or "",
             )
-        else:
-            signal = None
+        signal = None
+        if tick.timestamp_valid:
+            if entry_check is None:
+                signal = self.strategy.evaluate_tick(tick, entry_health=health)
+            else:
+                signal = self.strategy.evaluate_tick(tick, entry_health=health, working_entry=entry_check)
+        if entry_check is not None:
+            self._cancel_paper_entry_if_needed(
+                tick.ingest_ts, health,
+                (entry_check.reason or "ENTRY_RULE_BLOCKED") if entry_check.allowed is False else None,
+            )
+            if signal is not None and signal.action == "BUY":
+                signal = None  # This tick was evaluating the original order.
 
-        self._process_existing_position(tick, health)
-        self._execute_signal(signal, tick, health)
+        self._resolve_tick_actions(
+            signal,
+            tick,
+            health,
+            evaluated_position_id=evaluated_position_id,
+        )
+        if (entry_check is not None and entry_check.allowed is True
+                and self._paper_working is pending_buy and pending_buy.entry_cancel_reason is None
+                and health.entry_allowed and tick.price is not None and tick.exchange_ts is not None):
+            self._advance_paper_order(Decimal(str(tick.price)), tick.exchange_ts, entry_tick=tick)
+        if not live_risk_attached:
+            self._refresh_daily_risk(event_time, health.price_exit_allowed)
 
     def _process_operator_event(
         self,
         event: OperatorEngineEvent,
     ) -> None:
         if event.command == "FLATTEN":
-            self.close_position(event.reason)
+            if self.config["data_source"]["kind"] != "FILE":
+                self._last_runtime_now = runtime_now()
+            self._begin_flatten(event.reason)
             return
         if event.command == "STOP":
             trigger_time = (
@@ -770,14 +1716,31 @@ class LiveTrader:
                 detail="Operator or lifecycle stop request",
             )
             return
+        if event.command == "DAILY_ALLOWANCE":
+            if self.config.get('run_profile') == 'STREAM_LIVE':
+                logger.warning("Live daily allowance requires the broker-backed risk path")
+                return
+            at = self.last_processed_time or self._last_runtime_now
+            if self.config["data_source"]["kind"] != "FILE":
+                at = runtime_now()
+            try:
+                if at is None:
+                    raise ValueError("Daily risk has not started")
+                self.position_manager.authorize_daily_allowance(
+                    event.amount, event.request_id, event.trading_date, at,
+                )
+                self._refresh_daily_risk(at, self.feed_health_monitor.get_snapshot().price_exit_allowed)
+            except ValueError as exc:
+                logger.warning("Daily allowance rejected: %s", exc)
+            return
         if event.command == "ACKNOWLEDGE_RECOVERY":
+            if getattr(getattr(self, "position_manager", None), "risk_recovery_blocked", False):
+                logger.error("Recovery cannot be acknowledged: checkpoint ownership unresolved")
+                return
             if self._recovery_needs_operator:
                 self._recovery_needs_operator = False
                 self.strategy.acknowledge_recovery()
-                logger.warning(
-                    "Operator acknowledged recovered position ownership; "
-                    "entry pause cleared"
-                )
+                logger.warning("Operator acknowledged recovered position ownership")
             return
         if event.command == "FORCE_RECONCILIATION":
             self._refresh_live_account_health(
@@ -840,47 +1803,205 @@ class LiveTrader:
                 self.active_position_id,
                 self._shutdown_detail or "NONE",
             )
-        self._progress_graceful_shutdown()
+        self._begin_flatten(self._shutdown_reason)
 
     def _progress_graceful_shutdown(self) -> None:
-        """Advance a previously requested shutdown using engine-owned state."""
+        """Compatibility entry point; Stop and Flatten share completion logic."""
         if not self._shutdown_requested:
             return
+        self._progress_flatten()
 
-        position_id = self.active_position_id
-        if (
-            position_id
-            and position_id not in self.position_manager.positions
-        ):
-            self._finalize_position_if_closed("Session Exit")
-            position_id = self.active_position_id
+    def _completion_blockers(self, at: Optional[datetime]) -> tuple[str, ...]:
+        """The single flat-and-settled check; unknown state is never flat.
 
-        if position_id:
-            if not self.close_position(
-                self._shutdown_reason,
-                timestamp=self._shutdown_trigger_time,
+        Migration boundary: PositionManager still owns normal paper trades.
+        Provider state is an additional veto, never a replacement empty book,
+        and its quantity must not be summed or posted into PositionManager.
+        Live adapters must validate broker state before returning this view.
+        """
+        journal = getattr(self, 'intent_journal', None)
+        if self.config["run_profile"] == "STREAM_LIVE":
+            view = self.broker_account_view(at) if at is not None else None
+            reasons = ("Broker account state is unavailable",) if view is None else view.completion_blockers()
+            execution_blocker = getattr(self, '_broker_execution_blocker', None)
+            if execution_blocker is not None:
+                reasons += (execution_blocker,)
+            return reasons + (() if journal is None else journal.blockers())
+        blockers = []
+        if self.active_position_id is not None or self.position_manager.positions:
+            blockers.append("Paper position is still open or not finalized")
+        if self.position_manager.risk_recovery_blocked:
+            blockers.append("Paper position ownership is unresolved")
+        if at is None:
+            return tuple(blockers + ["Execution observation time is unavailable"])
+        try:
+            orders = self.executor.orders()
+            account = self.executor.account(at)
+            if (not isinstance(orders, tuple) or not all(isinstance(o, OrderObservation) for o in orders)
+                    or not isinstance(account, AccountObservation) or account.observed_at != at
+                    or any(o.request.account_id != account.account_id or o.observed_at > at for o in orders)):
+                raise ValueError("Inconsistent or non-current execution observation")
+            if journal is not None:
+                journal.observe_orders(orders)
+            reconciliation_required = self.executor.reconciliation_required
+            if type(reconciliation_required) is not bool:
+                raise ValueError("Unknown reconciliation state")
+            if reconciliation_required:
+                blockers.append("Execution reconciliation is required")
+            if account.positions:
+                blockers.append("Execution provider still reports position exposure")
+            paper_order = getattr(self, "_paper_working", None)
+            if paper_order is not None and paper_order.order_id is None:
+                side = 'Exit' if paper_order.exit_request is not None else 'Entry'
+                blockers.append(f'{side} submission outcome is unknown; awaiting exact order identity')
+            elif paper_order is not None and not any(
+                order.order_id == paper_order.order_id and order.working for order in orders
             ):
-                logger.critical(
-                    "[SESSION EXIT] waiting for a trusted price to flatten | "
-                    "reason=%s | active_position_id=%s",
-                    self._shutdown_reason,
-                    self.active_position_id,
-                )
-                return
+                blockers.append("Paper order outcome has not been applied by the resolver")
+            for order in orders:
+                if not order.working:
+                    continue
+                if order.cancel_requested:
+                    reason = ("Waiting for execution records after cancellation" if
+                              order.cancel_confirmed_filled_quantity is not None else
+                              "Waiting for cancellation confirmation")
+                elif order.status == OrderStatus.SUBMISSION_UNKNOWN:
+                    reason = "Submission outcome is unknown"
+                elif order.order_id in self._flatten_cancel_attempted:
+                    reason = "Cancellation did not settle the order; no automatic retry"
+                else:
+                    reason = "Order is still outstanding"
+                blockers.append(f"{order.order_id}: {reason}")
+        except Exception as exc:
+            # Do not interpret a failed read, absent capability or stale snapshot
+            # as an empty account. No local counter can certify live flatness.
+            blockers.append(f"Execution provider state is unavailable ({type(exc).__name__})")
+        return tuple(blockers) + (() if journal is None else journal.blockers())
 
-        self.is_running = False
-        logger.info(
-            "[SESSION EXIT] engine loop stopping | reason=%s | "
-            "positions_flat=%s",
-            self._shutdown_reason,
-            not bool(self.active_position_id),
-        )
+    def _begin_flatten(self, reason: str) -> None:
+        """Persist an objective; a blocked close attempt does not consume it."""
+        if threading.get_ident() != self._engine_thread_id:
+            raise RuntimeError("Only the engine thread may request flattening")
+        if self._flatten_reason is None:
+            self._flatten_reason = str(reason or "Manual Flatten")
+            self._flatten_cancel_attempted.clear()
+            self.strategy.cancel_pending_entry("FLATTEN_IN_PROGRESS")
+        self._progress_flatten()
+
+    def _progress_flatten(self, *, at: Optional[datetime] = None) -> None:
+        """Advance on ticks/clocks; only settled state can complete the objective."""
+        if self._flatten_reason is None:
+            return
+        if threading.get_ident() != self._engine_thread_id:
+            raise RuntimeError("Only the engine thread may advance flattening")
+        if at is None:
+            at = (self._last_runtime_now or self.last_processed_time
+                  or self._shutdown_trigger_time or self._run_start_time)
+        journal = getattr(self, 'intent_journal', None)
+        if journal is not None and at is not None:
+            journal.request_flatten(self._flatten_reason, at)
+        live = self.config['run_profile'] == 'STREAM_LIVE'
+        if at is not None:
+            try:
+                if live:
+                    cancellation = getattr(self.executor, 'buy_cancellation', None)
+                    if journal is not None and cancellation is not None:
+                        journal.cancel_live_entry(
+                            cancellation, at=at, account_view=self.broker_account_view,
+                            request_refresh=lambda: self.source.request_account_refresh(force=True),
+                        )
+                else:
+                    self._cancel_paper_flatten_entries(at, journal)
+            except Exception as exc:
+                logger.error("[FLATTEN] entry cancellation could not progress: %s", type(exc).__name__)
+
+        # Live closes require a separately authorized broker exit intent.
+        if not live:
+            position_id = self.active_position_id
+            if (
+                position_id
+                and position_id not in self.position_manager.positions
+            ):
+                self._finalize_position_if_closed("Flatten")
+                position_id = self.active_position_id
+
+            if position_id:
+                self.close_position(self._flatten_reason, timestamp=at)
+                self._finalize_position_if_closed("Flatten")
+        blockers = self._completion_blockers(at)
+        if blockers != self.completion_blockers:
+            self.completion_blockers = blockers
+            if blockers:
+                logger.warning("[FLATTEN] waiting | %s", '; '.join(blockers))
+        if blockers:
+            return
+        if journal is not None:
+            journal.clear_flatten()
+        logger.info("[FLATTEN] flat and settled | reason=%s", self._flatten_reason)
+        self._flatten_reason = None
+        self._flatten_cancel_attempted.clear()
+        if self._stop_after_flatten:
+            self.is_running = False
+
+    def _cancel_paper_flatten_entries(self, at: datetime, journal) -> None:
+        self._refresh_paper_entry(at)
+        self._refresh_paper_exit(at)
+        paper_order = getattr(self, "_paper_working", None)
+        if (paper_order is not None and paper_order.order_id is not None
+                and self.executor.get_order(paper_order.order_id).request.side == Side.BUY):
+            self._cancel_working_paper_order(at)
+        orders = self.executor.orders()
+        if (not isinstance(orders, tuple)
+                or not all(isinstance(o, OrderObservation) for o in orders)
+                or any(o.observed_at > at for o in orders)):
+            # A newer view needs the next engine clock, not a write
+            # attempt using stale time. Do not consume the attempt yet.
+            raise ValueError("Order view is not current for this engine time")
+        for order in orders:
+            if (order.working and order.request.side == Side.BUY and not order.cancel_requested
+                    and order.order_id not in self._flatten_cancel_attempted
+                    and not (paper_order is not None and paper_order.order_id == order.order_id
+                             and paper_order.entry_cancel_attempted)):
+                # Request only. Never fabricate a cancel confirmation or
+                # resubmit an entry whose broker outcome is unknown.
+                # Mark BEFORE calling: a timeout does not prove that the
+                # cancellation was not sent. Repeated Stop is not retry permission.
+                self._flatten_cancel_attempted.add(order.order_id)
+                if journal is None:
+                    self.executor.cancel(order.order_id, at)
+                else:
+                    journal.cancel(self.executor, order.order_id, at)
 
     def _process_engine_event(self, event: EngineEvent) -> None:
         if threading.get_ident() != self._engine_thread_id:
             raise RuntimeError(
                 "Trading state may only be mutated by the authoritative engine thread"
             )
+        if isinstance(event, PaperEntryObservationEngineEvent):
+            if self.config['run_profile'] != 'FILE_PAPER' or self._paper_round_trip_contract is None:
+                raise RuntimeError('Paper entry observations cannot enter a different execution profile')
+            at = max(value for value in (event.order.observed_at, self._last_runtime_now,
+                                         self.last_processed_time) if value is not None)
+            self._last_runtime_now = at
+            self._observe_paper_entry(event.intent_id, event.order, at)
+            health = self.feed_health_monitor.on_clock(now=at, has_open_position=bool(self.active_position_id))
+            if self._flatten_reason is not None:
+                self._progress_flatten(at=at)
+            else:
+                self._cancel_paper_entry_if_needed(at, health)
+            return
+        if isinstance(event, PaperExitObservationEngineEvent):
+            if self.config['run_profile'] != 'FILE_PAPER' or self._paper_round_trip_contract is None:
+                raise RuntimeError('Paper exit observations cannot enter a different execution profile')
+            at = max(value for value in (event.order.observed_at, self._last_runtime_now,
+                                         self.last_processed_time) if value is not None)
+            self._last_runtime_now = at
+            if self._observe_paper_exit(event.intent_id, event.order, at):
+                self._finalize_position_if_closed(event.order.request.reason)
+            self.feed_health_monitor.on_clock(now=at, has_open_position=bool(self.active_position_id))
+            if self._flatten_reason is not None:
+                self._progress_flatten(at=at)
+            return
         if isinstance(event, RawTickEngineEvent):
             observed_at = None
             if self.config["data_source"]["kind"] != "FILE":
@@ -898,6 +2019,11 @@ class LiveTrader:
             self._engine_tick_count += 1
             if self._engine_tick_count == 1:
                 logger.info("[ENGINE] First queued market tick processed")
+            return
+        if isinstance(event, BrokerUpdateEvent):
+            now = runtime_now()
+            self._last_runtime_now = now
+            self._process_broker_update(event, now)
             return
         if isinstance(event, ConnectionEngineEvent):
             now = runtime_now()
@@ -1024,25 +2150,20 @@ class LiveTrader:
             end_time.isoformat() if end_time is not None else "NONE",
         )
 
-        if self.active_position_id:
-            logger.warning(
-                "[SESSION EXIT] finalizer found an open position; "
-                "attempting one last trusted-price flatten | position=%s",
-                self.active_position_id,
-            )
-            try:
-                if not self.close_position(
-                    f"{final_reason} Finalizer",
-                    timestamp=end_time,
-                ):
-                    error = (
-                        "final_flatten: no trusted price was available; "
-                        f"position {self.active_position_id} remains unresolved"
-                    )
-                    self.finalization_errors.append(error)
-                    logger.critical("[SESSION EXIT] %s", error)
-            except Exception as exc:
-                self._record_finalization_error("final_flatten", exc)
+        # EOF, run_once, or an exception can reach cleanup without a graceful
+        # Stop completing. Cleanup must report unresolved execution, not certify
+        # flatness merely because disconnect/export eventually finished.
+        self._flatten_reason = self._flatten_reason or f"{final_reason} Finalizer"
+        check_time = self._last_runtime_now or end_time
+        try:
+            self._progress_flatten(at=check_time)
+        except Exception as exc:
+            self._record_finalization_error("final_flatten", exc)
+        self.completion_blockers = self._completion_blockers(check_time)
+        if self.completion_blockers:
+            error = "execution_unresolved: " + '; '.join(self.completion_blockers)
+            self.finalization_errors.append(error)
+            logger.critical("[SESSION EXIT] %s", error)
 
         try:
             self.source.disconnect()
@@ -1130,6 +2251,7 @@ class LiveTrader:
 
         try:
             finalization_status = (
+                "STOPPED_UNRESOLVED" if self.completion_blockers else
                 "COMPLETED" if not self.finalization_errors else "COMPLETED_WITH_ERRORS"
             )
             logger.info(
@@ -1150,6 +2272,9 @@ class LiveTrader:
                 )
             )
         finally:
+            journal = getattr(self, 'intent_journal', None)
+            if journal is not None:
+                journal.close()
             self._shutdown_complete.set()
 
     def request_flatten(self, reason: str = "Manual") -> None:
@@ -1190,6 +2315,11 @@ class LiveTrader:
         """Refresh live account feeds into the FeedHealthMonitor SSOT."""
         if self.config["run_profile"] != "STREAM_LIVE":
             return
+        if getattr(self.source, 'broker_updates_active', False):
+            self._invalidate_live_view_if_needed(now)
+            self.source.request_account_refresh(force=force_reconciliation)
+            return
+        self._refresh_broker_account_view(now, force=force_reconciliation)
         try:
             observation = self.capital.refresh(
                 now,
@@ -1206,11 +2336,14 @@ class LiveTrader:
                 error=f"MARGIN_FETCH_FAILED:{exc}",
             )
 
+    def _refresh_broker_account_view(self, now: datetime, *, force: bool) -> None:
+        # Position and order reads can run independently of RMS. A later
+        # order-status notification can refresh this view directly.
         interval = float(
             self.config["feed_health"]["reconciliation_interval_sec"]
         )
         reconciliation_due = (
-            force_reconciliation
+            force
             or self._last_reconciliation_at is None
             or (now - self._last_reconciliation_at).total_seconds()
             >= interval
@@ -1218,25 +2351,17 @@ class LiveTrader:
         if not reconciliation_due:
             return
         try:
-            account_state = self.source.fetch_account_state(now)
-            matched, reason = self._compare_broker_account_state(
-                account_state
-            )
+            view = BrokerAccountView.from_response(self.source.fetch_account_state(now))
+            if view.as_of != now:
+                raise ValueError("Broker account observation does not match its request time")
+            self._broker_account = view
             self.feed_health_monitor.record_reconciliation_observation(
-                as_of=account_state["as_of"],
-                matched=matched,
-                reason=reason,
+                as_of=view.as_of,
+                matched=True,
             )
-            self._last_reconciliation_at = account_state["as_of"]
-            if not matched and self.gui_notification_callback is not None:
-                self.gui_notification_callback(
-                    "operator_critical",
-                    {
-                        "message": reason,
-                        "action": "operator_required",
-                    },
-                )
+            self._last_reconciliation_at = view.as_of
         except Exception as exc:
+            self._broker_account = None
             reason = f"BROKER_RECONCILIATION_FAILED:{exc}"
             self.feed_health_monitor.record_reconciliation_observation(
                 as_of=now,
@@ -1245,55 +2370,17 @@ class LiveTrader:
             )
             self._last_reconciliation_at = now
 
-    def _compare_broker_account_state(
-        self,
-        account_state: Mapping[str, Any],
-    ) -> tuple[bool, Optional[str]]:
-        expected: defaultdict[str, int] = defaultdict(int)
-        for position in self.position_manager.positions.values():
-            expected[str(position.symbol)] += int(position.current_quantity)
-
-        observed: defaultdict[str, int] = defaultdict(int)
-        for row in account_state["positions"]:
-            symbol = str(
-                row.get("tradingsymbol", row.get("symbol", ""))
-            ).strip()
-            if not symbol:
-                raise ValueError("Broker position has no symbol")
-            raw_quantity = row.get("netqty", row.get("net_quantity"))
-            if raw_quantity is None:
-                raise ValueError(f"Broker position {symbol} has no net quantity")
-            quantity = int(float(raw_quantity))
-            if quantity != 0:
-                observed[symbol] += quantity
-
-        terminal_statuses = {
-            "COMPLETE",
-            "COMPLETED",
-            "CANCELLED",
-            "REJECTED",
-        }
-        nonterminal_orders = []
-        for order in account_state["orders"]:
-            status = str(order.get("status", "")).strip().upper()
-            if status not in terminal_statuses:
-                nonterminal_orders.append(
-                    str(order.get("orderid", order.get("uniqueorderid", "UNKNOWN")))
-                )
-
-        if dict(expected) != dict(observed):
-            return (
-                False,
-                "BROKER_POSITION_MISMATCH:"
-                f"expected={dict(expected)},observed={dict(observed)}",
-            )
-        if nonterminal_orders:
-            return (
-                False,
-                "BROKER_NONTERMINAL_ORDERS:"
-                + ",".join(nonterminal_orders),
-            )
-        return True, None
+    def broker_account_view(self, at: datetime) -> Optional[BrokerAccountView]:
+        view = self._broker_account
+        if (getattr(self.source, 'broker_updates_active', False)
+                and not self.source.is_broker_account_current(self._broker_revision)):
+            return None
+        if view is None:
+            return None
+        age = (at - view.as_of).total_seconds()
+        if not 0 <= age <= float(self.config["feed_health"]["max_reconciliation_staleness_sec"]):
+            return None
+        return view
 
     def _reconcile_recovery(self, outcome: RecoveryOutcome) -> None:
         recovered_ids = tuple(outcome.recovered_position_ids)
@@ -1561,7 +2648,7 @@ class LiveTrader:
         return True
 
     def wait_until_stopped(self, timeout: Optional[float] = None) -> bool:
-        """Wait for disconnect, telemetry flush, and workbook finalization."""
+        """Wait for cleanup, not proof of flatness; inspect completion_blockers/errors."""
         return self._shutdown_complete.wait(timeout=timeout)
 
     def start(
@@ -1571,7 +2658,24 @@ class LiveTrader:
         performance_callback: Any = None,
     ) -> None:
         """Run the one authoritative trading-engine event loop."""
-        self.executor.preflight()
+        journal = getattr(self, 'intent_journal', None)
+        try:
+            self.executor.preflight()
+        except Exception:
+            if journal is not None:
+                journal.close()
+            raise
+        if self.config['run_profile'] == 'STREAM_LIVE' and journal is None:
+            raise RuntimeError('Live execution requires an account-scoped intent journal')
+        if journal is not None:
+            journal.ensure_open()
+            if self.config['run_profile'] == 'FILE_PAPER' and journal.state['entry_claim'] is not None:
+                known_ids = {action['order_id'] for action in journal.state['orders'].values() if action['order_id']}
+                current_ids = {order.order_id for order in self.executor.orders()}
+                if not known_ids or not known_ids.issubset(current_ids):
+                    journal.close()
+                    self.flush_entry_telemetry()
+                    raise RuntimeError('Journal recovery needs the original paper provider state; a fresh simulator cannot certify prior execution')
         self._engine_thread_id = threading.get_ident()
         self._shutdown_requested = False
         self._shutdown_reason = ""
@@ -1582,7 +2686,17 @@ class LiveTrader:
         self.last_export_path = None
         self.finalization_errors.clear()
         self._stop_after_flatten = False
+        self._flatten_reason = None
+        self._flatten_cancel_attempted = set()
+        self.completion_blockers = ()
         self.is_running = True
+        if journal is not None and journal.state['flatten'] is not None:
+            # Restart resumes the saved objective. Broker/provider observations
+            # still establish all current orders and exposure independently.
+            self._flatten_reason = journal.state['flatten']['reason']
+            self._stop_after_flatten = True
+            self._shutdown_requested = True
+            self._shutdown_reason = 'Recovered Flatten'
         self.performance_callback = performance_callback
         self.nan_streak = 0
         self.nan_threshold = self.config['strategy']['nan_streak_threshold']
@@ -1591,13 +2705,14 @@ class LiveTrader:
         self.result_box = result_box
         self.run_once = run_once
         try:
-            if self.config["run_profile"] in {"STREAM_LIVE", "STREAM_PAPER"}:
+            if self.config["run_profile"] == "STREAM_PAPER":
                 recovery_now = runtime_now()
                 self._last_runtime_now = recovery_now
                 recovery = self.position_manager.initialize_recovery(
                     recovery_now
                 )
                 self._reconcile_recovery(recovery)
+                self._refresh_daily_risk(recovery_now, False)
 
             self.source.on_tick_callback = self._enqueue_raw_tick_event
             self.source.on_connection_event = self._enqueue_connection_event
@@ -1611,6 +2726,7 @@ class LiveTrader:
                     self.capital.bind_connection(
                         self.source.get_account_connection()
                     )
+                    self.source.start_broker_updates(self._enqueue_broker_update, self.capital)
                     self._refresh_live_account_health(
                         connection_now,
                         force_reconciliation=True,
@@ -2137,13 +3253,20 @@ class LiveTrader:
                 timestamp,
                 close_timestamp,
             )
-        closed = self.position_manager.close_position_full(
-            position_id,
-            float(trusted_tick.price),
-            close_timestamp,
-            reason,
-            trusted_tick.ingest_ts,
-        )
+        if getattr(self, "_paper_round_trip_contract", None) is not None:
+            # A clock can request an exit after the trusted quote arrived.
+            # Preserve that quote's price, but submit/fill at current engine time
+            # so a preceding cancellation is never followed by a dated-back sell.
+            execution_time = timestamp if timestamp is not None else trusted_tick.ingest_ts
+            closed = self._close_paper_position(
+                position_id, float(trusted_tick.price),
+                self.position_manager.positions[position_id].current_quantity,
+                execution_time, reason, execution_time,
+            )
+        else:
+            closed = self.position_manager.close_position_full(
+                position_id, float(trusted_tick.price), close_timestamp, reason, trusted_tick.ingest_ts,
+            )
         if not closed:
             return False
 

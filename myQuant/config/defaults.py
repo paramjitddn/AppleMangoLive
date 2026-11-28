@@ -95,6 +95,15 @@ MIN_ENTRY_HEALTHY_TICKS = 10
 MAX_CONSECUTIVE_DUPLICATE_EXCHANGE_TIMESTAMPS = 5
 
 COMMON_CONFIG: Dict[str, Any] = {
+    # Narrow execution scope. These limits are policy ceilings, not target rates.
+    # Longer windows conservatively aggregate all writes until broker confirmation.
+    "broker_policy": {
+        "broker": "ANGEL_ONE",
+        "underlying": "NIFTY",
+        "product_type": "INTRADAY",
+        "validity": "DAY",
+        "write_limits": {"per_second": 9, "per_minute": 500, "per_hour": 1000},
+    },
     "runtime": {
         "engine_clock_interval_seconds": 0.1,
     },
@@ -107,8 +116,9 @@ COMMON_CONFIG: Dict[str, Any] = {
         ),
         "max_price_staleness_sec_entry": 30.0,
         "max_price_staleness_sec_monitor": 60.0,
+        "live_bid_max_age_sec": 2.0,  # Provisional age limit for the broker bid used by live risk.
         "max_clock_delta_sec": 3.0,
-        "max_price_jump_fraction": 0.20,
+        "max_price_jump_fraction": 0.30,
         "max_contract_snapshot_age_sec": 86400.0,
         "require_monotonic_exchange_timestamp": True,
         "open_position_untrusted_price_critical_sec": 60.0,
@@ -267,7 +277,7 @@ COMMON_CONFIG: Dict[str, Any] = {
         "min_warmup_ticks": 50,  # Minimum ticks before trading starts (Phase 0)
         # Add noise filter parameters
         "noise_filter_enabled": False,  # DISABLED - Count all price movements as green/red ticks
-        "noise_filter_percentage": 0.0001,  # 0.01% threshold
+        "noise_filter_percentage": 0.0001,  # LEGACY FRACTION: 0.01%; see PERCENTAGE_UNITS.md
         "noise_filter_min_ticks": 1.0,      # Minimum number of ticks to consider
         # nan/recovery thresholds (kept here for future use)
         "nan_streak_threshold": 7,
@@ -281,9 +291,11 @@ COMMON_CONFIG: Dict[str, Any] = {
         "max_positions_per_day": 500,
         "base_sl_enabled": True,
         "base_sl_points": 12.0,
+        "bsl_arming_mode": "IMMEDIATE",  # DELAYED applies only to the initial fixed BSL.
+        "bsl_arming_distance_points": 6.0,
         "tp_points": [2.0, 5.0],
         "active_tp_level": 2,
-        "tp_percents": [0.50, 0.50 ],
+        "tp_percents": [0.50, 0.50 ],  # LEGACY FRACTIONS: 50% / 50%; see PERCENTAGE_UNITS.md
         "cascading_cts_enabled": True,
         "cts_timers_seconds": [75, 75],
         "cts_soft_threshold_points": 2.0,  # Early adverse warning (2 points)
@@ -414,15 +426,17 @@ COMMON_CONFIG: Dict[str, Any] = {
         "use_trail_stop": True,
         "trail_activation_points": 3.0,
         "trail_distance_points": 8.0,
-        "risk_per_trade_percent": 5.0,
+        "risk_per_trade_percent": 10.0,  # 0 disables the extra per-trade sizing cap.
+        "daily_loss_limit_percent": 5.0,  # Percentage of available capital at session start.
+        "live_estimated_charge_per_executed_order": 30.0,  # INR estimate for live risk only.
         # Safety baseline: the first entry of each trading date is always
         # limited to two lots, independent of entry-rule classification.
         "first_trade_lots": 2,
-        "commission_percent": 0.03,
-        "commission_per_trade": 0.0,
+        "commission_percent": 0.00,
+        "commission_per_trade": 20.0,
         "tick_size": 0.05,
-        "stt_percent": 0.015,
-        "exchange_charges_percent": 0.003,
+        "stt_percent": 0.00075,
+        "exchange_charges_percent": 0.00035,
         "gst_percent": 18.0,
         # Price-Above-Exit Filter (prevents re-entry after Base SL or Trailing Stop until price recovers)
         "price_above_exit_filter_enabled": False,  # Enable filter
@@ -1029,7 +1043,7 @@ COMMON_CONFIG: Dict[str, Any] = {
         },
         "layer6_minimum_threshold": {
             "enabled": True,
-            "minimum_pct": 0.30
+            "minimum_pct": 0.30  # LEGACY FRACTION: 30%; see PERCENTAGE_UNITS.md
         }
     },
     "performance": {
@@ -1200,7 +1214,7 @@ PROFILE_CONFIG: Dict[str, Dict[str, Any]] = {
         "data_source": {
             "kind": "BROKER_STREAM",
             "exchange_type": "NFO",
-            "feed_type": "QUOTE",
+            "feed_type": "SNAP_QUOTE",
         },
         "execution": {
             "kind": "BROKER",

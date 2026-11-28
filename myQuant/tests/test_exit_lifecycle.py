@@ -13,6 +13,8 @@ from myQuant.core.liveStrategy import ModularIntradayStrategy
 from myQuant.core.position_manager import Position, PositionManager
 from myQuant.live.server_runner import UnifiedForwardTestRunner
 from myQuant.live.trader import LiveTrader, OperatorEngineEvent
+from myQuant.live.paper_executor import PaperExecutor
+from myQuant.utils.config_helper import RunProfile, create_config_from_defaults
 from myQuant.utils.clock import configure_market_timezone
 
 
@@ -51,8 +53,26 @@ class ExitLifecycleTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         configure_market_timezone("Asia/Kolkata")
 
-    def test_cutoff_is_inclusive(self) -> None:
+    def trader_fixture(self):
         trader = LiveTrader.__new__(LiveTrader)
+        trader.config = create_config_from_defaults(RunProfile.FILE_PAPER)
+        trader.executor = PaperExecutor(trader.config)
+        trader.position_manager = SimpleNamespace(positions={}, risk_recovery_blocked=False)
+        trader.strategy = SimpleNamespace(cancel_pending_entry=Mock())
+        trader._flatten_reason = None
+        trader._flatten_cancel_attempted = set()
+        trader.completion_blockers = ()
+        trader._engine_thread_id = threading.get_ident()
+        trader._last_runtime_now = None
+        trader.last_processed_time = None
+        trader._run_start_time = None
+        trader._shutdown_trigger_time = None
+        trader._shutdown_requested = False
+        trader._stop_after_flatten = False
+        return trader
+
+    def test_cutoff_is_inclusive(self) -> None:
+        trader = self.trader_fixture()
         trader.strategy = FakeSessionStrategy()
 
         self.assertIsNone(
@@ -197,7 +217,7 @@ class ExitLifecycleTests(unittest.TestCase):
             strategy.on_session_end(aware_at(15, 10))
 
     def test_shutdown_waits_for_trusted_price_then_stops(self) -> None:
-        trader = LiveTrader.__new__(LiveTrader)
+        trader = self.trader_fixture()
         trader.config = {
             "run_profile": "STREAM_PAPER",
         }
@@ -208,7 +228,7 @@ class ExitLifecycleTests(unittest.TestCase):
         trader._stop_after_flatten = False
         trader.active_position_id = "position-1"
         trader.position_manager = SimpleNamespace(
-            positions={"position-1": object()}
+            positions={"position-1": object()}, risk_recovery_blocked=False
         )
         trader.is_running = True
 
@@ -218,6 +238,7 @@ class ExitLifecycleTests(unittest.TestCase):
             closed = next(close_results)
             if closed:
                 trader.active_position_id = None
+                trader.position_manager.positions.clear()
             return closed
 
         trader.close_position = Mock(side_effect=close_position)
@@ -234,7 +255,7 @@ class ExitLifecycleTests(unittest.TestCase):
         self.assertEqual(trader.close_position.call_count, 2)
 
     def test_finalization_exports_exactly_once(self) -> None:
-        trader = LiveTrader.__new__(LiveTrader)
+        trader = self.trader_fixture()
         exporter = FakeExporter()
         source = SimpleNamespace(disconnect=Mock())
         strategy = SimpleNamespace(
@@ -276,7 +297,7 @@ class ExitLifecycleTests(unittest.TestCase):
         self.assertTrue(trader.wait_until_stopped(timeout=0))
 
     def test_finalization_records_strategy_session_end_failure(self) -> None:
-        trader = LiveTrader.__new__(LiveTrader)
+        trader = self.trader_fixture()
         end_time = aware_at(15, 10)
         trader._finalization_started = False
         trader.is_running = True
@@ -308,7 +329,7 @@ class ExitLifecycleTests(unittest.TestCase):
         )
 
     def test_finalization_records_incomplete_tick_capture(self) -> None:
-        trader = LiveTrader.__new__(LiveTrader)
+        trader = self.trader_fixture()
         end_time = aware_at(15, 10)
         trader._finalization_started = False
         trader.is_running = True
@@ -357,7 +378,7 @@ class ExitLifecycleTests(unittest.TestCase):
         )
 
     def test_stop_command_preserves_the_requested_reason(self) -> None:
-        trader = LiveTrader.__new__(LiveTrader)
+        trader = self.trader_fixture()
         trader.is_running = True
         trader._shutdown_complete = threading.Event()
         trader._engine_events = queue.SimpleQueue()

@@ -373,22 +373,31 @@ class BrokerAdapter:
         return self.connection
 
     def fetch_account_state(self, now: datetime) -> Dict[str, Any]:
-        """Fetch positions and orders for explicit engine reconciliation."""
+        """Fetch broker account facts for explicit engine reconciliation."""
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise ValueError("Broker reconciliation requires aware engine time")
         connection = self.get_account_connection()
-        positions = self._extract_broker_rows(
-            connection.position(),
-            "positions",
-        )
+        # Read orders first. An order that fills during these reads may still
+        # look open in the earlier response, which conservatively blocks entry.
         orders = self._extract_broker_rows(
             connection.orderBook(),
             "orders",
         )
+        positions = self._extract_broker_rows(
+            connection.position(),
+            "positions",
+        )
+        try:
+            trades = self._extract_broker_rows(connection.tradeBook(), "trades")
+        except Exception:
+            # An unavailable trade book must not erase confirmed exposure.
+            trades = None
         return {
             "as_of": now,
+            "account_id": self.credentials["client_code"],
             "positions": positions,
             "orders": orders,
+            "trades": trades,
         }
 
     @staticmethod
@@ -398,16 +407,20 @@ class BrokerAdapter:
     ) -> tuple[Mapping[str, Any], ...]:
         if not isinstance(response, Mapping):
             raise RuntimeError(f"Broker {label} response must be a mapping")
-        if response.get("status") is not True:
+        if response.get("status") is not True or response.get("errorcode") not in (None, ""):
             raise RuntimeError(
                 f"Broker {label} request failed: "
                 f"{response.get('message')} ({response.get('errorcode')})"
             )
         data = response.get("data")
-        if data is None:
+        # Angel One reports a successful empty book with an explicit null.
+        # Missing data or an ambiguous/error envelope still remains unknown.
+        if ("data" in response and data is None
+                and response.get("message") == "SUCCESS"
+                and response.get("errorcode") in (None, "")):
             return ()
         if not isinstance(data, list):
-            raise RuntimeError(f"Broker {label} data must be a list")
+            raise RuntimeError(f"Broker {label} data must be an explicit list")
         rows = []
         for index, row in enumerate(data):
             if not isinstance(row, Mapping):
@@ -582,7 +595,8 @@ class BrokerAdapter:
                 auth_token=session_info['jwt_token'],  # Add missing auth_token
                 symbol_tokens=symbol_tokens,
                 feed_type=self.data_source_params["feed_type"],
-                on_tick=self._handle_websocket_tick
+                on_tick=self._handle_websocket_tick,
+                run_profile=self.params["run_profile"],
             )
             
             # Set error callback for fatal error propagation
@@ -832,6 +846,9 @@ class BrokerAdapter:
             status: Status type ('connection_lost', 'reconnecting', 'connection_restored', 'connection_failed')
             details: Dictionary with status details
         """
+        if status == "invalid_snap_quote_frame":
+            self._emit_connection_event("LIVE_BID_INVALID_FRAME", details)
+            return
         if status == "connection_lost":
             self.connection_generation += 1
             self.feed_active = False # CRITICAL: Mark feed inactive immediately

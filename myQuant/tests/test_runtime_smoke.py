@@ -1,11 +1,13 @@
-from types import MappingProxyType
-from datetime import datetime, timezone
+from types import MappingProxyType, SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import Mock
 
 from myQuant.main import (
     app,
@@ -14,11 +16,14 @@ from myQuant.main import (
 )
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.contract_snapshot import CONTRACT_SNAPSHOT_SCHEMA
-from myQuant.live.profiles.stream_live import build_executor
+from myQuant.live.broker_adapter import BrokerAdapter
+from myQuant.live.feed_health_monitor import FeedHealthMonitor
+from myQuant.live.profiles.stream_live import BrokerAvailableCapital, build_executor
 from myQuant.live.runtime_composition import (
     PRODUCTION_FACTORIES,
     build_runtime_components,
 )
+from myQuant.live.trader import LiveTrader
 from myQuant.utils.config_helper import (
     RunProfile,
     config_to_json_dict,
@@ -44,6 +49,75 @@ def add_contract_snapshot(config: dict) -> dict:
         "source_row_sha256": "a" * 64,
     }
     return config
+
+
+class BrokerAccountReadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.at = datetime(2026, 11, 5, 5, 0, tzinfo=timezone.utc)
+        self.position = {"tradingsymbol": "NIFTY10NOV2624000CE", "symboltoken": "12345",
+                         "exchange": "NFO", "producttype": "INTRADAY", "netqty": "65"}
+        self.connection = Mock(spec=["position", "orderBook", "tradeBook", "rmsLimit"])
+        self.connection.tradeBook.return_value = {"status": True, "data": []}
+        self.connection.position.return_value = {"status": True, "data": [self.position]}
+        self.connection.orderBook.return_value = {"status": True, "data": []}
+        self.connection.rmsLimit.return_value = {"status": True, "data": {"availablecash": "28000.01"}}
+        adapter = BrokerAdapter.__new__(BrokerAdapter)
+        adapter.connection = self.connection
+        adapter.credentials = {"client_code": "OFFLINE-ACCOUNT"}
+        trader = LiveTrader.__new__(LiveTrader)
+        trader.config = create_config_from_defaults(RunProfile.STREAM_LIVE)
+        trader.capital = BrokerAvailableCapital(trader.config)
+        trader.capital.bind_connection(self.connection)
+        trader.feed_health_monitor = FeedHealthMonitor(trader.config)
+        trader.source = adapter
+        trader.position_manager = SimpleNamespace(
+            positions={"stale": SimpleNamespace(symbol=self.position["tradingsymbol"], current_quantity=130)},
+        )
+        trader._broker_account = None
+        trader._last_reconciliation_at = None
+        self.trader = trader
+
+    def refresh(self, at: datetime) -> None:
+        self.trader._refresh_live_account_health(at, force_reconciliation=True)
+
+    def test_broker_quantity_and_funds_override_stale_local_quantity(self) -> None:
+        self.refresh(self.at)
+        view = self.trader.broker_account_view(self.at)
+        self.assertEqual(view.account_id, "OFFLINE-ACCOUNT")
+        self.assertEqual(view.positions[0].net_quantity, 65)
+        self.assertEqual(view.positions[0].token, "12345")
+        self.assertEqual(self.trader.capital.refresh(self.at).available_capital, Decimal("28000.01"))
+        self.assertEqual(self.trader._completion_blockers(self.at), (
+            "Broker reports open exposure", "Broker trades and intraday positions need reconciliation",
+        ))
+        self.assertEqual(self.trader.position_manager.positions["stale"].current_quantity, 130)
+        self.assertEqual([call[0] for call in self.connection.mock_calls],
+                         ["orderBook", "position", "tradeBook", "rmsLimit"])
+
+    def test_open_orders_occupy_slot_even_with_zero_broker_position(self) -> None:
+        self.connection.position.return_value = {"status": True, "data": []}
+        self.connection.rmsLimit.return_value = {"status": True, "data": {"availablecash": "0"}}
+        order = {"orderid": 42, "status": "open", "orderstatus": "open", "symboltoken": None,
+                 "filledshares": "0"}
+        self.connection.orderBook.return_value = {"status": True, "data": [order]}
+        self.refresh(self.at)
+        self.assertEqual(self.trader._completion_blockers(self.at), ("Broker reports unresolved orders",))
+        order.update(status="cancelled", orderstatus="cancelled")
+        later = self.at + timedelta(seconds=1)
+        self.refresh(later)
+        self.assertEqual(self.trader._completion_blockers(later), ())
+        self.assertEqual(self.trader.capital.refresh(later).available_capital, Decimal("0"))
+
+    def test_ambiguous_failed_or_stale_broker_read_never_means_flat(self) -> None:
+        self.refresh(self.at)
+        stale = self.at + timedelta(seconds=61)
+        self.assertIsNone(self.trader.broker_account_view(stale))
+        for data in (None, [dict(self.position, netqty="0.5")], [self.position, self.position]):
+            with self.subTest(data=data):
+                self.connection.position.return_value = {"status": True, "data": data}
+                self.refresh(stale)
+                self.assertIsNone(self.trader.broker_account_view(stale))
+                self.assertEqual(self.trader._completion_blockers(stale), ("Broker account state is unavailable",))
 
 
 class RuntimeSmokeTests(unittest.TestCase):

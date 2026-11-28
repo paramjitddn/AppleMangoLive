@@ -70,8 +70,7 @@ class RulesSheetTests(unittest.TestCase):
         enabled_exit_ids = {
             row["exit_rule_id"] for row in snapshot["exit"]["rows"]
         }
-        self.assertEqual(
-            enabled_exit_ids,
+        self.assertTrue(
             {
                 "BASE_STOP_LOSS",
                 "TAKE_PROFIT_LEVELS",
@@ -79,8 +78,19 @@ class RulesSheetTests(unittest.TestCase):
                 "TRAILING_STOP",
                 "ASL_RATCHET",
                 "INTRADAY_SESSION_CUTOFF",
-            },
+            }.issubset(enabled_exit_ids)
         )
+        exit_parameters = {
+            row["exit_rule_id"]: row["parameters"]
+            for row in snapshot["exit"]["rows"]
+        }
+        parent_id = "EXIT_RESEARCH_PARENT_WIDE_GAP_BREAKDOWN"
+        if parent_id in exit_parameters:
+            self.assertIn("entry_ema_gap_over_atr>=1.1", exit_parameters[parent_id])
+            self.assertIn("current_ATR/entry_ATR>=1.5", exit_parameters[parent_id])
+        a55_id = "EXIT_RESEARCH_A55_NEG_CONTRACTION_BREAKDOWN"
+        if a55_id in exit_parameters:
+            self.assertIn("entry_ema_fast_slope_points<0.0", exit_parameters[a55_id])
 
     def test_incompatible_avoid_parent_fails_fast(self) -> None:
         entry_csv = (

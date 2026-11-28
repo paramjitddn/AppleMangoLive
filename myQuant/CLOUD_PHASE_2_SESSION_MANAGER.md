@@ -188,6 +188,40 @@ ssh @sshOptions ec2-user@127.0.0.1 "cd /home/ec2-user/pantherCloud/myQuant && do
 
 Press `Ctrl+C` in the first window when deployment verification is complete.
 
+## Automatic EC2 stop at 15:30 IST
+
+The bot's normal lifecycle stop remains the primary shutdown: it stops trading
+at the configured 15:10 IST buffer, finalizes the workbook and logs, and
+publishes artifacts. The Scheduler is a cost-control backstop that gracefully
+stops the EBS-backed EC2 instance at 15:30 IST on weekdays.
+
+The infrastructure definition is
+`infrastructure/panther-auto-stop-scheduler.yaml`. Deploy it from an
+administrator/root-authorized AWS profile in `ap-south-1`:
+
+```powershell
+aws cloudformation deploy `
+  --template-file infrastructure/panther-auto-stop-scheduler.yaml `
+  --stack-name panther-auto-stop `
+  --capabilities CAPABILITY_NAMED_IAM `
+  --region ap-south-1 `
+  --profile ADMIN_PROFILE
+```
+
+The stack creates only the `PantherEc2AutoStopRole` execution role and the
+enabled `PantherAutoStopWeekdays` schedule. The role can call only
+`ec2:StopInstances` on the configured Panther instance. Do not add this
+permission to `panther-operator`.
+
+Keep the 20-minute gap between the bot's 15:10 trading cutoff and the 15:30
+instance stop. If a future run shows finalization or transfer still pending at
+15:30, move the schedule to 15:35 or 15:40 before relying on it.
+
+EventBridge Scheduler uses a graceful EC2 stop by default. The named Docker
+volume on the EBS root disk survives a stop/start, so artifacts not yet
+downloaded can be recovered after the next start. The laptop GUI and SSM
+tunnel must remain connected for automatic download during the gap.
+
 ## Rollback
 
 Stop the SSM launcher with `Ctrl+C` and run the existing SSH forwarding command

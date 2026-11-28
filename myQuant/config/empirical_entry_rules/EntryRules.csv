@@ -1,4 +1,4 @@
-enabled,priority,rule_id,lot_multiplier,expiry_mode,allow_first_entry,entry_atr_slope_min,entry_atr_slope_max,entry_ema_gap_signed_min,entry_ema_gap_signed_max,seconds_since_last_entry_min,seconds_since_last_entry_max,entry_atr_min,entry_atr_max,adverse_recent_velocity_min,adverse_recent_velocity_max,adverse_points_recent_high_min,adverse_points_recent_high_max,adverse_points_session_high_min,adverse_points_session_high_max,entry_time_min,entry_time_max,green_ticks_min,green_ticks_max,momentum_delta_last3_min,momentum_delta_last3_max
+﻿enabled,priority,rule_id,lot_multiplier,expiry_mode,allow_first_entry,entry_atr_slope_min,entry_atr_slope_max,entry_ema_gap_signed_min,entry_ema_gap_signed_max,seconds_since_last_entry_min,seconds_since_last_entry_max,entry_atr_min,entry_atr_max,adverse_recent_velocity_min,adverse_recent_velocity_max,adverse_points_recent_high_min,adverse_points_recent_high_max,adverse_points_session_high_min,adverse_points_session_high_max,entry_time_min,entry_time_max,green_ticks_min,green_ticks_max,momentum_delta_last3_min,momentum_delta_last3_max
 FALSE,3,ENTRY_VEL_N40_N20,1,ANY,TRUE,,,,,,,,,-40,-20,,,,,,,,,,
 FALSE,4,ENTRY_ATRSLP_N050_N020_VEL_LT_N40,1,ANY,TRUE,-0.05,-0.02,,,,,,,,-40,,,,,,,,,,
 FALSE,5,ENTRY_ATRSLP_N050_N020_VEL_GE_N10,1,ANY,TRUE,-0.05,-0.02,,,,,,,-10,,,,,,,,,,,
@@ -29,3 +29,5 @@ FALSE,148,ENTRY_PARENT_MDL10_30_SH35_110_EMA040_075_ARV_N200_N70,1,ANY,TRUE,,,0.
 TRUE,149,ENTRY_P_M10_30_SH35_110_E40_75_VN200_N70_RH025_5_A40_150,1,ANY,TRUE,,,0.40,0.75,,,0.40,1.50,-200,-70,0.25,5,35,110,,,,,10,30
 TRUE,150,ENTRY_P_M10_30_SH35_110_E40_75_VN200_N70_RH14P_A40_150,1,ANY,TRUE,,,0.40,0.75,,,0.40,1.50,-200,-70,14,,35,110,,,,,10,30
 TRUE,153,ENTRY_PARENT_EMA0275_040_ATR020_035_SHLT70,1,ANY,TRUE,,,0.275,0.40,,,0.20,0.35,,,,,,70,,,,,,
+TRUE,158,ENTRY_M4_E425_750_A200_350_G4_SLP_N005_0_APM_N25_N10_VEL_GE_N25,1,ANY,TRUE,-0.005,0,0.425,0.75,,,0.20,0.35,-25,,,,,,,,4,5,,
+TRUE,159,ENTRY_APPLE_EMA000_0025_RH00_02,1,ANY,TRUE,,,0,0.025,,,,,,,0,2,,,,,,,,

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Mapping, Optional, Protocol
 
 from myQuant.utils.config_helper import RunProfile
+from myQuant.live.execution_contract import ExecutionGateway
 
 
 class TickSource(Protocol):
@@ -24,10 +26,6 @@ class TickSource(Protocol):
     def get_next_tick(self) -> Optional[Dict[str, Any]]: ...
 
 
-class ExecutionGateway(Protocol):
-    def preflight(self) -> None: ...
-
-
 class CapitalProvider(Protocol):
     def amount(self) -> float: ...
 
@@ -41,7 +39,7 @@ class CapitalProvider(Protocol):
 
 @dataclass(frozen=True)
 class CapitalObservation:
-    available_capital: float
+    available_capital: float | Decimal
     as_of: datetime
 
 

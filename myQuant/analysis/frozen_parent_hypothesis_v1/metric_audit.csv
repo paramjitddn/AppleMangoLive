@@ -1,0 +1,12 @@
+metric,source_metric,family,natural_step,non_missing
+entry_atr_slope,entry_atr_slope_num,trend,0.005,11871
+entry_ema_gap_signed,entry_ema_gap_signed_num,trend,0.025,11871
+momentum_delta_last3,momentum_delta_last3,trend,10.0,11871
+ema_gap_slope_points,ema_gap_slope_points,trend,0.02,11871
+green_ticks,green_ticks,state,1.0,11878
+entry_atr,atr,volatility,0.05,11878
+adverse_recent_velocity,adverse_recent_velocity,adverse,5.0,11870
+adverse_per_minute_last10,adverse_per_minute_last10,adverse,5.0,11862
+adverse_points_recent_high,adverse_points_recent_high,distance,0.5,11871
+adverse_points_session_high,adverse_points_session_high,distance,5.0,11871
+entry_time,entry_time_seconds,time,900.0,11878

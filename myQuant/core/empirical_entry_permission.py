@@ -42,8 +42,15 @@ Contract:
   entry_ema_gap_signed, momentum_delta_last3, ema_gap_slope_points, green_ticks,
   entry_atr, adverse_recent_velocity,
   adverse_per_minute_last10,
-  adverse_points_recent_high, adverse_points_session_high, and entry_time.
-  No aliases and no fallbacks.
+  adverse_points_recent_high, adverse_points_session_high, entry_time,
+  ema_gap_over_atr, and atr_pct_premium. No aliases and no fallbacks.
+- AvoidRules support price_above_fast_atr=(current_price-ema_fast)/entry_atr
+  and fast_slope_atr=ema_fast_slope_points/entry_atr. Nonfinite or nonpositive
+  ATR leaves these canonical snapshot features unresolved.
+- AvoidRules accept raw ema_gap_delta_last3 from the canonical entry snapshot.
+- AvoidRules also support derived atr_relative_delta5 = atr_delta_last5 /
+  entry_atr, using the current candidate ATR as denominator. Missing,
+  nonfinite, or nonpositive ATR leaves this metric unresolved.
 - Blank numeric bounds are wildcards. A populated rule bound requires the
   corresponding canonical runtime feature; missing values never match.
 - TP2 recovery state tracker removed. Future-entry recovery sizing is not part
@@ -57,12 +64,12 @@ import logging
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from myQuant.core.events import EntryContext, EntryDecision
+from myQuant.core.events import EntryContext, EntryDecision, WorkingEntryCheck
 from myQuant.utils.config_helper import (
     ConfigAccessor,
     resolve_empirical_entry_rules_csv_path,
@@ -70,6 +77,8 @@ from myQuant.utils.config_helper import (
 )
 
 logger = logging.getLogger(__name__)
+
+AVOID_METRIC_FIELDS = ('atr_delta_last5', 'momentum_quality', 'adverse_per_trade_last5', 'ema_gap_delta_last5', 'ema_fast_slope_points', 'ema_gap_over_atr', 'atr_pct_premium', 'atr_relative_delta5', 'ema_gap_delta_last3', 'price_above_fast_atr', 'fast_slope_atr', 'recent_high_distance_atr', 'bearish_ema_share_180s', 'price_range_position_180s', 'slow_slope_atr', 'entry_atr_to_median_180s', 'signed_drift_fraction_180s', 'signed_drift_fraction_30s', 'previous_parent_both_targets', 'session_high_drawdown')
 
 RULE_ID_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,63}$")
 
@@ -170,6 +179,14 @@ def _coerce_required_float(value: Any, *, field_name: str) -> float:
     return float(parsed)
 
 
+def _atr_relative_delta5(delta: Optional[float], atr: Optional[float]) -> Optional[float]:
+    """Normalize the five-step ATR delta by current ATR, without a fallback."""
+    if delta is None or atr is None or not math.isfinite(delta) or not math.isfinite(atr) or atr <= 0:
+        return None
+    ratio = delta / atr
+    return ratio if math.isfinite(ratio) else None
+
+
 @dataclass(frozen=True)
 class EmpiricalEntryFeatures:
     entry_atr_slope: Optional[float]
@@ -187,6 +204,48 @@ class EmpiricalEntryFeatures:
     adverse_points_session_high: Optional[float] = None
     adverse_points_recent_high: Optional[float] = None
     side: Optional[str] = None
+    atr_delta_last5: Optional[float] = None
+    momentum_quality: Optional[float] = None
+    adverse_per_trade_last5: Optional[float] = None
+    ema_gap_delta_last5: Optional[float] = None
+    ema_fast_slope_points: Optional[float] = None
+    ema_gap_over_atr: Optional[float] = None
+    atr_pct_premium: Optional[float] = None
+    ema_gap_delta_last3: Optional[float] = None
+    price_above_fast_atr: Optional[float] = None
+    bearish_ema_share_180s: Optional[float] = None
+    price_range_position_180s: Optional[float] = None
+    slow_slope_atr: Optional[float] = None
+    entry_atr_to_median_180s: Optional[float] = None
+    fast_slope_atr: Optional[float] = None
+    signed_drift_fraction_180s: Optional[float] = None
+    signed_drift_fraction_30s: Optional[float] = None
+    previous_parent_both_targets: Optional[float] = None
+
+    @property
+    def session_high_drawdown(self) -> Optional[float]:
+        """Fractional decline from the observed session high at entry."""
+        distance, atr, atr_pct = self.adverse_points_session_high, self.entry_atr, self.atr_pct_premium
+        if (distance is None or atr is None or atr_pct is None
+                or not all(math.isfinite(value) for value in (distance, atr, atr_pct))
+                or distance < 0 or atr <= 0 or atr_pct <= 0):
+            return None
+        price = 100.0 * atr / atr_pct
+        high = price + distance
+        return distance / high if math.isfinite(high) and high > 0 else None
+
+    @property
+    def recent_high_distance_atr(self) -> Optional[float]:
+        """Entry-time recent-high distance normalized by positive finite ATR."""
+        distance, atr = self.adverse_points_recent_high, self.entry_atr
+        if distance is None or atr is None or not math.isfinite(distance) or not math.isfinite(atr) or distance < 0 or atr <= 0:
+            return None
+        ratio = distance / atr
+        return ratio if math.isfinite(ratio) else None
+
+    @property
+    def atr_relative_delta5(self) -> Optional[float]:
+        return _atr_relative_delta5(self.atr_delta_last5, self.entry_atr)
 
 
 @dataclass(frozen=True)
@@ -877,6 +936,46 @@ class AvoidRuleRow:
     size_scalar: Optional[float]
     unresolved_policy: str
     notes: str = ""
+    atr_delta_last5_min: Optional[float] = None
+    atr_delta_last5_max: Optional[float] = None
+    momentum_quality_min: Optional[float] = None
+    momentum_quality_max: Optional[float] = None
+    adverse_per_trade_last5_min: Optional[float] = None
+    adverse_per_trade_last5_max: Optional[float] = None
+    ema_gap_delta_last5_min: Optional[float] = None
+    ema_gap_delta_last5_max: Optional[float] = None
+    price_above_fast_atr_min: Optional[float] = None
+    price_above_fast_atr_max: Optional[float] = None
+    bearish_ema_share_180s_min: Optional[float] = None
+    bearish_ema_share_180s_max: Optional[float] = None
+    price_range_position_180s_min: Optional[float] = None
+    price_range_position_180s_max: Optional[float] = None
+    slow_slope_atr_min: Optional[float] = None
+    slow_slope_atr_max: Optional[float] = None
+    entry_atr_to_median_180s_min: Optional[float] = None
+    entry_atr_to_median_180s_max: Optional[float] = None
+    signed_drift_fraction_180s_min: Optional[float] = None
+    signed_drift_fraction_180s_max: Optional[float] = None
+    signed_drift_fraction_30s_min: Optional[float] = None
+    signed_drift_fraction_30s_max: Optional[float] = None
+    previous_parent_both_targets_min: Optional[float] = None
+    previous_parent_both_targets_max: Optional[float] = None
+    session_high_drawdown_min: Optional[float] = None
+    session_high_drawdown_max: Optional[float] = None
+    recent_high_distance_atr_min: Optional[float] = None
+    recent_high_distance_atr_max: Optional[float] = None
+    fast_slope_atr_min: Optional[float] = None
+    fast_slope_atr_max: Optional[float] = None
+    ema_fast_slope_points_min: Optional[float] = None
+    ema_fast_slope_points_max: Optional[float] = None
+    ema_gap_over_atr_min: Optional[float] = None
+    ema_gap_over_atr_max: Optional[float] = None
+    atr_pct_premium_min: Optional[float] = None
+    atr_pct_premium_max: Optional[float] = None
+    atr_relative_delta5_min: Optional[float] = None
+    atr_relative_delta5_max: Optional[float] = None
+    ema_gap_delta_last3_min: Optional[float] = None
+    ema_gap_delta_last3_max: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -962,11 +1061,20 @@ class CsvAvoidRuleSet:
     UNRESOLVED_POLICIES = {"IGNORE", "WARN_ONLY", "BLOCK"}
     RULE_ID_RE = re.compile(r"^[A-Z0-9_\-]+$")
 
+    OPTIONAL_COLUMNS |= {f"{metric}_{bound}" for metric in AVOID_METRIC_FIELDS for bound in ("min", "max")}
+
     def __init__(self, *, csv_path: str):
         self.csv_path = self._resolve_path(csv_path)
         self.rows = self._load_rows()
         self.active_rows = [row for row in self.rows if row.enabled]
         self._validate_rows()
+        for row in self.active_rows:
+            if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP":
+                target = "ENTRY_P1_EMA015_0225_RH03_13_SH05_15_G6_MOM00_30"
+                if (row.action != "BLOCK" or row.applies_to_entry_rule != target
+                        or row.entry_atr_slope_min is None or row.atr_relative_delta5_min is None
+                        or row.ema_gap_over_atr_min is None):
+                    raise ValueError("P1 falling-price requalification row has invalid configuration")
 
     @staticmethod
     def _resolve_path(csv_path: str) -> Path:
@@ -1035,6 +1143,46 @@ class CsvAvoidRuleSet:
                         size_scalar=_parse_optional_float(raw["size_scalar"], field_name=f"line {line_no}.size_scalar"),
                         unresolved_policy=_norm(raw["unresolved_policy"] or "WARN_ONLY"),
                         notes=str(raw["notes"] or "").strip(),
+                        atr_delta_last5_min=_parse_optional_float(raw.get("atr_delta_last5_min"), field_name=f"line {line_no}.atr_delta_last5_min"),
+                        atr_delta_last5_max=_parse_optional_float(raw.get("atr_delta_last5_max"), field_name=f"line {line_no}.atr_delta_last5_max"),
+                        momentum_quality_min=_parse_optional_float(raw.get("momentum_quality_min"), field_name=f"line {line_no}.momentum_quality_min"),
+                        momentum_quality_max=_parse_optional_float(raw.get("momentum_quality_max"), field_name=f"line {line_no}.momentum_quality_max"),
+                        adverse_per_trade_last5_min=_parse_optional_float(raw.get("adverse_per_trade_last5_min"), field_name=f"line {line_no}.adverse_per_trade_last5_min"),
+                        adverse_per_trade_last5_max=_parse_optional_float(raw.get("adverse_per_trade_last5_max"), field_name=f"line {line_no}.adverse_per_trade_last5_max"),
+                        ema_gap_delta_last5_min=_parse_optional_float(raw.get("ema_gap_delta_last5_min"), field_name=f"line {line_no}.ema_gap_delta_last5_min"),
+                        ema_gap_delta_last5_max=_parse_optional_float(raw.get("ema_gap_delta_last5_max"), field_name=f"line {line_no}.ema_gap_delta_last5_max"),
+                        price_above_fast_atr_min=_parse_optional_float(raw.get("price_above_fast_atr_min"), field_name=f"line {line_no}.price_above_fast_atr_min"),
+                        price_above_fast_atr_max=_parse_optional_float(raw.get("price_above_fast_atr_max"), field_name=f"line {line_no}.price_above_fast_atr_max"),
+                        bearish_ema_share_180s_min=_parse_optional_float(raw.get("bearish_ema_share_180s_min"), field_name=f"line {line_no}.bearish_ema_share_180s_min"),
+                        bearish_ema_share_180s_max=_parse_optional_float(raw.get("bearish_ema_share_180s_max"), field_name=f"line {line_no}.bearish_ema_share_180s_max"),
+                        price_range_position_180s_min=_parse_optional_float(raw.get("price_range_position_180s_min"), field_name=f"line {line_no}.price_range_position_180s_min"),
+                        price_range_position_180s_max=_parse_optional_float(raw.get("price_range_position_180s_max"), field_name=f"line {line_no}.price_range_position_180s_max"),
+                        slow_slope_atr_min=_parse_optional_float(raw.get("slow_slope_atr_min"), field_name=f"line {line_no}.slow_slope_atr_min"),
+                        slow_slope_atr_max=_parse_optional_float(raw.get("slow_slope_atr_max"), field_name=f"line {line_no}.slow_slope_atr_max"),
+                        entry_atr_to_median_180s_min=_parse_optional_float(raw.get("entry_atr_to_median_180s_min"), field_name=f"line {line_no}.entry_atr_to_median_180s_min"),
+                        entry_atr_to_median_180s_max=_parse_optional_float(raw.get("entry_atr_to_median_180s_max"), field_name=f"line {line_no}.entry_atr_to_median_180s_max"),
+                        signed_drift_fraction_180s_min=_parse_optional_float(raw.get("signed_drift_fraction_180s_min"), field_name=f"line {line_no}.signed_drift_fraction_180s_min"),
+                        signed_drift_fraction_180s_max=_parse_optional_float(raw.get("signed_drift_fraction_180s_max"), field_name=f"line {line_no}.signed_drift_fraction_180s_max"),
+                        signed_drift_fraction_30s_min=_parse_optional_float(raw.get("signed_drift_fraction_30s_min"), field_name=f"line {line_no}.signed_drift_fraction_30s_min"),
+                        signed_drift_fraction_30s_max=_parse_optional_float(raw.get("signed_drift_fraction_30s_max"), field_name=f"line {line_no}.signed_drift_fraction_30s_max"),
+                        previous_parent_both_targets_min=_parse_optional_float(raw.get("previous_parent_both_targets_min"), field_name=f"line {line_no}.previous_parent_both_targets_min"),
+                        previous_parent_both_targets_max=_parse_optional_float(raw.get("previous_parent_both_targets_max"), field_name=f"line {line_no}.previous_parent_both_targets_max"),
+                        session_high_drawdown_min=_parse_optional_float(raw.get("session_high_drawdown_min"), field_name=f"line {line_no}.session_high_drawdown_min"),
+                        session_high_drawdown_max=_parse_optional_float(raw.get("session_high_drawdown_max"), field_name=f"line {line_no}.session_high_drawdown_max"),
+                        recent_high_distance_atr_min=_parse_optional_float(raw.get("recent_high_distance_atr_min"), field_name=f"line {line_no}.recent_high_distance_atr_min"),
+                        recent_high_distance_atr_max=_parse_optional_float(raw.get("recent_high_distance_atr_max"), field_name=f"line {line_no}.recent_high_distance_atr_max"),
+                        fast_slope_atr_min=_parse_optional_float(raw.get("fast_slope_atr_min"), field_name=f"line {line_no}.fast_slope_atr_min"),
+                        fast_slope_atr_max=_parse_optional_float(raw.get("fast_slope_atr_max"), field_name=f"line {line_no}.fast_slope_atr_max"),
+                        ema_fast_slope_points_min=_parse_optional_float(raw.get("ema_fast_slope_points_min"), field_name=f"line {line_no}.ema_fast_slope_points_min"),
+                        ema_fast_slope_points_max=_parse_optional_float(raw.get("ema_fast_slope_points_max"), field_name=f"line {line_no}.ema_fast_slope_points_max"),
+                        ema_gap_over_atr_min=_parse_optional_float(raw.get("ema_gap_over_atr_min"), field_name=f"line {line_no}.ema_gap_over_atr_min"),
+                        ema_gap_over_atr_max=_parse_optional_float(raw.get("ema_gap_over_atr_max"), field_name=f"line {line_no}.ema_gap_over_atr_max"),
+                        atr_pct_premium_min=_parse_optional_float(raw.get("atr_pct_premium_min"), field_name=f"line {line_no}.atr_pct_premium_min"),
+                        atr_pct_premium_max=_parse_optional_float(raw.get("atr_pct_premium_max"), field_name=f"line {line_no}.atr_pct_premium_max"),
+                        atr_relative_delta5_min=_parse_optional_float(raw.get("atr_relative_delta5_min"), field_name=f"line {line_no}.atr_relative_delta5_min"),
+                        atr_relative_delta5_max=_parse_optional_float(raw.get("atr_relative_delta5_max"), field_name=f"line {line_no}.atr_relative_delta5_max"),
+                        ema_gap_delta_last3_min=_parse_optional_float(raw.get("ema_gap_delta_last3_min"), field_name=f"line {line_no}.ema_gap_delta_last3_min"),
+                        ema_gap_delta_last3_max=_parse_optional_float(raw.get("ema_gap_delta_last3_max"), field_name=f"line {line_no}.ema_gap_delta_last3_max"),
                     )
                 )
 
@@ -1076,6 +1224,7 @@ class CsvAvoidRuleSet:
                 "adverse_per_minute_last10",
                 "adverse_points_session_high",
                 "adverse_points_recent_high",
+                *AVOID_METRIC_FIELDS,
             ]:
                 lo = getattr(row, f"{stem}_min")
                 hi = getattr(row, f"{stem}_max")
@@ -1144,7 +1293,7 @@ class CsvAvoidRuleSet:
         }
         return actual in aliases.get(target, {target})
 
-    FUNNEL_SCHEMA_VERSION = "EPE_AVOID_RULE_FUNNEL_V1"
+    FUNNEL_SCHEMA_VERSION = "EPE_AVOID_RULE_FUNNEL_V2"
     FUNNEL_STAGE_ORDER = (
         "applies_to_entry_rule",
         "side",
@@ -1159,6 +1308,7 @@ class CsvAvoidRuleSet:
         "adverse_per_minute_last10",
         "adverse_points_session_high",
         "adverse_points_recent_high",
+        *AVOID_METRIC_FIELDS,
     )
 
     def _row_funnel_result(
@@ -1255,6 +1405,17 @@ class CsvAvoidRuleSet:
             ),
         ]
 
+        # Evaluate the same native entry-time metrics used by the research profiles.
+        # Missing values remain unresolved; WARN_ONLY rows do not block on missing data.
+        for metric in AVOID_METRIC_FIELDS:
+            applied = self._range_uses(row, metric)
+            stage_specs.append((
+                metric, applied,
+                self._value_in_optional_range(getattr(features, metric),
+                    getattr(row, f"{metric}_min"), getattr(row, f"{metric}_max")),
+                "RANGE" if applied else "WILDCARD",
+            ))
+
         cumulative_passed = True
         first_failed_stage = ""
         unresolved_field = ""
@@ -1334,6 +1495,9 @@ class CsvAvoidRuleSet:
         evaluated_rows: List[Tuple[AvoidRuleRow, bool, bool, str]] = []
         rule_results: List[Dict[str, Any]] = []
         for row in self.active_rows:
+            if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP":
+                # This row has an additional rolling-price and recovery policy.
+                continue
             matches, unresolved, unresolved_field, funnel = self._row_funnel_result(
                 row,
                 features,
@@ -1679,6 +1843,14 @@ class EmpiricalEntryPermission:
                     )
 
         self.market_features: Dict[str, Any] = {
+            "atr_delta_last5": None,
+            "atr_relative_delta5": None,
+            "momentum_quality": None,
+            "adverse_per_trade_last5": None,
+            "ema_gap_delta_last5": None,
+            "ema_gap_delta_last3": None,
+            "ema_fast_slope_points": None,
+
             "entry_atr_slope": None,
             "entry_ema_gap_signed": None,
             "momentum_delta_last3": None,
@@ -1893,6 +2065,8 @@ class EmpiricalEntryPermission:
         return json.loads(json.dumps(self._rule_match_funnel))
 
     def on_session_start(self) -> None:
+        self.p1_requalification_armed = False
+        self.p1_signed_drift_fraction = None
         self.clear_last_entry_reference()
         self.last_context = None
         self.market_features["entry_atr_slope"] = None
@@ -1906,6 +2080,8 @@ class EmpiricalEntryPermission:
         self.market_features["adverse_points_session_high"] = None
         self.market_features["adverse_points_recent_high"] = None
         self.market_features["side"] = None
+        for metric in AVOID_METRIC_FIELDS:
+            self.market_features[metric] = None
         self._market_features_updated = False
         self._reset_rule_match_funnel()
 
@@ -1972,6 +2148,7 @@ class EmpiricalEntryPermission:
             "adverse_per_minute_last10",
             "adverse_points_session_high",
             "adverse_points_recent_high",
+            *AVOID_METRIC_FIELDS,
         ):
             self.market_features[key] = None
         self.market_features["side"] = None
@@ -1990,6 +2167,23 @@ class EmpiricalEntryPermission:
         adverse_per_minute_last10: Any = None,
         adverse_points_session_high: Any = None,
         adverse_points_recent_high: Any = None,
+        atr_delta_last5: Any = None,
+        momentum_quality: Any = None,
+        adverse_per_trade_last5: Any = None,
+        ema_gap_delta_last5: Any = None,
+        ema_gap_delta_last3: Any = None,
+        ema_fast_slope_points: Any = None,
+        ema_gap_over_atr: Any = None,
+        atr_pct_premium: Any = None,
+        price_above_fast_atr: Any = None,
+        bearish_ema_share_180s: Any = None,
+        price_range_position_180s: Any = None,
+        slow_slope_atr: Any = None,
+        entry_atr_to_median_180s: Any = None,
+        fast_slope_atr: Any = None,
+        signed_drift_fraction_180s: Any = None,
+        signed_drift_fraction_30s: Any = None,
+        previous_parent_both_targets: Any = None,
         side: Any = None,
     ) -> None:
         # Atomic update contract:
@@ -2007,6 +2201,7 @@ class EmpiricalEntryPermission:
             "adverse_per_minute_last10",
             "adverse_points_session_high",
             "adverse_points_recent_high",
+            *AVOID_METRIC_FIELDS,
         ):
             self.market_features[key] = None
         self.market_features["side"] = None
@@ -2052,6 +2247,33 @@ class EmpiricalEntryPermission:
             field_name="adverse_points_recent_high",
         )
 
+        parsed_avoid_metrics = {
+            name: _parse_optional_float(value, field_name=name)
+            for name, value in {
+                "atr_delta_last5": atr_delta_last5,
+                "momentum_quality": momentum_quality,
+                "adverse_per_trade_last5": adverse_per_trade_last5,
+                "ema_gap_delta_last5": ema_gap_delta_last5,
+                "ema_gap_delta_last3": ema_gap_delta_last3,
+                "ema_fast_slope_points": ema_fast_slope_points,
+                "ema_gap_over_atr": ema_gap_over_atr,
+                "atr_pct_premium": atr_pct_premium,
+                "price_above_fast_atr": price_above_fast_atr,
+                "bearish_ema_share_180s": bearish_ema_share_180s,
+                "price_range_position_180s": price_range_position_180s,
+                "slow_slope_atr": slow_slope_atr,
+                "entry_atr_to_median_180s": entry_atr_to_median_180s,
+                "fast_slope_atr": fast_slope_atr,
+                "signed_drift_fraction_180s": signed_drift_fraction_180s,
+                "signed_drift_fraction_30s": signed_drift_fraction_30s,
+                "previous_parent_both_targets": previous_parent_both_targets,
+            }.items()
+        }
+
+        parsed_avoid_metrics["atr_relative_delta5"] = _atr_relative_delta5(
+            parsed_avoid_metrics["atr_delta_last5"], parsed_entry_atr
+        )
+        self.market_features.update(parsed_avoid_metrics)
         self.market_features["entry_atr_slope"] = parsed_atr_slope
         self.market_features["entry_ema_gap_signed"] = parsed_ema_gap_signed
         self.market_features["momentum_delta_last3"] = parsed_momentum_delta_last3
@@ -2103,7 +2325,7 @@ class EmpiricalEntryPermission:
                     return f"STRICT_FEATURE_VALIDATION_FAILED_MISSING_{feature_name.upper()}"
         return None
 
-    def _build_features(self, *, allow_missing: bool = False) -> EmpiricalEntryFeatures:
+    def _build_features(self, *, previous_entry_time: Optional[datetime], allow_missing: bool = False) -> EmpiricalEntryFeatures:
         if self.last_context is None and not allow_missing:
             raise ValueError("Cannot build empirical features without runtime context")
         atr_slope = self.market_features["entry_atr_slope"]
@@ -2120,10 +2342,10 @@ class EmpiricalEntryPermission:
                 + context_timestamp.second
             )
 
-        is_first_entry = self.last_entry_time is None
+        is_first_entry = previous_entry_time is None
         seconds_since_last_entry: Optional[int] = None
         if not is_first_entry and isinstance(context_timestamp, datetime):
-            delta = context_timestamp - self.last_entry_time
+            delta = context_timestamp - previous_entry_time
             seconds_since_last_entry = int(delta.total_seconds())
             if seconds_since_last_entry < 0:
                 if not allow_missing:
@@ -2145,6 +2367,23 @@ class EmpiricalEntryPermission:
             adverse_per_minute_last10=self.market_features.get("adverse_per_minute_last10"),
             adverse_points_session_high=self.market_features.get("adverse_points_session_high"),
             adverse_points_recent_high=self.market_features.get("adverse_points_recent_high"),
+            atr_delta_last5=self.market_features.get("atr_delta_last5"),
+            momentum_quality=self.market_features.get("momentum_quality"),
+            adverse_per_trade_last5=self.market_features.get("adverse_per_trade_last5"),
+            ema_gap_delta_last5=self.market_features.get("ema_gap_delta_last5"),
+            ema_gap_delta_last3=self.market_features.get("ema_gap_delta_last3"),
+            ema_fast_slope_points=self.market_features.get("ema_fast_slope_points"),
+            ema_gap_over_atr=self.market_features.get("ema_gap_over_atr"),
+            atr_pct_premium=self.market_features.get("atr_pct_premium"),
+            price_above_fast_atr=self.market_features.get("price_above_fast_atr"),
+            bearish_ema_share_180s=self.market_features.get("bearish_ema_share_180s"),
+            price_range_position_180s=self.market_features.get("price_range_position_180s"),
+            slow_slope_atr=self.market_features.get("slow_slope_atr"),
+            entry_atr_to_median_180s=self.market_features.get("entry_atr_to_median_180s"),
+            fast_slope_atr=self.market_features.get("fast_slope_atr"),
+            signed_drift_fraction_180s=self.market_features.get("signed_drift_fraction_180s"),
+            signed_drift_fraction_30s=self.market_features.get("signed_drift_fraction_30s"),
+            previous_parent_both_targets=self.market_features.get("previous_parent_both_targets"),
             side=self.market_features.get("side"),
         )
 
@@ -2153,6 +2392,7 @@ class EmpiricalEntryPermission:
         *,
         base_lots: int,
         entry_decision_id: Optional[str],
+        previous_entry_time: Optional[datetime],
     ) -> Dict[str, Any]:
         """Build non-blocking entry telemetry while EPE permission is disabled.
 
@@ -2161,7 +2401,7 @@ class EmpiricalEntryPermission:
         observational inputs are reported explicitly and never block entry.
         """
         context_timestamp = getattr(self.last_context, "timestamp", None)
-        is_first_entry = self.last_entry_time is None
+        is_first_entry = previous_entry_time is None
         entry_time_seconds: Optional[int] = None
         seconds_since_last_entry: Optional[int] = None
         spacing_status = "FIRST_ENTRY" if is_first_entry else "UNAVAILABLE"
@@ -2174,7 +2414,7 @@ class EmpiricalEntryPermission:
                 + context_timestamp.second
             )
             if not is_first_entry:
-                delta_seconds = int((context_timestamp - self.last_entry_time).total_seconds())
+                delta_seconds = int((context_timestamp - previous_entry_time).total_seconds())
                 if delta_seconds >= 0:
                     seconds_since_last_entry = delta_seconds
                     spacing_status = "AVAILABLE"
@@ -2222,6 +2462,13 @@ class EmpiricalEntryPermission:
             "entry_atr": self.market_features.get("entry_atr"),
             "adverse_recent_velocity": self.market_features.get("adverse_recent_velocity"),
             "adverse_per_minute_last10": self.market_features.get("adverse_per_minute_last10"),
+            "atr_delta_last5": self.market_features.get("atr_delta_last5"),
+            "atr_relative_delta5": self.market_features.get("atr_relative_delta5"),
+            "momentum_quality": self.market_features.get("momentum_quality"),
+            "adverse_per_trade_last5": self.market_features.get("adverse_per_trade_last5"),
+            "ema_gap_delta_last5": self.market_features.get("ema_gap_delta_last5"),
+            "ema_gap_delta_last3": self.market_features.get("ema_gap_delta_last3"),
+            "ema_fast_slope_points": self.market_features.get("ema_fast_slope_points"),
             "adverse_points_session_high": self.market_features.get("adverse_points_session_high"),
             "adverse_points_recent_high": self.market_features.get("adverse_points_recent_high"),
             "side": self.market_features.get("side"),
@@ -2280,8 +2527,15 @@ class EmpiricalEntryPermission:
         self.last_decision = decision
         return decision
 
-    def evaluate_entry(self, base_lots: int, base_bsl_points: Optional[float] = None, entry_decision_id: Optional[str] = None) -> EntryDecision:
+    def evaluate_entry(
+        self, base_lots: int, base_bsl_points: Optional[float] = None,
+        entry_decision_id: Optional[str] = None, *,
+        working_entry: Optional[WorkingEntryCheck] = None,
+    ) -> EntryDecision:
         base_lots_int = int(base_lots or 0)
+        previous_entry_time = (
+            self.last_entry_time if working_entry is None else working_entry.previous_entry_time
+        )
         if not self.enabled:
             return self._decision(
                 allowed=True,
@@ -2292,6 +2546,7 @@ class EmpiricalEntryPermission:
                 telemetry=self._disabled_observation_telemetry(
                     base_lots=base_lots_int,
                     entry_decision_id=entry_decision_id,
+                    previous_entry_time=previous_entry_time,
                 ),
                 size_scalar=1.0,
             )
@@ -2333,7 +2588,7 @@ class EmpiricalEntryPermission:
         # baseline trade; it affects the positive classification result only.
         if (
             self.entry_rules_mode == "ALLOW_LIST"
-            and self.last_entry_time is None
+            and previous_entry_time is None
             and self.rule_set is not None
             and not self.rule_set.has_first_entry_eligible_rules()
         ):
@@ -2366,6 +2621,13 @@ class EmpiricalEntryPermission:
                     "entry_atr": self.market_features.get("entry_atr"),
                     "adverse_recent_velocity": self.market_features.get("adverse_recent_velocity"),
                     "adverse_per_minute_last10": self.market_features.get("adverse_per_minute_last10"),
+                    "atr_delta_last5": self.market_features.get("atr_delta_last5"),
+                    "atr_relative_delta5": self.market_features.get("atr_relative_delta5"),
+                    "momentum_quality": self.market_features.get("momentum_quality"),
+                    "adverse_per_trade_last5": self.market_features.get("adverse_per_trade_last5"),
+                    "ema_gap_delta_last5": self.market_features.get("ema_gap_delta_last5"),
+                    "ema_gap_delta_last3": self.market_features.get("ema_gap_delta_last3"),
+                    "ema_fast_slope_points": self.market_features.get("ema_fast_slope_points"),
                     "adverse_points_session_high": self.market_features.get("adverse_points_session_high"),
                     "adverse_points_recent_high": self.market_features.get("adverse_points_recent_high"),
                     "side": self.market_features.get("side"),
@@ -2413,6 +2675,13 @@ class EmpiricalEntryPermission:
                     "entry_atr": self.market_features.get("entry_atr"),
                     "adverse_recent_velocity": self.market_features.get("adverse_recent_velocity"),
                     "adverse_per_minute_last10": self.market_features.get("adverse_per_minute_last10"),
+                    "atr_delta_last5": self.market_features.get("atr_delta_last5"),
+                    "atr_relative_delta5": self.market_features.get("atr_relative_delta5"),
+                    "momentum_quality": self.market_features.get("momentum_quality"),
+                    "adverse_per_trade_last5": self.market_features.get("adverse_per_trade_last5"),
+                    "ema_gap_delta_last5": self.market_features.get("ema_gap_delta_last5"),
+                    "ema_gap_delta_last3": self.market_features.get("ema_gap_delta_last3"),
+                    "ema_fast_slope_points": self.market_features.get("ema_fast_slope_points"),
                     "adverse_points_session_high": self.market_features.get("adverse_points_session_high"),
                     "adverse_points_recent_high": self.market_features.get("adverse_points_recent_high"),
                     "side": self.market_features.get("side"),
@@ -2436,6 +2705,7 @@ class EmpiricalEntryPermission:
         # Entry rows cannot classify when required inputs are absent, while each
         # Avoid row applies its own unresolved_policy. No values are fabricated.
         features = self._build_features(
+            previous_entry_time=previous_entry_time,
             allow_missing=self.entry_rules_mode == "CLASSIFY_ONLY",
         )
         matched, rule_match_funnel = self.rule_set.match_with_funnel(features)
@@ -2462,6 +2732,23 @@ class EmpiricalEntryPermission:
             "entry_atr": features.entry_atr,
             "adverse_recent_velocity": features.adverse_recent_velocity,
             "adverse_per_minute_last10": features.adverse_per_minute_last10,
+            "atr_delta_last5": features.atr_delta_last5,
+            "atr_relative_delta5": features.atr_relative_delta5,
+            "momentum_quality": features.momentum_quality,
+            "adverse_per_trade_last5": features.adverse_per_trade_last5,
+            "ema_gap_delta_last5": features.ema_gap_delta_last5,
+            "ema_gap_delta_last3": features.ema_gap_delta_last3,
+            "ema_fast_slope_points": features.ema_fast_slope_points,
+            "price_above_fast_atr": features.price_above_fast_atr,
+            "bearish_ema_share_180s": features.bearish_ema_share_180s,
+            "price_range_position_180s": features.price_range_position_180s,
+            "slow_slope_atr": features.slow_slope_atr,
+            "entry_atr_to_median_180s": features.entry_atr_to_median_180s,
+            "fast_slope_atr": features.fast_slope_atr,
+            "signed_drift_fraction_180s": features.signed_drift_fraction_180s,
+            "signed_drift_fraction_30s": features.signed_drift_fraction_30s,
+            "session_high_drawdown": features.session_high_drawdown,
+            "recent_high_distance_atr": features.recent_high_distance_atr,
             "adverse_points_session_high": features.adverse_points_session_high,
             "adverse_points_recent_high": features.adverse_points_recent_high,
             "side": features.side,
@@ -2489,6 +2776,28 @@ class EmpiricalEntryPermission:
                 matched_entry_rule_id=avoid_match_target,
                 base_lots=base_lots_int,
             )
+            p1_rows = [row for row in self.avoid_rule_set.active_rows
+                       if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP"]
+            if p1_rows and not avoid_decision.blocked:
+                row = p1_rows[0]
+                if avoid_match_target == row.applies_to_entry_rule:
+                    drift = getattr(self, "p1_signed_drift_fraction", None)
+                    inputs = (drift, features.entry_atr_slope, features.atr_relative_delta5,
+                              features.ema_gap_over_atr)
+                    valid = all(value is not None and math.isfinite(value) for value in inputs)
+                    initial = (valid and drift <= -0.35
+                               and features.entry_atr_slope >= row.entry_atr_slope_min
+                               and features.atr_relative_delta5 >= row.atr_relative_delta5_min
+                               and features.ema_gap_over_atr >= row.ema_gap_over_atr_min)
+                    if initial:
+                        self.p1_requalification_armed = True
+                    if initial or getattr(self, "p1_requalification_armed", False):
+                        reason = "FALLING_PRICE_VETO" if initial else "AWAITING_EMA_REQUALIFICATION"
+                        telemetry = dict(avoid_decision.telemetry, avoid_action="BLOCK",
+                                         avoid_rule_ids=[row.avoid_rule_id], avoid_reasons=[reason])
+                        avoid_decision = replace(avoid_decision, action="BLOCK",
+                                                 matched_rule_ids=(row.avoid_rule_id,),
+                                                 matched_reasons=(reason,), telemetry=telemetry)
             if avoid_decision.blocked:
                 blocked_rule = (
                     avoid_decision.matched_rule_ids[0]

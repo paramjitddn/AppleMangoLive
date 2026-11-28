@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import logging
 from typing import Any, Callable, Dict, Mapping, Optional
+from myQuant.live.paper_executor import PaperExecutor
 
 
 logger = logging.getLogger(__name__)
@@ -61,11 +62,6 @@ class FileTickSource:
         return None
 
 
-class PaperExecutor:
-    def preflight(self) -> None:
-        return None
-
-
 class DummyCapital:
     def __init__(self, config: Mapping[str, Any]) -> None:
         self._dummy_capital = float(
@@ -88,7 +84,7 @@ def build_source(config: Mapping[str, Any]) -> FileTickSource:
 
 
 def build_executor(config: Mapping[str, Any]) -> PaperExecutor:
-    return PaperExecutor()
+    return PaperExecutor(config)
 
 
 def build_capital(config: Mapping[str, Any]) -> DummyCapital:

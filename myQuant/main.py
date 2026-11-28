@@ -276,6 +276,8 @@ async def get_status():
         "status": state.lifecycle_status,
         "active_trade": active_trade,
         "pnl": unrealized_pnl,
+        "daily_risk": deepcopy(runner.trader.position_manager.daily_risk_status) if runner is not None else {},
+        "recovery_required": bool(runner.trader._recovery_needs_operator) if runner is not None else False,
         "params": state.current_params,
         "workbook": str(workbook) if workbook else None,
         "artifacts": manifest,
@@ -286,6 +288,40 @@ async def get_status():
             else []
         ),
     }
+
+
+@app.post("/risk/allowance", status_code=202)
+async def authorize_daily_allowance(confirmation: Dict[str, Any]):
+    from myQuant.core.daily_risk import DailyRisk
+    try:
+        amount = DailyRisk.positive(confirmation["amount"], "additional allowance")
+        request_id = confirmation["request_id"]
+        day = confirmation["trading_date"]
+        if not isinstance(request_id, str) or not request_id or len(request_id) > 128 or not isinstance(day, str):
+            raise ValueError("request_id and trading_date are required")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with state.lock:
+        runner = state.runner
+        if not state.is_running or runner is None:
+            raise HTTPException(status_code=409, detail="No active engine")
+        status = runner.trader.position_manager.daily_risk_status
+        if not status.get("warning") or status.get("trading_date") != day:
+            raise HTTPException(status_code=409, detail="Review the current daily risk warning first")
+        runner.trader.request_daily_allowance(amount, request_id, day)
+    return {"status": "queued", "request_id": request_id}
+
+
+@app.post("/recovery/ack", status_code=202)
+async def acknowledge_recovery():
+    with state.lock:
+        runner = state.runner
+        if not state.is_running or runner is None:
+            raise HTTPException(status_code=409, detail="No active engine")
+        if runner.trader.position_manager.risk_recovery_blocked:
+            raise HTTPException(status_code=409, detail="Checkpoint ownership remains unresolved")
+        runner.trader.request_recovery_acknowledgement()
+    return {"status": "queued"}
 
 
 @app.post("/start")

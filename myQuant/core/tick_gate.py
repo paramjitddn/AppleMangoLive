@@ -51,6 +51,7 @@ class FeedHealthSnapshot:
     contract_snapshot_trusted: bool = True
     contract_snapshot_as_of: Optional[datetime] = None
     contract_snapshot_reason: Optional[str] = None
+    live_bid_reason: Optional[str] = None
 
     @property
     def entry_streak_ready(self) -> bool:
@@ -292,10 +293,13 @@ class TickClassifier:
         if isinstance(value, datetime):
             return to_market_time(value)
         if isinstance(value, (int, float)):
-            seconds = float(value)
-            if seconds > 1_000_000_000_000:
-                seconds = seconds / 1000.0
-            return datetime.fromtimestamp(seconds, tz=market_timezone())
+            try:
+                seconds = float(value)
+                if seconds > 1_000_000_000_000:
+                    seconds = seconds / 1000.0
+                return datetime.fromtimestamp(seconds, tz=market_timezone())
+            except (OverflowError, OSError, ValueError):
+                return None
         text = str(value).strip()
         if not text:
             return None

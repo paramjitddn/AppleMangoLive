@@ -121,18 +121,59 @@ class BatchedGuiLogHandler(logging.Handler):
     Prevents event loop flooding by decoupled emission.
     """
     
+    MAX_PENDING_MESSAGES = 2000
+    MAX_MESSAGE_CHARACTERS = 4000
+    MAX_BATCH_MESSAGES = 100
+    MAX_BATCH_CHARACTERS = 32000
+    MAX_VISIBLE_LINES = 2000
+    MAX_VISIBLE_CHARACTERS = 200000
+
     def __init__(self, text_widget):
         super().__init__()
         self.text_widget = text_widget
-        self.log_queue = queue.SimpleQueue()
+        self.log_queue = queue.Queue(maxsize=self.MAX_PENDING_MESSAGES)
+        self._dropped_messages = 0
         
     def emit(self, record):
         """Enqueue formatted log record instead of direct GUI update"""
         try:
             msg = self.format(record)
-            self.log_queue.put(msg)
+            if len(msg) > self.MAX_MESSAGE_CHARACTERS:
+                msg = msg[:self.MAX_MESSAGE_CHARACTERS] + " ... [GUI preview truncated]"
+            try:
+                self.log_queue.put_nowait(msg)
+            except queue.Full:
+                # Keep recent progress without blocking the simulation on the GUI.
+                self.log_queue.get_nowait()
+                self._dropped_messages += 1
+                self.log_queue.put_nowait(msg)
         except Exception:
             self.handleError(record)
+
+    def drain_batch(self):
+        """Take a bounded preview batch; never hold a logging lock during Tk calls."""
+        batch = []
+        characters = 0
+        self.acquire()
+        try:
+            if self._dropped_messages:
+                batch.append(
+                    f"[GUI preview skipped {self._dropped_messages} older messages; "
+                    "file/workbook logging is unchanged.]"
+                )
+                self._dropped_messages = 0
+            for _ in range(self.MAX_BATCH_MESSAGES):
+                try:
+                    message = self.log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                batch.append(message)
+                characters += len(message)
+                if characters >= self.MAX_BATCH_CHARACTERS:
+                    break
+        finally:
+            self.release()
+        return batch
 
 # Alias for backward compatibility and to fix NameErrors where explicit replacement was missed
 GuiLogHandler = BatchedGuiLogHandler
@@ -773,7 +814,7 @@ class UnifiedTradingGUI(tk.Tk):
         # Serial Simulation variables (multiple CSV files)
         self.ft_serial_enabled = tk.BooleanVar(value=False)
         self.ft_serial_folder = tk.StringVar(value="")
-        self.ft_serial_max_files = tk.StringVar(value="30")
+        self.ft_serial_max_files = tk.StringVar(value="75")
         self.ft_serial_phase_name = tk.StringVar(value="Serial Simulation")
         self.ft_serial_filename = tk.StringVar(value="")
         # Development invariant: Excel serial runs always retain evidence logs.
@@ -2788,7 +2829,7 @@ class UnifiedTradingGUI(tk.Tk):
         risk_pct_frame = ttk.Frame(risk_frame)
         risk_pct_frame.grid(row=r_row, column=3, sticky="w", padx=4)
         ttk.Entry(risk_pct_frame, textvariable=self.ft_risk_per_trade, width=6).pack(side='left')
-        ttk.Label(risk_pct_frame, text="%").pack(side='left')
+        ttk.Label(risk_pct_frame, text="% (0 = off)").pack(side='left')
         
         r_row += 1
 
@@ -2812,11 +2853,21 @@ class UnifiedTradingGUI(tk.Tk):
         
         row += 1
 
+        self.ft_daily_loss_percent = tk.StringVar(
+            value=str(self.runtime_config['risk']['daily_loss_limit_percent'])
+        )
+        ttk.Label(parent, text="Daily loss allowance (% of starting capital):").grid(
+            row=row, column=0, sticky='w', padx=10, pady=5)
+        ttk.Entry(parent, textvariable=self.ft_daily_loss_percent, width=12).grid(
+            row=row, column=1, sticky='w', padx=10, pady=5)
+        row += 1
+
+        # Legacy absolute session loss controls are retained for saved-config compatibility.
         # Session Loss Limit UI
         # CollapsibleFrame checkbox controls both visibility and enable/disable state
         session_loss_frame = CollapsibleFrame(parent, title="Session Loss Limit", 
                                              collapsed=not self.ft_session_loss_limit_enabled.get())
-        session_loss_frame.grid(row=row, column=0, columnspan=2, sticky='ew', padx=5, pady=5)
+        # Legacy absolute loss fields no longer control the active engine.
         content = session_loss_frame.get_content_frame()
         
         # Connect CollapsibleFrame toggle to enable variable
@@ -4099,6 +4150,8 @@ class UnifiedTradingGUI(tk.Tk):
         # or use LabelFrame if preferred. We'll use the original grid approach inside 'frame'
         frame = ttk.Frame(parent, style=f'{style_prefix}TFrame')
         frame.pack(fill='x', pady=5, padx=5)
+        if context == "paper":
+            frame.columnconfigure(0, weight=1)
         
         # === SYMBOL MANAGEMENT SECTION ===
         ttk.Label(frame, text="🔗 Symbol Management", style=f'{style_prefix}SectionHeader.TLabel').grid(row=row, column=0, columnspan=2, sticky="w", pady=(12, 8))
@@ -4155,13 +4208,18 @@ class UnifiedTradingGUI(tk.Tk):
         if not hasattr(self, 'ft_instrument_type'): self.ft_instrument_type = tk.StringVar(value="NIFTY")
             
         instrument_combo = ttk.Combobox(instrument_frame, textvariable=self.ft_instrument_type, 
-                                       values=instrument_values, width=20, state='readonly')
+                                       values=instrument_values, width=16, state='readonly')
         instrument_combo.grid(row=0, column=1, sticky="w", padx=8, pady=5)
         instrument_combo.bind("<<ComboboxSelected>>", self._ft_on_instrument_change)
 
+        ttk.Label(instrument_frame, text="Feed:", style=f'{style_prefix}TLabel').grid(row=0, column=2, sticky="e", padx=(8, 5), pady=5)
+        feed_types = ["LTP", "Quote", "SnapQuote"]
+        if not hasattr(self, 'ft_feed_type'): self.ft_feed_type = tk.StringVar()
+        ttk.Combobox(instrument_frame, textvariable=self.ft_feed_type, values=feed_types, width=10, state='readonly').grid(row=0, column=3, sticky="w", padx=(4, 8), pady=5)
+
         # Display instrument info (lot size, exchange, type)
         info_frame = ttk.Frame(instrument_frame, style=f'{style_prefix}TFrame')
-        info_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=5)
+        info_frame.grid(row=1, column=0, columnspan=4, sticky="ew", padx=8, pady=5)
         
         ttk.Label(info_frame, text="Lot Size:", style=f'{style_prefix}TLabel').grid(row=0, column=0, sticky="e", padx=5)
         if not hasattr(self, 'ft_lot_size'): self.ft_lot_size = tk.StringVar()
@@ -4172,17 +4230,14 @@ class UnifiedTradingGUI(tk.Tk):
         if not hasattr(self, 'ft_exchange'): self.ft_exchange = tk.StringVar(value="NFO")
         ttk.Combobox(info_frame, textvariable=self.ft_exchange, values=exchanges, width=10, state='readonly').grid(row=0, column=3, padx=4)
         
-        ttk.Label(info_frame, text="Feed:", style=f'{style_prefix}TLabel').grid(row=0, column=4, sticky="e", padx=(15,5))
-        feed_types = ["LTP", "Quote", "SnapQuote"]
-        if not hasattr(self, 'ft_feed_type'): self.ft_feed_type = tk.StringVar()
-        ttk.Combobox(info_frame, textvariable=self.ft_feed_type, values=feed_types, width=10, state='readonly').grid(row=0, column=5, padx=4)
         row += 1
 
         # Symbol selection (compact version - for specific symbol within instrument type)
         symbol_frame = ttk.LabelFrame(frame, text="Specific Symbol Selection", style=f'{style_prefix}TLabelframe')
         symbol_frame.grid(row=row, column=0, columnspan=2, sticky="ew", padx=5, pady=5)
         symbol_frame.columnconfigure(1, weight=1)
-        symbol_frame.columnconfigure(3, weight=1)
+        if context == "live":
+            symbol_frame.columnconfigure(3, weight=1)
 
         ttk.Label(symbol_frame, text="Symbol:", style=f'{style_prefix}TLabel').grid(row=0, column=0, sticky="e", padx=8, pady=5)
         
@@ -4212,13 +4267,13 @@ class UnifiedTradingGUI(tk.Tk):
             update_callback = self._ft_update_symbol_details
 
             # Token field (compact, read-only)
-            ttk.Label(symbol_frame, text="Token:", style=f'{style_prefix}TLabel').grid(row=1, column=0, sticky="e", padx=8, pady=5)
+            ttk.Label(symbol_frame, text="Token:", style=f'{style_prefix}TLabel').grid(row=2, column=0, sticky="e", padx=8, pady=5)
             if not hasattr(self, 'ft_token'): self.ft_token = tk.StringVar()
-            ttk.Entry(symbol_frame, textvariable=token_var, width=15, state="readonly").grid(row=1, column=1, sticky="w", padx=8, pady=5)
+            ttk.Entry(symbol_frame, textvariable=token_var, width=15, state="readonly").grid(row=2, column=1, sticky="w", padx=8, pady=5)
 
-            # Compact symbols listbox (moved to the right)
+            # Keep the Paper symbol list below the Load controls to save width.
             self.ft_symbols_listbox = tk.Listbox(symbol_frame, width=30, height=3)
-            self.ft_symbols_listbox.grid(row=0, column=3, rowspan=2, sticky="nsew", padx=8, pady=5)
+            self.ft_symbols_listbox.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=5)
             self.ft_symbols_listbox.bind("<<ListboxSelect>>", update_callback)
         
         row += 1
@@ -4330,23 +4385,25 @@ class UnifiedTradingGUI(tk.Tk):
         # File Selection Row
         file_row = ttk.Frame(sim_group)
         file_row.pack(fill='x', padx=25, pady=5)
+        file_row.columnconfigure(1, weight=1)
         
-        ttk.Label(file_row, text="Tick Data File:").pack(side='left')
+        ttk.Label(file_row, text="Tick Data File:").grid(row=0, column=0, sticky='w')
         
         # Bind to ft_data_file_path to fix missing reference
-        self.entry_data_file = ttk.Entry(file_row, textvariable=self.ft_data_file_path, width=35)
-        self.entry_data_file.pack(side='left', padx=5, fill='x', expand=True)
+        self.entry_data_file = ttk.Entry(file_row, textvariable=self.ft_data_file_path, width=1)
+        self.entry_data_file.grid(row=0, column=1, sticky='ew', padx=5)
         
-        ttk.Button(file_row, text="Browse...", command=self._ft_browse_data_file).pack(side='left')
+        ttk.Button(file_row, text="Browse...", command=self._ft_browse_data_file).grid(row=0, column=2)
         
         # Custom Simulation Name
         sim_name_row = ttk.Frame(sim_group)
         sim_name_row.pack(fill='x', padx=25, pady=5)
-        ttk.Label(sim_name_row, text="Custom Filename:").pack(side='left')
-        ttk.Entry(sim_name_row, textvariable=self.ft_data_sim_filename, width=30).pack(side='left', padx=5)
-        ttk.Label(sim_name_row, text="(optional, .xlsx added automatically)", font=('TkDefaultFont', 8), foreground='gray').pack(side='left', padx=5)
+        sim_name_row.columnconfigure(1, weight=1)
+        ttk.Label(sim_name_row, text="Custom Filename:").grid(row=0, column=0, sticky='w')
+        ttk.Entry(sim_name_row, textvariable=self.ft_data_sim_filename, width=1).grid(row=0, column=1, sticky='ew', padx=5)
+        ttk.Label(sim_name_row, text="(optional, .xlsx added automatically)", font=('TkDefaultFont', 8), foreground='gray').grid(row=1, column=1, sticky='w', padx=5)
 
-        help_label = ttk.Label(sim_group, text="💡 User-controlled only: When enabled, uses ONLY selected CSV file data.", font=('TkDefaultFont', 8), foreground='gray')
+        help_label = ttk.Label(sim_group, text="💡 User-controlled only: When enabled, uses ONLY selected CSV file data.", font=('TkDefaultFont', 8), foreground='gray', wraplength=350)
         help_label.pack(anchor='w', padx=25, pady=5)
 
         # ==================================================
@@ -4364,31 +4421,34 @@ class UnifiedTradingGUI(tk.Tk):
         # Folder Selection Row
         folder_row = ttk.Frame(serial_group)
         folder_row.pack(fill='x', padx=25, pady=5)
+        folder_row.columnconfigure(1, weight=1)
         
-        ttk.Label(folder_row, text="Folder with CSV Files:").pack(side='left')
+        ttk.Label(folder_row, text="Folder with CSV Files:").grid(row=0, column=0, sticky='w')
         
-        entry_folder = ttk.Entry(folder_row, textvariable=self.ft_serial_folder, width=22)
-        entry_folder.pack(side='left', padx=5)
+        entry_folder = ttk.Entry(folder_row, textvariable=self.ft_serial_folder, width=1)
+        entry_folder.grid(row=0, column=1, sticky='ew', padx=5)
         
-        ttk.Button(folder_row, text="Browse Folder", command=self._ft_browse_serial_folder, width=14).pack(side='left', padx=(4, 0))
+        ttk.Button(folder_row, text="Browse Folder", command=self._ft_browse_serial_folder, width=14).grid(row=0, column=2, padx=(4, 0))
 
         # Phase Name and Max Files Row
         config_row = ttk.Frame(serial_group)
         config_row.pack(fill='x', padx=25, pady=5)
+        config_row.columnconfigure(1, weight=1)
         
-        ttk.Label(config_row, text="Phase Name:").pack(side='left')
-        ttk.Entry(config_row, textvariable=self.ft_serial_phase_name, width=20).pack(side='left', padx=5)
+        ttk.Label(config_row, text="Phase Name:").grid(row=0, column=0, sticky='w')
+        ttk.Entry(config_row, textvariable=self.ft_serial_phase_name, width=1).grid(row=0, column=1, sticky='ew', padx=5)
         
-        ttk.Label(config_row, text="Max Files:").pack(side='left', padx=(15, 0))
-        ttk.Entry(config_row, textvariable=self.ft_serial_max_files, width=8).pack(side='left', padx=5)
-        ttk.Label(config_row, text="(blank = all)", foreground="gray", font=("TkDefaultFont", 8)).pack(side='left')
+        ttk.Label(config_row, text="Max Files:").grid(row=0, column=2, padx=(15, 0))
+        ttk.Entry(config_row, textvariable=self.ft_serial_max_files, width=8).grid(row=0, column=3, padx=5)
+        ttk.Label(config_row, text="(blank = all)", foreground="gray", font=("TkDefaultFont", 8)).grid(row=1, column=3)
 
         # Results Filename Row
         custom_serial_row = ttk.Frame(serial_group)
         custom_serial_row.pack(fill='x', padx=25, pady=5)
-        ttk.Label(custom_serial_row, text="Results Filename:").pack(side='left')
-        ttk.Entry(custom_serial_row, textvariable=self.ft_serial_filename, width=30).pack(side='left', padx=5)
-        ttk.Label(custom_serial_row, text="(optional, .xlsx added)", foreground="gray", font=("TkDefaultFont", 8)).pack(side='left')
+        custom_serial_row.columnconfigure(1, weight=1)
+        ttk.Label(custom_serial_row, text="Results Filename:").grid(row=0, column=0, sticky='w')
+        ttk.Entry(custom_serial_row, textvariable=self.ft_serial_filename, width=1).grid(row=0, column=1, sticky='ew', padx=5)
+        ttk.Label(custom_serial_row, text="(optional, .xlsx added)", foreground="gray", font=("TkDefaultFont", 8)).grid(row=1, column=1, sticky='w', padx=5)
         
         # Logs Checkbox
         # CSV-only output (lightweight)
@@ -4411,8 +4471,8 @@ class UnifiedTradingGUI(tk.Tk):
         split_frame.pack(fill='both', expand=True, padx=5, pady=5)
         
         # Configure Grid Weights
-        split_frame.columnconfigure(0, weight=1) # Left Column
-        split_frame.columnconfigure(1, weight=1) # Right Column
+        split_frame.columnconfigure(0, weight=1, uniform="paper_columns")
+        split_frame.columnconfigure(1, weight=1, uniform="paper_columns")
         
         # --- LEFT COLUMN: SYMBOL MANAGEMENT ---
         left_col = ttk.Frame(split_frame)
@@ -4501,6 +4561,16 @@ class UnifiedTradingGUI(tk.Tk):
             foreground="blue",
             font=("Segoe UI", 10, "bold"),
         ).pack(pady=(4, 0))
+
+        risk_frame = ttk.Frame(btn_frame)
+        risk_frame.pack(fill="x", pady=8)
+        self.daily_risk_label = ttk.Label(risk_frame, text="Daily risk: waiting for session", wraplength=900)
+        self.daily_risk_label.pack(fill="x", pady=4)
+        ttk.Button(risk_frame, text="Authorize Additional Allowance",
+                   command=self._authorize_daily_risk).pack(side="left", padx=5)
+        ttk.Button(risk_frame, text="Acknowledge Recovery",
+                   command=self._acknowledge_daily_recovery).pack(side="left", padx=5)
+        self.after(500, self._refresh_daily_risk_display)
 
     def _build_live_tab(self):
         """Tab 3: Live Cloud Trading"""
@@ -4945,7 +5015,7 @@ class UnifiedTradingGUI(tk.Tk):
             ("Lot Size:", self.bt_lot_size, 8, True),  # Read-only (from SSOT)
             ("Dummy Capital:", self.bt_dummy_capital, 15, False),
             (
-                "Risk per Trade (%):",
+                "Risk per Trade (%; 0 = off):",
                 self.bt_risk_per_trade_percent,
                 8,
                 False,
@@ -6047,7 +6117,8 @@ class UnifiedTradingGUI(tk.Tk):
         config_dict["risk"]["max_lots_on_loss"] = int(self.ft_max_lots_on_loss.get())
 
         # Session Loss Limit
-        config_dict['risk']['session_loss_limit_enabled'] = self.ft_session_loss_limit_enabled.get()
+        config_dict['risk']['daily_loss_limit_percent'] = float(self.ft_daily_loss_percent.get())
+        config_dict['risk']['session_loss_limit_enabled'] = False
         config_dict['risk']['session_loss_limit'] = int(self.ft_session_loss_limit.get())
 
         # Support & Resistance Filter
@@ -6222,29 +6293,24 @@ class UnifiedTradingGUI(tk.Tk):
         """
         try:
             self._drain_connection_status_queue()
-            # Get queue from root logger's handler (BatchedGuiLogHandler)
-            # Find our specific handler
-            log_handler = None
-            for h in logging.getLogger().handlers:
-                if isinstance(h, BatchedGuiLogHandler):
-                    log_handler = h
-                    break
+            log_handler = getattr(self, "gui_log_handler", None)
             
             if log_handler:
-                batch = []
-                # Retrieve up to 500 messages at once
-                try:
-                    for _ in range(500): 
-                        msg = log_handler.log_queue.get_nowait()
-                        batch.append(msg)
-                except queue.Empty:
-                    pass
+                batch = log_handler.drain_batch()
                 
                 if batch:
                     # Single GUI update for the whole batch
                     if log_handler.text_widget and log_handler.text_widget.winfo_exists():
                         log_handler.text_widget.configure(state="normal")
                         log_handler.text_widget.insert(tk.END, "\n".join(batch) + "\n")
+                        log_handler.text_widget.delete(
+                            "1.0", f"end-{log_handler.MAX_VISIBLE_CHARACTERS + 1}c"
+                        )
+                        line_count = int(log_handler.text_widget.index("end-1c").split(".")[0])
+                        if line_count > log_handler.MAX_VISIBLE_LINES:
+                            log_handler.text_widget.delete(
+                                "1.0", f"{line_count - log_handler.MAX_VISIBLE_LINES + 1}.0"
+                            )
                         log_handler.text_widget.configure(state="disabled")
                         log_handler.text_widget.see(tk.END)
                         
@@ -6612,6 +6678,8 @@ class UnifiedTradingGUI(tk.Tk):
                 if response.status_code == 200:
                     data = response.json()
                     # Update GUI safely using .after()
+                    self._cloud_daily_risk = data.get("daily_risk", {})
+                    self._cloud_recovery_required = data.get("recovery_required", False)
                     self.after(0, self._update_display, data)
 
                     if data.get("status") in {"stopped", "failed"}:
@@ -7099,14 +7167,20 @@ class UnifiedTradingGUI(tk.Tk):
 
         # Get custom filename
         custom_filename = self.ft_serial_filename.get().strip() if self.ft_serial_filename.get().strip() else None
+        # Read all Tk values before handing work to the simulation thread.
+        csv_only = bool(self.ft_serial_csv_only.get())
         logger.info(f"Custom filename: {custom_filename if custom_filename else 'Auto-generated'}")
 
         import threading
         self._serial_stop_event = threading.Event()
+        stop_event = self._serial_stop_event
+        completion_queue = queue.Queue(maxsize=1)
         self._serial_simulation_active = True
 
         def run_simulation():
             """Run simulation in background thread."""
+            results_file = None
+            error = None
             try:
                 from myQuant.live.serial_simulator import run_serial_simulation
 
@@ -7115,28 +7189,49 @@ class UnifiedTradingGUI(tk.Tk):
                 logger.info(f"Max files: {max_files if max_files else 'All'}")
 
                 results_file = run_serial_simulation(
-            folder_path=folder_path,
-            frozen_config=ft_frozen_config,
-            dialog_text=config_text,
-            max_files=max_files,
-            phase_name=phase_name,
-            output_dir=r"C:\Users\user\Desktop\BotResults\SerialSimulation",
-            trader_output_dir=r"C:\Users\user\Desktop\BotResults\results\Forward Test\data\Analysis",
-            csv_only=self.ft_serial_csv_only.get(),
-            attach_logs=True,
-            custom_filename=custom_filename,
-            stop_event=self._serial_stop_event,
-        )
+                    folder_path=folder_path,
+                    frozen_config=ft_frozen_config,
+                    dialog_text=config_text,
+                    max_files=max_files,
+                    phase_name=phase_name,
+                    output_dir=r"C:\Users\user\Desktop\BotResults\SerialSimulation",
+                    trader_output_dir=r"C:\Users\user\Desktop\BotResults\results\Forward Test\data\Analysis",
+                    csv_only=csv_only,
+                    attach_logs=True,
+                    custom_filename=custom_filename,
+                    stop_event=stop_event,
+                )
             except Exception as e:
+                error = str(e)
                 logger.exception(f"Serial simulation failed: {e}")
             finally:
-                self.after(0, self._on_serial_simulation_finished)
+                completion_queue.put_nowait((results_file, error))
 
         # Run in background thread
         sim_thread = threading.Thread(target=run_simulation, daemon=True)
         self.active_thread = sim_thread
         self._set_session_control_state()
-        sim_thread.start()
+        try:
+            sim_thread.start()
+        except Exception:
+            self._on_serial_simulation_finished()
+            raise
+        self._update_ft_status(connection="File simulation", trading="Serial simulation running")
+        self.after(100, self._poll_serial_simulation_completion, completion_queue)
+
+    def _poll_serial_simulation_completion(self, completion_queue) -> None:
+        """Receive worker completion on the GUI thread, independently of log traffic."""
+        try:
+            results_file, error = completion_queue.get_nowait()
+        except queue.Empty:
+            self.after(100, self._poll_serial_simulation_completion, completion_queue)
+            return
+        self._on_serial_simulation_finished()
+        if error is not None:
+            self._update_ft_status(connection="Disconnected", trading="Failed")
+            self.append_log(f"Serial simulation failed: {error}")
+        else:
+            self.append_log(f"Serial simulation finished. Results: {results_file}")
 
     def _on_serial_simulation_finished(self) -> None:
         """Release the Paper controls when the selected serial run ends."""
@@ -7457,6 +7552,91 @@ class UnifiedTradingGUI(tk.Tk):
         
         return "\n".join(lines)
     
+    def _current_daily_risk(self) -> dict:
+        if getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD":
+            risk = getattr(self, "_cloud_daily_risk", {})
+        else:
+            owner = getattr(self, "active_trader", None)
+            trader = getattr(owner, "trader", owner)
+            risk = trader.position_manager.daily_risk_status if trader is not None else {}
+        if risk.get("initialized") or risk.get("paused"):
+            self._last_daily_risk = risk
+        return risk or getattr(self, "_last_daily_risk", {})
+
+    def _refresh_daily_risk_display(self) -> None:
+        risk = self._current_daily_risk()
+        if risk.get("initialized"):
+            warning = "WARNING RETAINED | " if risk['warning'] else ""
+            state = "ENTRIES PAUSED" if risk['paused'] else "Allowance available"
+            text = (f"{warning}{state} | Start {risk['starting_capital']:,.2f} | "
+                    f"Original {risk['original_limit']:,.2f} | Authorized {risk['authorized_limit']:,.2f} | "
+                    f"Assessed P&L {risk['assessed_pnl']:,.2f} | Left {risk['remaining']:,.2f}")
+            if not risk['valuation_trusted']:
+                text += " | Open valuation untrusted"
+            if risk.get('reason'):
+                text += " | " + risk['reason']
+        else:
+            text = "Daily risk: " + risk.get('reason', 'waiting for session')
+        self.daily_risk_label.configure(text=text)
+        self.after(500, self._refresh_daily_risk_display)
+
+    def _authorize_daily_risk(self) -> None:
+        import uuid
+        risk = self._current_daily_risk()
+        if not risk.get('warning'):
+            messagebox.showinfo("Daily Allowance", "There is no daily risk warning to review.")
+            return
+        amount = simpledialog.askfloat("Additional Daily Allowance",
+            f"Original allowance: {risk['original_limit']:,.2f}\n"
+            f"Authorized allowance: {risk['authorized_limit']:,.2f}\n"
+            "Enter the ADDITIONAL monetary amount you authorize:", parent=self, minvalue=0.01)
+        if amount is None:
+            return
+        from myQuant.core.daily_risk import DailyRisk
+        try:
+            amount = DailyRisk.positive(amount, "additional allowance")
+        except ValueError as exc:
+            messagebox.showerror("Daily Allowance", str(exc))
+            return
+        if not messagebox.askyesno("Confirm Additional Allowance",
+                f"Increase today's authorized loss allowance by {amount:,.2f}?\n"
+                "The original warning will remain visible.", parent=self):
+            return
+        payload = {"amount": amount, "request_id": uuid.uuid4().hex,
+                   "trading_date": risk['trading_date']}
+        if getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD":
+            self._send_risk_command("/risk/allowance", payload)
+        elif self.active_trader is not None:
+            trader = getattr(self.active_trader, "trader", self.active_trader)
+            if trader.is_running:
+                trader.request_daily_allowance(amount, payload['request_id'], payload['trading_date'])
+            else:
+                messagebox.showinfo("Daily Allowance", "The engine has stopped; authorization was not submitted.")
+        else:
+            messagebox.showinfo("Daily Allowance", "No active engine. Authorization was not submitted.")
+
+    def _acknowledge_daily_recovery(self) -> None:
+        if not messagebox.askyesno("Recovery Review",
+                "Have you reviewed the recovered position?\n"
+                "This does not increase the daily allowance.", parent=self):
+            return
+        if getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD":
+            self._send_risk_command("/recovery/ack", {})
+        elif self.active_trader is not None:
+            trader = getattr(self.active_trader, "trader", self.active_trader)
+            if trader.is_running:
+                trader.request_recovery_acknowledgement()
+
+    def _send_risk_command(self, route: str, payload: dict) -> None:
+        def worker() -> None:
+            try:
+                response = requests.post(f"{CLOUD_URL}{route}", json=payload, timeout=5)
+                response.raise_for_status()
+                self.after(0, self.append_log, "Risk command queued; verify the updated daily risk status.")
+            except Exception as exc:
+                self.after(0, messagebox.showerror, "Risk command", str(exc))
+        threading.Thread(target=worker, daemon=True).start()
+
     def _ft_force_broker_reconciliation(self):
         trader = self.active_trader
         if trader is None or not trader.is_running:
@@ -7713,7 +7893,8 @@ class UnifiedTradingGUI(tk.Tk):
                 "RISK & CAPITAL MANAGEMENT",
                 "Available Capital: broker-derived",
             )
-        add_item("Risk Exposure", f"{risk['risk_per_trade_percent']}% per trade", False)
+        per_trade_cap = risk['risk_per_trade_percent']
+        add_item("Per-trade sizing cap", "Off" if float(per_trade_cap) == 0 else f"{per_trade_cap}%", False)
         add_item("Daily Limits", f"Max {risk['max_positions_per_day']} trades", False)
         
         # SL and TP

@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+PositionExcursionEnricher_RAW_PRICE.py
+======================================
+
+Adds true position-level MAE/MFE fields to a Slice Explorer positions CSV by
+joining each position to raw option price logs.
+
+Raw price-log contract
+----------------------
+CSV/TSV files may live in subfolders. Required columns:
+    timestamp, price
+Optional columns:
+    volume, symbol
+
+Example:
+    timestamp\tprice\tvolume\tsymbol
+    2025-10-28 09:28:38.555965+05:30\t67.35\t0\t
+
+Filename handling
+-----------------
+A filename token is helpful but no longer required for a raw CSV to be valid.
+Supported examples:
+    2910P   -> day/month token 29/10, PUT
+    2910C   -> day/month token 29/10, CALL
+    E2910P  -> expiry-prefixed 29/10 PUT; normalized token is still 2910P
+    610C    -> day/month token 06/10, CALL; normalized token is 0610C
+
+The positions source_file is matched to raw files using the same token found in
+workbook names such as ft-2910P-DataFile-....xlsx. If a raw file has no token, it
+is still processed and audited as valid if it has timestamp/price data; matching
+falls back to same-date/time-span only when that is unambiguous.
+
+Primary output, written by default beside the positions CSV:
+    <positions_stem>_MAE_MFE.csv
+
+Audit outputs:
+    raw_price_file_audit.csv
+    position_excursion_enrichment_audit.csv
+    position_excursion_enrichment_summary.json
+
+Usage
+-----
+    python PositionExcursionEnricher_RAW_PRICE.py --positions slice_explorer_positions.csv
+    python PositionExcursionEnricher_RAW_PRICE.py --positions slice_explorer_positions.csv --raw-root "C:\\path\\raw_logs"
+
+The script is long-only by default, matching the current options-scalping project.
+If a row has position_side/side/direction/trade_side marked SHORT/SELL/S, MAE/MFE
+are inverted for that row.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+CSV_FLOAT_FORMAT = "%.17g"
+IST_TZ = "Asia/Kolkata"
+
+RAW_REQUIRED_ALIASES = {
+    "timestamp": ["timestamp", "time", "datetime", "date_time", "date time", "ts"],
+    "price": ["price", "ltp", "last_price", "last price", "current_price", "current price", "option_price", "option price"],
+    "volume": ["volume", "vol", "qty"],
+    "symbol": ["symbol", "instrument", "tradingsymbol", "ticker"],
+}
+
+CONTRACT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?P<expiry>E?)(?P<dm>\d{3,4})(?P<cp>[CP])(?=[^A-Za-z0-9]|$)", re.IGNORECASE)
+MISSING_STRINGS = {"", "nan", "none", "null", "<na>", "na"}
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def snake(x: Any) -> str:
+    if x is None:
+        return ""
+    s = str(x).strip().replace("\n", " ")
+    s = re.sub(r"[\(\)\[\]\{\}]", " ", s)
+    s = s.replace("&", "and")
+    s = re.sub(r"[^A-Za-z0-9]+", "_", s)
+    s = re.sub(r"_+", "_", s)
+    return s.strip("_").lower()
+
+
+def safe_float(x: Any, default: float = np.nan) -> float:
+    try:
+        if x is None:
+            return default
+        if isinstance(x, float) and math.isnan(x):
+            return default
+        if pd.isna(x):
+            return default
+        if isinstance(x, str):
+            t = x.replace(",", "").strip()
+            if not t:
+                return default
+            return float(t)
+        return float(x)
+    except Exception:
+        return default
+
+
+def string_key(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)) and math.isfinite(float(value)):
+        f = float(value)
+        return str(int(f)) if f.is_integer() else ("%.15g" % f)
+    s = str(value).strip().strip("'\"")
+    if s.lower() in MISSING_STRINGS:
+        return ""
+    try:
+        f = float(s)
+        if math.isfinite(f) and f.is_integer() and re.fullmatch(r"[-+]?\d+(?:\.0+)?", s):
+            return str(int(f))
+    except Exception:
+        pass
+    return s
+
+
+def parse_datetime_ist_naive_series(s: pd.Series) -> pd.Series:
+    """Parse timestamps and return timezone-naive Asia/Kolkata datetimes."""
+    parsed_utc = pd.to_datetime(s, errors="coerce", utc=True)
+    # utc=True treats naive timestamps as UTC. Reparse naive-only values below if needed.
+    out = parsed_utc.dt.tz_convert(IST_TZ).dt.tz_localize(None)
+
+    # If original strings have no explicit timezone, parse them as naive instead of UTC.
+    text = s.astype(str)
+    has_tz = text.str.contains(r"(?:Z|[+-]\d{2}:?\d{2})\s*$", regex=True, na=False)
+    if (~has_tz).any():
+        naive = pd.to_datetime(s[~has_tz], errors="coerce")
+        try:
+            # Remove timezone if pandas inferred any.
+            if getattr(naive.dt, "tz", None) is not None:
+                naive = naive.dt.tz_localize(None)
+        except Exception:
+            pass
+        out.loc[~has_tz] = naive
+    return out
+
+
+def parse_datetime_ist_naive_value(x: Any) -> pd.Timestamp:
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return pd.NaT
+    try:
+        text = str(x).strip()
+        has_tz = bool(re.search(r"(?:Z|[+-]\d{2}:?\d{2})\s*$", text))
+        if has_tz:
+            ts = pd.to_datetime(text, errors="coerce", utc=True)
+            if pd.isna(ts):
+                return pd.NaT
+            return ts.tz_convert(IST_TZ).tz_localize(None)
+        ts = pd.to_datetime(text, errors="coerce")
+        if pd.isna(ts):
+            return pd.NaT
+        try:
+            if getattr(ts, "tzinfo", None) is not None:
+                return ts.tz_convert(IST_TZ).tz_localize(None) if hasattr(ts, "tz_convert") else ts.tz_localize(None)
+        except Exception:
+            pass
+        return ts
+    except Exception:
+        return pd.NaT
+
+
+def truthy_series(s: pd.Series) -> pd.Series:
+    return s.astype(str).str.strip().str.lower().isin({"true", "1", "1.0", "yes", "y", "t"})
+
+
+def normalize_position_time_columns(
+    positions: pd.DataFrame,
+    *,
+    auto_repair: bool = True,
+    default_repair_mode: str = "entry_plus_duration",
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Return positions with entry/exit times normalized to naive IST.
+
+    The preferred source fix is ProcessLog emitting entry_time and exit_time in
+    the same convention. This function is a compatibility safety net for older
+    Slice DB exports where exit_time was overwritten by EXIT_ANALYSIS timestamps
+    in UTC-naive form. It never applies a blanket +5:30 shift. It repairs only
+    rows whose parsed exit_time is missing or earlier than entry_time, and only
+    when a duration field can reconstruct a sane positive position window.
+    """
+    out = positions.copy()
+    meta: Dict[str, Any] = {
+        "position_time_rows": int(len(out)),
+        "entry_time_parseable": 0,
+        "exit_time_parseable": 0,
+        "exit_before_entry_initial": 0,
+        "exit_time_missing_initial": 0,
+        "auto_repair_enabled": bool(auto_repair),
+        "repair_mode": default_repair_mode,
+        "duration_column_used": "",
+        "rows_repaired": 0,
+        "exit_before_entry_after": 0,
+        "exit_time_missing_after": 0,
+    }
+    if out.empty or "entry_time" not in out.columns or "exit_time" not in out.columns:
+        return out, meta
+
+    entry = parse_datetime_ist_naive_series(out["entry_time"])
+    exit_ = parse_datetime_ist_naive_series(out["exit_time"])
+    meta["entry_time_parseable"] = int(entry.notna().sum())
+    meta["exit_time_parseable"] = int(exit_.notna().sum())
+    invalid = entry.notna() & (exit_.isna() | (exit_ < entry))
+    meta["exit_before_entry_initial"] = int((entry.notna() & exit_.notna() & (exit_ < entry)).sum())
+    meta["exit_time_missing_initial"] = int((entry.notna() & exit_.isna()).sum())
+
+    out["position_time_repair_applied"] = False
+    out["position_time_repair_reason"] = "NONE"
+
+    if auto_repair and invalid.any():
+        duration_col = ""
+        for cand in ["duration_sec", "xa_duration_sec", "duration_seconds", "duration"]:
+            if cand in out.columns:
+                dur = pd.to_numeric(out[cand], errors="coerce")
+                # Prefer a column with sane positive durations on invalid rows.
+                if int((invalid & dur.notna() & (dur > 0)).sum()) > 0:
+                    duration_col = cand
+                    break
+        if duration_col:
+            dur = pd.to_numeric(out[duration_col], errors="coerce")
+            recon = entry + pd.to_timedelta(dur, unit="s")
+            repairable = invalid & dur.notna() & (dur > 0) & recon.notna() & (recon >= entry)
+            if repairable.any():
+                if "exit_time_raw" not in out.columns:
+                    out["exit_time_raw"] = out["exit_time"]
+                # Keep uniform, timezone-naive IST strings in the output.
+                out.loc[repairable, "exit_time"] = recon.loc[repairable].dt.strftime("%Y-%m-%d %H:%M:%S")
+                out.loc[repairable, "position_time_repair_applied"] = True
+                out.loc[repairable, "position_time_repair_reason"] = "exit_missing_or_before_entry__entry_plus_duration"
+                meta["duration_column_used"] = duration_col
+                meta["rows_repaired"] = int(repairable.sum())
+                exit_ = parse_datetime_ist_naive_series(out["exit_time"])
+        else:
+            meta["repair_mode"] = "unrepaired_no_duration_column"
+
+    meta["exit_before_entry_after"] = int((entry.notna() & exit_.notna() & (exit_ < entry)).sum())
+    meta["exit_time_missing_after"] = int((entry.notna() & exit_.isna()).sum())
+    return out, meta
+
+
+def parse_contract_token(text: Any) -> Optional[Dict[str, Any]]:
+    """Return normalized contract token info from filenames or source_file values.
+
+    Accepts both four-digit day/month tokens (2910P) and three-digit tokens
+    where the day has no leading zero (610C -> 0610C). The token is optional
+    for raw-file validity; it is used only for safer matching when present.
+    """
+    if text is None:
+        return None
+    s = str(text)
+    candidates = [Path(s).name, s]
+    for candidate in candidates:
+        for m in CONTRACT_TOKEN_RE.finditer(candidate):
+            dm = m.group("dm")
+            if len(dm) == 3:
+                dd = int(dm[0])
+                mm = int(dm[1:])
+            else:
+                dd = int(dm[:2])
+                mm = int(dm[2:])
+            cp = m.group("cp").upper()
+            if not (1 <= dd <= 31 and 1 <= mm <= 12):
+                continue
+            expiry_prefix = bool(m.group("expiry"))
+            return {
+                "contract_token": f"{dd:02d}{mm:02d}{cp}",
+                "contract_token_raw": f"{'E' if expiry_prefix else ''}{dm}{cp}",
+                "contract_day": dd,
+                "contract_month": mm,
+                "contract_day_month": f"{dd:02d}/{mm:02d}",
+                "option_type": "PUT" if cp == "P" else "CALL",
+                "option_cp": cp,
+                "expiry_prefixed": expiry_prefix,
+            }
+    return None
+
+
+def detect_csv_read(path: Path) -> Tuple[pd.DataFrame, str]:
+    """Read CSV/TSV/log-like table with delimiter inference and simple fallbacks."""
+    errors: List[str] = []
+    attempts = [
+        {"sep": None, "engine": "python"},
+        {"sep": "\t", "engine": "python"},
+        {"sep": ",", "engine": "python"},
+        {"sep": r"\s+", "engine": "python"},
+    ]
+    for kwargs in attempts:
+        try:
+            df = pd.read_csv(path, **kwargs)
+            if df.shape[1] >= 2:
+                return df, str(kwargs.get("sep"))
+        except Exception as e:
+            errors.append(str(e))
+    raise RuntimeError("could not read as delimited table: " + " | ".join(errors[-2:]))
+
+
+def normalize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
+    original = list(df.columns)
+    snakes = [snake(c) for c in original]
+    ren: Dict[Any, str] = {}
+    for canon, aliases in RAW_REQUIRED_ALIASES.items():
+        alias_snakes = {snake(a) for a in aliases}
+        for o, s in zip(original, snakes):
+            if s in alias_snakes:
+                ren[o] = canon
+                break
+    out = df.rename(columns=ren)
+    out = out.rename(columns={c: snake(c) for c in out.columns if c not in ren.values()})
+    return out
+
+
+@dataclass
+class RawFileRecord:
+    path: Path
+    source_file: str
+    contract_token: str
+    contract_token_raw: str
+    contract_day_month: str
+    option_type: str
+    expiry_prefixed: bool
+    trade_date: Optional[str]
+    first_ts: Any
+    last_ts: Any
+    rows_raw: int
+    rows_valid: int
+    delimiter: str
+    status: str
+    reason: str
+
+
+def discover_raw_files(raw_root: Path, recursive: bool) -> List[Path]:
+    patterns = ["*.csv", "*.tsv", "*.txt"]
+    files: List[Path] = []
+    for pat in patterns:
+        files.extend(raw_root.rglob(pat) if recursive else raw_root.glob(pat))
+    return sorted(set(p for p in files if p.is_file() and not p.name.startswith("~$")))
+
+
+def load_raw_file(path: Path) -> Tuple[Optional[pd.DataFrame], RawFileRecord]:
+    token_info = parse_contract_token(path.name)
+    base_kwargs = {
+        "path": path,
+        "source_file": path.name,
+        "contract_token": "",
+        "contract_token_raw": "",
+        "contract_day_month": "",
+        "option_type": "",
+        "expiry_prefixed": False,
+        "trade_date": None,
+        "first_ts": pd.NaT,
+        "last_ts": pd.NaT,
+        "rows_raw": 0,
+        "rows_valid": 0,
+        "delimiter": "",
+        "status": "invalid",
+        "reason": "",
+    }
+    if token_info is not None:
+        base_kwargs.update({
+            "contract_token": token_info["contract_token"],
+            "contract_token_raw": token_info["contract_token_raw"],
+            "contract_day_month": token_info["contract_day_month"],
+            "option_type": token_info["option_type"],
+            "expiry_prefixed": bool(token_info["expiry_prefixed"]),
+        })
+    try:
+        raw, delim = detect_csv_read(path)
+        base_kwargs["delimiter"] = delim
+        base_kwargs["rows_raw"] = int(len(raw))
+    except Exception as e:
+        base_kwargs["reason"] = f"read failed: {e}"
+        return None, RawFileRecord(**base_kwargs)
+
+    df = normalize_raw_columns(raw)
+    if "timestamp" not in df.columns or "price" not in df.columns:
+        base_kwargs["reason"] = "missing required timestamp/price columns"
+        return None, RawFileRecord(**base_kwargs)
+
+    out = pd.DataFrame({
+        "timestamp": parse_datetime_ist_naive_series(df["timestamp"]),
+        "price": pd.to_numeric(df["price"], errors="coerce"),
+    })
+    out["volume"] = pd.to_numeric(df["volume"], errors="coerce") if "volume" in df.columns else np.nan
+    out["symbol"] = df["symbol"].astype(str).replace({"nan": ""}) if "symbol" in df.columns else ""
+    out = out.dropna(subset=["timestamp", "price"]).sort_values("timestamp", kind="stable").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    base_kwargs["rows_valid"] = int(len(out))
+    if out.empty:
+        base_kwargs["reason"] = "no rows with parseable timestamp and price"
+        return None, RawFileRecord(**base_kwargs)
+
+    first_ts = out["timestamp"].iloc[0]
+    last_ts = out["timestamp"].iloc[-1]
+    trade_date = first_ts.date().isoformat() if pd.notna(first_ts) else None
+    base_kwargs.update({
+        "trade_date": trade_date,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "status": "valid",
+        "reason": "",
+    })
+    out["raw_file"] = path.name
+    out["raw_path"] = str(path)
+    out["contract_token"] = token_info["contract_token"] if token_info else ""
+    out["contract_token_raw"] = token_info["contract_token_raw"] if token_info else ""
+    out["contract_day_month"] = token_info["contract_day_month"] if token_info else ""
+    out["option_type"] = token_info["option_type"] if token_info else ""
+    out["expiry_prefixed"] = bool(token_info["expiry_prefixed"]) if token_info else False
+    out["trade_date"] = trade_date
+    return out, RawFileRecord(**base_kwargs)
+
+
+def position_side_is_short(row: pd.Series) -> bool:
+    for col in ["position_side", "side", "direction", "trade_side"]:
+        if col in row.index:
+            text = string_key(row.get(col)).upper()
+            if text in {"SHORT", "SELL", "S"}:
+                return True
+    return False
+
+
+def ensure_positions_contract_fields(pos: pd.DataFrame) -> pd.DataFrame:
+    out = pos.copy()
+    source_candidates = []
+    for c in ["source_file", "source_path", "raw_file", "source_log_file"]:
+        if c in out.columns:
+            source_candidates.append(c)
+    tokens: List[Dict[str, Any]] = []
+    for _, row in out.iterrows():
+        info = None
+        for c in source_candidates:
+            info = parse_contract_token(row.get(c))
+            if info:
+                break
+        tokens.append(info or {})
+    token_df = pd.DataFrame(tokens)
+    for col in ["contract_token", "contract_token_raw", "contract_day_month", "option_type", "option_cp", "expiry_prefixed"]:
+        out[f"position_{col}"] = token_df[col] if col in token_df.columns else pd.NA
+    return out
+
+
+def choose_raw_file_for_position(row: pd.Series, raw_catalog: pd.DataFrame, raw_by_path: Dict[str, pd.DataFrame]) -> Tuple[Optional[str], str]:
+    token = string_key(row.get("position_contract_token"))
+    entry_time = parse_datetime_ist_naive_value(row.get("entry_time"))
+    exit_time = parse_datetime_ist_naive_value(row.get("exit_time"))
+    entry_date = entry_time.date().isoformat() if pd.notna(entry_time) else ""
+
+    valid = raw_catalog[raw_catalog["status"] == "valid"].copy()
+    if valid.empty:
+        return None, "no_valid_raw_files"
+
+    if token:
+        candidates = valid[valid["contract_token"].astype(str).eq(token)].copy()
+        if candidates.empty:
+            return None, "no_raw_file_for_token"
+        match_prefix = "token"
+    else:
+        # Tokenless fallback: only use date/time-span matching when it is
+        # unambiguous. This keeps all valid CSVs processable without randomly
+        # assigning CALL prices to PUT positions.
+        candidates = valid.copy()
+        match_prefix = "date_only"
+
+    if entry_date:
+        dated = candidates[candidates["trade_date"].astype(str) == entry_date].copy()
+        if not dated.empty:
+            candidates = dated
+
+    if pd.notna(entry_time) and pd.notna(exit_time):
+        covers = candidates[(candidates["first_ts"] <= entry_time) & (candidates["last_ts"] >= exit_time)].copy()
+        if not covers.empty:
+            if not token and len(covers) != 1:
+                return None, "ambiguous_raw_file_for_date_span"
+            covers["_span_sec"] = (covers["last_ts"] - covers["first_ts"]).dt.total_seconds()
+            chosen = covers.sort_values(["_span_sec", "rows_valid"], ascending=[True, False]).iloc[0]
+            return str(chosen["path"]), f"{match_prefix}_date_span"
+
+    if pd.notna(entry_time):
+        if not token and len(candidates) != 1:
+            return None, "ambiguous_raw_file_for_date_nearest"
+        candidates["_start_delta"] = (candidates["first_ts"] - entry_time).abs().dt.total_seconds()
+        chosen = candidates.sort_values(["_start_delta", "rows_valid"], ascending=[True, False]).iloc[0]
+        return str(chosen["path"]), f"{match_prefix}_date_nearest"
+
+    if not token and len(candidates) != 1:
+        return None, "ambiguous_raw_file_without_token"
+    chosen = candidates.sort_values(["rows_valid"], ascending=[False]).iloc[0]
+    return str(chosen["path"]), f"{match_prefix}_only"
+
+
+def compute_max_gap_seconds(times: pd.Series) -> float:
+    if times is None or len(times) < 2:
+        return np.nan
+    diffs = times.sort_values().diff().dt.total_seconds().dropna()
+    if diffs.empty:
+        return np.nan
+    return float(diffs.max())
+
+
+def compute_excursion_for_row(
+    row: pd.Series,
+    raw_df: pd.DataFrame,
+    *,
+    endpoint_tolerance_sec: float,
+    max_gap_sec: float,
+    min_rows_for_long_trade: int,
+    long_trade_duration_sec: float,
+    include_trade_endpoints: bool,
+) -> Dict[str, Any]:
+    entry_time = parse_datetime_ist_naive_value(row.get("entry_time"))
+    exit_time = parse_datetime_ist_naive_value(row.get("exit_time"))
+    entry_price = safe_float(row.get("entry_price"), np.nan)
+    exit_price = safe_float(row.get("exit_price_last", row.get("exit_price", np.nan)), np.nan)
+    if pd.isna(entry_time) or pd.isna(exit_time) or pd.isna(entry_price):
+        return {
+            "position_mae_points": np.nan,
+            "position_mae_time_sec": np.nan,
+            "position_mfe_points": np.nan,
+            "position_mfe_time_sec": np.nan,
+            "position_excursion_complete": False,
+            "position_excursion_path_rows": 0,
+            "position_excursion_match_source": "bad_position_time_or_price",
+            "position_excursion_max_gap_sec": np.nan,
+        }
+
+    if exit_time < entry_time:
+        return {
+            "position_mae_points": np.nan,
+            "position_mae_time_sec": np.nan,
+            "position_mfe_points": np.nan,
+            "position_mfe_time_sec": np.nan,
+            "position_excursion_complete": False,
+            "position_excursion_path_rows": 0,
+            "position_excursion_match_source": "exit_before_entry",
+            "position_excursion_max_gap_sec": np.nan,
+        }
+
+    # Use a small tolerance only for coverage checks; MAE/MFE itself uses the
+    # position window plus synthetic trade endpoints where available.
+    tol = pd.Timedelta(seconds=float(endpoint_tolerance_sec))
+    near = raw_df[(raw_df["timestamp"] >= entry_time - tol) & (raw_df["timestamp"] <= exit_time + tol)].copy()
+    inside = raw_df[(raw_df["timestamp"] >= entry_time) & (raw_df["timestamp"] <= exit_time)].copy()
+
+    endpoint_rows: List[Dict[str, Any]] = []
+    if include_trade_endpoints:
+        endpoint_rows.append({"timestamp": entry_time, "price": entry_price, "_synthetic_endpoint": "ENTRY"})
+        if pd.notna(exit_price):
+            endpoint_rows.append({"timestamp": exit_time, "price": exit_price, "_synthetic_endpoint": "EXIT"})
+    if endpoint_rows:
+        endpoint_df = pd.DataFrame(endpoint_rows)
+        path = pd.concat([inside[["timestamp", "price"]], endpoint_df[["timestamp", "price"]]], ignore_index=True)
+    else:
+        path = inside[["timestamp", "price"]].copy()
+    path = path.dropna(subset=["timestamp", "price"]).sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+    raw_rows_inside = int(len(inside))
+    raw_rows_near = int(len(near))
+    duration_sec = float((exit_time - entry_time).total_seconds())
+    max_gap = compute_max_gap_seconds(inside["timestamp"]) if not inside.empty else np.nan
+
+    if near.empty:
+        complete = False
+        complete_reason = "no_raw_ticks_near_window"
+    else:
+        first_raw = near["timestamp"].min()
+        last_raw = near["timestamp"].max()
+        endpoint_ok = bool(first_raw <= entry_time + tol and last_raw >= exit_time - tol)
+        density_ok = bool(duration_sec <= long_trade_duration_sec or raw_rows_inside >= int(min_rows_for_long_trade))
+        gap_ok = bool(pd.isna(max_gap) or max_gap <= float(max_gap_sec) or duration_sec <= long_trade_duration_sec)
+        complete = bool(endpoint_ok and density_ok and gap_ok and raw_rows_inside > 0)
+        if not endpoint_ok:
+            complete_reason = "raw_ticks_do_not_cover_entry_exit"
+        elif not density_ok:
+            complete_reason = "too_few_raw_ticks_for_duration"
+        elif not gap_ok:
+            complete_reason = "raw_tick_gap_too_large"
+        elif raw_rows_inside <= 0:
+            complete_reason = "no_raw_ticks_inside_window"
+        else:
+            complete_reason = "complete"
+
+    if path.empty:
+        return {
+            "position_mae_points": np.nan,
+            "position_mae_time_sec": np.nan,
+            "position_mfe_points": np.nan,
+            "position_mfe_time_sec": np.nan,
+            "position_excursion_complete": False,
+            "position_excursion_path_rows": raw_rows_inside,
+            "position_excursion_match_source": complete_reason,
+            "position_excursion_max_gap_sec": max_gap,
+        }
+
+    prices = pd.to_numeric(path["price"], errors="coerce")
+    if position_side_is_short(row):
+        adverse = (prices - entry_price).clip(lower=0.0)
+        favorable = (entry_price - prices).clip(lower=0.0)
+    else:
+        adverse = (entry_price - prices).clip(lower=0.0)
+        favorable = (prices - entry_price).clip(lower=0.0)
+
+    mae_idx = int(adverse.idxmax()) if len(adverse) else 0
+    mfe_idx = int(favorable.idxmax()) if len(favorable) else 0
+    mae = float(adverse.iloc[mae_idx]) if len(adverse) else np.nan
+    mfe = float(favorable.iloc[mfe_idx]) if len(favorable) else np.nan
+    mae_time = path.loc[mae_idx, "timestamp"] if mae_idx in path.index else pd.NaT
+    mfe_time = path.loc[mfe_idx, "timestamp"] if mfe_idx in path.index else pd.NaT
+
+    return {
+        "position_mae_points": round(mae, 2) if pd.notna(mae) else np.nan,
+        "position_mae_time_sec": round(float((mae_time - entry_time).total_seconds()), 2) if pd.notna(mae_time) else np.nan,
+        "position_mfe_points": round(mfe, 2) if pd.notna(mfe) else np.nan,
+        "position_mfe_time_sec": round(float((mfe_time - entry_time).total_seconds()), 2) if pd.notna(mfe_time) else np.nan,
+        "position_excursion_complete": bool(complete),
+        "position_excursion_path_rows": raw_rows_inside,
+        "position_excursion_match_source": complete_reason,
+        "position_excursion_max_gap_sec": round(float(max_gap), 3) if pd.notna(max_gap) else np.nan,
+    }
+
+
+def validate_enriched_positions(df: pd.DataFrame, base_sl_points: float = 12.0) -> List[str]:
+    warnings: List[str] = []
+    if df.empty:
+        return warnings
+    pts = pd.to_numeric(df.get("position_signed_points"), errors="coerce")
+    mae = pd.to_numeric(df.get("position_mae_points"), errors="coerce")
+    mfe = pd.to_numeric(df.get("position_mfe_points"), errors="coerce")
+    complete = df.get("position_excursion_complete", pd.Series(False, index=df.index)).astype(str).str.lower().isin(["true", "1", "1.0", "yes"])
+    tol = 0.05
+
+    losers = complete & pts.notna() & mae.notna() & (pts < 0)
+    bad_losers = int(((mae[losers] + tol) < pts[losers].abs()).sum()) if losers.any() else 0
+    if bad_losers:
+        warnings.append(f"MAE validation: {bad_losers}/{int(losers.sum())} complete losing positions have MAE < realized loss magnitude.")
+
+    winners = complete & pts.notna() & mfe.notna() & (pts > 0)
+    bad_winners = int(((mfe[winners] + tol) < pts[winners]).sum()) if winners.any() else 0
+    if bad_winners:
+        warnings.append(f"MFE validation: {bad_winners}/{int(winners.sum())} complete winning positions have MFE < realized gain.")
+
+    bsl_mask = pd.Series(False, index=df.index)
+    for col in ["bsl_flag"]:
+        if col in df.columns:
+            bsl_mask |= df[col].astype(str).str.lower().isin(["true", "1", "1.0", "yes"])
+    for col in ["final_exit_norm", "exit_reason_lens", "position_terminal_exit_reason"]:
+        if col in df.columns:
+            bsl_mask |= df[col].astype(str).str.upper().eq("BSL")
+    bsl = complete & mae.notna() & bsl_mask
+    if bsl.any():
+        below = int((mae[bsl] < (base_sl_points - 0.75)).sum())
+        if below > 0.05 * int(bsl.sum()):
+            warnings.append(f"BSL MAE validation: {below}/{int(bsl.sum())} complete BSL positions have MAE below {base_sl_points - 0.75:.2f}.")
+
+    cts1h_mask = pd.Series(False, index=df.index)
+    if "cts1_h_flag" in df.columns:
+        cts1h_mask |= df["cts1_h_flag"].astype(str).str.lower().isin(["true", "1", "1.0", "yes"])
+    for col in ["final_exit_norm", "exit_reason_lens", "position_terminal_exit_reason"]:
+        if col in df.columns:
+            cts1h_mask |= df[col].astype(str).str.upper().eq("CTS1-H")
+    cts1h = complete & mae.notna() & cts1h_mask
+    if cts1h.any():
+        below = int((mae[cts1h] + tol < 3.0).sum())
+        if below > 0.02 * int(cts1h.sum()):
+            warnings.append(f"CTS1-H MAE floor: {below}/{int(cts1h.sum())} complete CTS1-H positions have MAE < 3.0.")
+
+    if winners.sum() >= 50:
+        zero_rate = float((mae[winners] <= tol).mean())
+        if zero_rate > 0.90:
+            warnings.append(f"Winner MAE spread: {zero_rate:.1%} of complete winners have MAE≈0; this may not be true path telemetry.")
+    return warnings
+
+
+def build_summary(enriched: pd.DataFrame, raw_audit: pd.DataFrame, position_audit: pd.DataFrame, warnings: Sequence[str]) -> Dict[str, Any]:
+    complete = enriched.get("position_excursion_complete", pd.Series(False, index=enriched.index)).astype(str).str.lower().isin(["true", "1", "1.0", "yes"])
+    cts1h = pd.Series(False, index=enriched.index)
+    if "cts1_h_flag" in enriched.columns:
+        cts1h |= enriched["cts1_h_flag"].astype(str).str.lower().isin(["true", "1", "1.0", "yes"])
+    for col in ["final_exit_norm", "exit_reason_lens", "position_terminal_exit_reason"]:
+        if col in enriched.columns:
+            cts1h |= enriched[col].astype(str).str.upper().eq("CTS1-H")
+    winners = pd.to_numeric(enriched.get("position_signed_points"), errors="coerce") > 0
+    losers = pd.to_numeric(enriched.get("position_signed_points"), errors="coerce") < 0
+
+    raw_valid = raw_audit[raw_audit["status"].eq("valid")] if not raw_audit.empty and "status" in raw_audit.columns else pd.DataFrame()
+    match_counts = position_audit.get("match_source", pd.Series(dtype=object)).value_counts(dropna=False).to_dict() if not position_audit.empty else {}
+    complete_reasons = enriched.get("position_excursion_match_source", pd.Series(dtype=object)).value_counts(dropna=False).to_dict() if not enriched.empty else {}
+
+    return {
+        "raw_files_seen": int(len(raw_audit)),
+        "raw_valid_files_processed": int(len(raw_valid)),
+        "raw_invalid_files": int(len(raw_audit) - len(raw_valid)),
+        "raw_valid_by_option_type": raw_valid.get("option_type", pd.Series(dtype=object)).value_counts(dropna=False).to_dict() if not raw_valid.empty else {},
+        "positions_total": int(len(enriched)),
+        "positions_matched_to_raw_file": int(position_audit.get("raw_path", pd.Series(dtype=object)).notna().sum()) if not position_audit.empty else 0,
+        "positions_excursion_complete": int(complete.sum()),
+        "positions_excursion_incomplete": int((~complete).sum()),
+        "complete_winners": int((complete & winners).sum()),
+        "complete_losers": int((complete & losers).sum()),
+        "complete_cts1h": int((complete & cts1h).sum()),
+        "position_match_counts": {str(k): int(v) for k, v in match_counts.items()},
+        "excursion_status_counts": {str(k): int(v) for k, v in complete_reasons.items()},
+        "warnings": list(warnings),
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Enrich Slice Explorer positions with MAE/MFE from raw option price logs.")
+    ap.add_argument("--positions", default="slice_explorer_positions.csv", help="Input positions CSV. Default: slice_explorer_positions.csv")
+    ap.add_argument("--raw-root", default=None, help="Folder containing raw price CSVs/subfolders. Default: positions CSV folder")
+    ap.add_argument("--out-dir", default=None, help="Output folder. Default: positions CSV folder")
+    ap.add_argument("--recursive", action="store_true", default=True, help="Scan raw-root recursively. Default: true")
+    ap.add_argument("--no-recursive", dest="recursive", action="store_false", help="Do not scan raw-root recursively")
+    ap.add_argument("--endpoint-tolerance-sec", type=float, default=2.0, help="Allowed raw tick gap near entry/exit for completeness. Default: 2")
+    ap.add_argument("--max-gap-sec", type=float, default=5.0, help="Maximum allowed raw tick gap inside a complete position. Default: 5")
+    ap.add_argument("--min-rows-for-long-trade", type=int, default=3, help="Minimum raw ticks inside positions longer than --long-trade-duration-sec. Default: 3")
+    ap.add_argument("--long-trade-duration-sec", type=float, default=20.0, help="Duration above which min row count is enforced. Default: 20")
+    ap.add_argument("--no-trade-endpoints", action="store_true", help="Do not add synthetic entry/exit prices to path extrema calculation")
+    ap.add_argument("--no-auto-repair-position-times", action="store_true", help="Disable row-level repair of missing/exit-before-entry times using entry_time + duration_sec")
+    ap.add_argument("--output-name", default=None, help="Output CSV name. Default: <positions_stem>_MAE_MFE.csv")
+    args = ap.parse_args(argv)
+
+    positions_path = Path(args.positions).expanduser().resolve()
+    if not positions_path.is_file():
+        print(f"[HARD STOP] positions CSV not found: {positions_path}", file=sys.stderr)
+        return 2
+    raw_root = Path(args.raw_root).expanduser().resolve() if args.raw_root else positions_path.parent
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else positions_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    log(f"Positions CSV : {positions_path}")
+    log(f"Raw root      : {raw_root}")
+    log(f"Output folder : {out_dir}")
+
+    positions = pd.read_csv(positions_path, low_memory=False)
+    required = ["entry_time", "exit_time", "entry_price"]
+    missing = [c for c in required if c not in positions.columns]
+    if missing:
+        print(f"[HARD STOP] positions CSV missing required column(s): {', '.join(missing)}", file=sys.stderr)
+        return 2
+    positions, time_meta = normalize_position_time_columns(
+        positions,
+        auto_repair=not args.no_auto_repair_position_times,
+    )
+    if time_meta.get("exit_before_entry_initial") or time_meta.get("exit_time_missing_initial"):
+        log("Position time normalization:")
+        log(f"  exit_before_entry initial/after : {time_meta.get('exit_before_entry_initial')} / {time_meta.get('exit_before_entry_after')}")
+        log(f"  exit_time missing initial/after : {time_meta.get('exit_time_missing_initial')} / {time_meta.get('exit_time_missing_after')}")
+        log(f"  rows repaired using duration     : {time_meta.get('rows_repaired')} ({time_meta.get('duration_column_used') or 'none'})")
+    positions = ensure_positions_contract_fields(positions)
+
+    raw_paths = discover_raw_files(raw_root, args.recursive)
+    log(f"Found {len(raw_paths)} raw candidate file(s).")
+
+    raw_by_path: Dict[str, pd.DataFrame] = {}
+    raw_records: List[RawFileRecord] = []
+    for path in raw_paths:
+        # Avoid reading our own outputs as raw logs.
+        lower = path.name.lower()
+        if lower in {positions_path.name.lower(), "raw_price_file_audit.csv", "position_excursion_enrichment_audit.csv"}:
+            continue
+        if lower.endswith("_mae_mfe.csv") or lower.endswith("_summary.json"):
+            continue
+        raw_df, rec = load_raw_file(path)
+        raw_records.append(rec)
+        if raw_df is not None:
+            raw_by_path[str(path)] = raw_df
+
+    raw_audit = pd.DataFrame([r.__dict__ for r in raw_records])
+    valid_count = int((raw_audit.get("status", pd.Series(dtype=object)) == "valid").sum()) if not raw_audit.empty else 0
+    log(f"Valid raw files processed: {valid_count}")
+    if valid_count == 0:
+        log("No valid raw files found; output will contain incomplete MAE/MFE fields.")
+
+    enriched = positions.copy()
+    for col in [
+        "position_mae_points", "position_mae_time_sec", "position_mfe_points", "position_mfe_time_sec",
+        "position_excursion_complete", "position_excursion_path_rows", "position_excursion_match_source",
+        "position_excursion_max_gap_sec", "position_excursion_raw_file", "position_excursion_raw_path",
+        "position_excursion_raw_trade_date", "position_excursion_raw_option_type", "position_excursion_raw_expiry_prefixed",
+    ]:
+        enriched[col] = pd.NA
+    enriched["position_excursion_complete"] = False
+
+    raw_catalog = raw_audit.copy()
+    position_audit_rows: List[Dict[str, Any]] = []
+    grouped_raw_cache = raw_by_path
+
+    for idx, row in enriched.iterrows():
+        raw_path, match_source = choose_raw_file_for_position(row, raw_catalog, grouped_raw_cache) if valid_count else (None, "no_valid_raw_files")
+        audit_row = {
+            "position_row": int(idx),
+            "position_id": row.get("position_id", idx + 1),
+            "source_file": row.get("source_file", ""),
+            "position_contract_token": row.get("position_contract_token", ""),
+            "entry_time": row.get("entry_time", ""),
+            "exit_time": row.get("exit_time", ""),
+            "raw_path": raw_path,
+            "match_source": match_source,
+        }
+        if raw_path is None or raw_path not in grouped_raw_cache:
+            result = {
+                "position_mae_points": np.nan,
+                "position_mae_time_sec": np.nan,
+                "position_mfe_points": np.nan,
+                "position_mfe_time_sec": np.nan,
+                "position_excursion_complete": False,
+                "position_excursion_path_rows": 0,
+                "position_excursion_match_source": match_source,
+                "position_excursion_max_gap_sec": np.nan,
+            }
+        else:
+            raw_df = grouped_raw_cache[raw_path]
+            result = compute_excursion_for_row(
+                row,
+                raw_df,
+                endpoint_tolerance_sec=args.endpoint_tolerance_sec,
+                max_gap_sec=args.max_gap_sec,
+                min_rows_for_long_trade=args.min_rows_for_long_trade,
+                long_trade_duration_sec=args.long_trade_duration_sec,
+                include_trade_endpoints=not args.no_trade_endpoints,
+            )
+            if result.get("position_excursion_match_source") == "complete":
+                result["position_excursion_match_source"] = match_source
+            rec = raw_catalog[raw_catalog["path"].astype(str).eq(raw_path)].iloc[0]
+            enriched.at[idx, "position_excursion_raw_file"] = rec.get("source_file")
+            enriched.at[idx, "position_excursion_raw_path"] = rec.get("path")
+            enriched.at[idx, "position_excursion_raw_trade_date"] = rec.get("trade_date")
+            enriched.at[idx, "position_excursion_raw_option_type"] = rec.get("option_type")
+            enriched.at[idx, "position_excursion_raw_expiry_prefixed"] = rec.get("expiry_prefixed")
+
+        for k, v in result.items():
+            enriched.at[idx, k] = v
+        audit_row.update(result)
+        position_audit_rows.append(audit_row)
+
+    position_audit = pd.DataFrame(position_audit_rows)
+    validation_warnings = validate_enriched_positions(enriched)
+    summary = build_summary(enriched, raw_audit, position_audit, validation_warnings)
+    summary["position_time_normalization"] = time_meta
+
+    output_name = args.output_name or f"{positions_path.stem}_MAE_MFE.csv"
+    out_positions = out_dir / output_name
+    out_raw_audit = out_dir / "raw_price_file_audit.csv"
+    out_position_audit = out_dir / "position_excursion_enrichment_audit.csv"
+    out_summary = out_dir / "position_excursion_enrichment_summary.json"
+
+    enriched.to_csv(out_positions, index=False, float_format=CSV_FLOAT_FORMAT)
+    raw_audit.to_csv(out_raw_audit, index=False, float_format=CSV_FLOAT_FORMAT)
+    position_audit.to_csv(out_position_audit, index=False, float_format=CSV_FLOAT_FORMAT)
+    out_summary.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+
+    log("\nSaved:")
+    log(f"  {out_positions}")
+    log(f"  {out_raw_audit}")
+    log(f"  {out_position_audit}")
+    log(f"  {out_summary}")
+    log("\nSummary:")
+    log(f"  Raw valid files processed : {summary['raw_valid_files_processed']} / {summary['raw_files_seen']}")
+    log(f"  Positions total           : {summary['positions_total']}")
+    log(f"  Positions complete MAE/MFE: {summary['positions_excursion_complete']}")
+    log(f"  Complete CTS1-H rows      : {summary['complete_cts1h']}")
+    if validation_warnings:
+        log("\nValidation warnings:")
+        for w in validation_warnings:
+            log(f"  - {w}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

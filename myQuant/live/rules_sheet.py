@@ -135,6 +135,40 @@ def _capture_enabled_exit_rules(config: Mapping[str, Any]) -> Dict[str, Any]:
                     "source": source,
                 }
             )
+    from myQuant.core.metric_failure_exit import load
+    for rule in load(config):
+        conditions = [
+            f"entry={rule['applies_to_entry_rule']}; "
+        ]
+        for key, field, op in (
+            ('entry_atr_to_median_180s_max', 'entry_atr_to_median_180s', '<'),
+            ('entry_atr_slope_max', 'entry_atr_slope', '<'),
+            ('atr_relative_delta5_max', 'atr_relative_delta5', '<'),
+            ('entry_atr_max', 'entry_atr', '<'),
+            ('momentum_quality_min', 'momentum_quality', '>='),
+            ('entry_ema_gap_over_atr_min', 'entry_ema_gap_over_atr', '>='),
+            ('entry_ema_fast_slope_points_max', 'entry_ema_fast_slope_points', '<'),
+            ('entry_ema_slow_slope_points_max', 'entry_ema_slow_slope_points', '<'),
+        ):
+            if rule.get(key) is not None:
+                conditions.append(f"{field}{op}{rule[key]}; ")
+        if rule['trigger'] == 'NEGATIVE_EMA_GAP_ATR_EXPANSION_PRE_TP1':
+            conditions.extend((
+                'live_fast_EMA_slope<0; live_slow_EMA_slope<0; ',
+                'live_EMA_gap/current_ATR<'
+                f"{rule['current_ema_gap_over_atr_max']}; ",
+                'current_ATR/entry_ATR>='
+                f"{rule['current_atr_to_entry_atr_min']}; ",
+            ))
+        else:
+            conditions.append('fastEMA<slowEMA; ')
+        conditions.append('pre-TP1; no timer')
+        rows.append({
+            "enabled": "TRUE", "exit_rule_id": rule["exit_rule_id"],
+            "rule_type": "Entry-conditioned metric failure before TP1",
+            "parameters": "".join(conditions),
+            "source": rule["csv_path"] + "; sha256=" + rule["csv_sha256"],
+        })
     return {
         "path": "frozen run configuration",
         "sha256": calculate_config_hash(config),

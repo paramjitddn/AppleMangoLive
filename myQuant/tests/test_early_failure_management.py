@@ -2,6 +2,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from myQuant.core.liveStrategy import ModularIntradayStrategy
 
@@ -219,6 +220,40 @@ class EarlyFailureManagementTests(unittest.TestCase):
         self.assertEqual(closed, 5.0)
         self.assertEqual(remaining, 5.0)
         self.assertEqual(reason, "NON_TP_PARTIAL_REMAINING_POSITION")
+
+    def test_touch_and_partial_fill_do_not_end_pre_tp1_evaluation(self):
+        for managed in (False, True):
+            with self.subTest(execution_managed=managed):
+                strategy, at = self._strategy()
+                position = strategy.position_manager.positions['p1']
+                position.execution_managed = managed
+                strategy._active_position_management['tp1_seen'] = True
+                with patch.object(strategy, '_early_failure_price_state', return_value=(None, False)) as evaluate:
+                    strategy._check_early_failure_management(
+                        timestamp=at + timedelta(seconds=45), current_price=102)
+                    position.current_quantity = 7
+                    strategy._check_early_failure_management(
+                        timestamp=at + timedelta(seconds=46), current_price=102.5)
+                    self.assertEqual(evaluate.call_count, 2)
+                    self.assertFalse(strategy._active_position_management['tp1_seen'])
+                    position.tp_executed[0] = True
+                    strategy._check_early_failure_management(
+                        timestamp=at + timedelta(seconds=60), current_price=95)
+                    self.assertEqual(evaluate.call_count, 2)
+                    self.assertTrue(strategy._active_position_management['tp1_seen'])
+
+    def test_early_failure_orders_are_marked_pre_tp1_only(self):
+        for prices in (((0, 100), (35, 100), (45, 97.5)),
+                       ((0, 100), (35, 100), (45, 94)),
+                       ((0, 100), (35, 100), (45, 97.5), (60, 95)),
+                       ((0, 100), (35, 100), (45, 99.5), (60, 99.4))):
+            strategy, at = self._strategy()
+            signal = None
+            for seconds, price in prices:
+                signal = strategy._check_early_failure_management(
+                    timestamp=at + timedelta(seconds=seconds), current_price=price)
+            self.assertIsNotNone(signal)
+            self.assertTrue(signal.metadata.get('pre_tp1_only'))
 
 
 if __name__ == "__main__":

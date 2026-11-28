@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
 import math
 from typing import Any, Mapping, Optional
@@ -48,6 +49,7 @@ class FeedHealthMonitor:
             "STRATEGY_READINESS_NOT_OBSERVED",
         )
         self._snapshot_sequence = 0
+        self._live_bid_reason: Optional[str] = None
         self._snapshot = self._make_snapshot(
             current_price_trusted=False,
             price_exit_allowed=False,
@@ -64,6 +66,12 @@ class FeedHealthMonitor:
 
     def get_snapshot(self) -> FeedHealthSnapshot:
         return self._snapshot
+
+    def record_live_bid_status(self, reason: str) -> None:
+        """Publish depth health alongside existing LTP and account health."""
+        if reason != self._live_bid_reason:
+            self._live_bid_reason = reason
+            self._snapshot = replace(self._snapshot, live_bid_reason=reason)
 
     def record_capital_observation(
         self,
@@ -522,6 +530,7 @@ class FeedHealthMonitor:
             contract_snapshot_trusted=self._contract_snapshot_trusted,
             contract_snapshot_as_of=self._contract_snapshot_as_of,
             contract_snapshot_reason=self._contract_snapshot_reason,
+            live_bid_reason=self._live_bid_reason,
         )
 
     def _operational_entry_ready(self) -> bool:

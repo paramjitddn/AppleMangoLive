@@ -4,11 +4,7 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from myQuant.live.profiles.broker_stream import BrokerStreamSource
-
-
-class PaperExecutor:
-    def preflight(self) -> None:
-        return None
+from myQuant.live.paper_executor import PaperExecutor
 
 
 class DummyCapital:
@@ -33,7 +29,7 @@ def build_source(config: Mapping[str, Any]) -> BrokerStreamSource:
 
 
 def build_executor(config: Mapping[str, Any]) -> PaperExecutor:
-    return PaperExecutor()
+    return PaperExecutor(config)
 
 
 def build_capital(config: Mapping[str, Any]) -> DummyCapital:

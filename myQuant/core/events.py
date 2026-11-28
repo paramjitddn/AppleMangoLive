@@ -87,6 +87,16 @@ class EntryDecision:
     size_scalar: float = 1.0
 
 
+@dataclass
+class WorkingEntryCheck:
+    """Current tick's permission to continue one already approved BUY."""
+
+    lots: int
+    previous_entry_time: Optional[datetime]
+    allowed: Optional[bool] = None  # None means the evidence was unavailable.
+    reason: str = ""
+
+
 def normalize_exit_outcome(reason_str: str) -> str:
     """
     Canonical normalizer.

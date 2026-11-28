@@ -9,6 +9,7 @@ class BrokerStreamSource:
         self._config = config
         self.contract_snapshot: ContractSnapshot = parse_contract_snapshot(config)
         self._adapter = None
+        self._broker_updates = None
         self.gui_notification_callback: Optional[
             Callable[[str, Dict[str, Any]], None]
         ] = None
@@ -44,7 +45,42 @@ class BrokerStreamSource:
         )
         self._adapter.connect()
 
+    @property
+    def broker_updates_active(self) -> bool:
+        return self._broker_updates is not None
+
+    def start_broker_updates(self, callback, capital) -> None:
+        if self._config['run_profile'] != 'STREAM_LIVE':
+            raise RuntimeError('Broker order/account updates require STREAM_LIVE')
+        if self._broker_updates is not None:
+            raise RuntimeError('Broker update service already exists')
+        from myQuant.live.broker_order_updates import BrokerOrderUpdates
+        adapter = self._adapter
+        if adapter is None:
+            raise RuntimeError('Broker stream must connect before account updates')
+        self._broker_updates = BrokerOrderUpdates(
+            account_id=adapter.credentials['client_code'],
+            api_key=adapter.credentials['api_key'], session_info=adapter.session_info,
+            read_account=adapter.fetch_account_state, read_capital=capital.refresh,
+            callback=callback,
+            refresh_interval=self._config['feed_health']['reconciliation_interval_sec'],
+            capital_refresh_interval=self._config['feed_health']['margin_refresh_interval_sec'])
+        self._broker_updates.start()
+
+    def request_account_refresh(self, *, force=False) -> None:
+        if self._broker_updates is None:
+            raise RuntimeError('Broker updates have not started')
+        self._broker_updates.request_refresh(force=force)
+
+    def is_broker_account_current(self, revision: int) -> bool:
+        return self._broker_updates is not None and self._broker_updates.is_current(revision)
+
+    def is_broker_connection_current(self, epoch: int) -> bool:
+        return self._broker_updates is not None and self._broker_updates.is_connection_current(epoch)
+
     def disconnect(self) -> None:
+        if self._broker_updates is not None:
+            self._broker_updates.stop()
         if self._adapter is not None:
             self._adapter.disconnect()
 

@@ -1,0 +1,23 @@
+{
+  "positions_file": "C:\\Users\\user\\Desktop\\BotResults\\LiveTickPrice\\Dates\\RawEnricher_PREENTRY_FIXED.csv",
+  "positions_sha256": "f0fc256bb2fe67b8df0422200ece003037fb92598ad9c4b16826c2311041aaab",
+  "block_clauses": [
+    "entry_atr_bucket=ATR_HIGH_0.50_0.80"
+  ],
+  "counter_label": "NOT_COLLAPSE",
+  "block_n": 1383,
+  "A_collapse_n": 322,
+  "A_collapse_net_pts": -2348.06,
+  "B_counter_n": 1061,
+  "B_counter_net_pts": 2220.75,
+  "block_collapse_rate_pct": 23.28,
+  "B_label_mix": {
+    "RECOVER": 960,
+    "GRIND_FLAT": 100,
+    "AMBIGUOUS": 1
+  },
+  "contrast_metric_count": 36,
+  "min_sub_n": 25,
+  "points_column": "position_signed_points",
+  "exit_reason_column": "final_exit_norm"
+}
