@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 
 from myQuant.live.angel_limit_placement import PlacementOutcome, PlacementResult, parse_angel_order_id
+from myQuant.live.dispatch_timing import timed_sdk_call
 from myQuant.live.execution_contract import identifier
 
 
@@ -21,10 +22,13 @@ class AngelLimitModification:
         }
         if order.order_tag:
             payload['ordertag'] = order.order_tag
-        try:
-            response = self._modify_order(payload)
-        except Exception:
-            return PlacementResult(PlacementOutcome.SUBMISSION_UNKNOWN)
+        return timed_sdk_call(
+            self._modify_order, lambda response: self._classify(response, order),
+            PlacementResult(PlacementOutcome.SUBMISSION_UNKNOWN), payload,
+        )
+
+    @staticmethod
+    def _classify(response, order):
         if isinstance(response, Mapping):
             status, error, data = response.get('status'), response.get('errorcode'), response.get('data')
             if status is True and error in (None, '') and isinstance(data, Mapping):

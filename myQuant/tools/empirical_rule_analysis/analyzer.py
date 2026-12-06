@@ -88,8 +88,8 @@ BOUND_COLUMNS = {
     "entry_time_seconds": ("entry_time_min", "entry_time_max"),
 }
 
-EXTRACTOR_SCHEMA_VERSION = 5
-REQUIRED_SHEETS = {"Forward Test Results", "Rules", "Run Metadata", "Logs"}
+EXTRACTOR_SCHEMA_VERSION = 6
+REQUIRED_SHEETS = {"Forward Test Results", "Rules", "Run Metadata"}
 REQUIRED_TRADE_COLUMNS = {
     "Trade ID", "Position ID", "Entry Decision ID", "Entry Time", "Exit Time",
     "Qty", "Gross PnL", "Commission", "Net PnL", "Exit Reason",
@@ -371,6 +371,11 @@ class PositionCache:
 
 def _workbook_schema_errors(workbook) -> list[str]:
     errors = [f"missing_sheet:{name}" for name in sorted(REQUIRED_SHEETS - set(workbook.sheetnames))]
+    if "Logs" not in workbook.sheetnames and "SessionLog" not in workbook.sheetnames:
+        errors.append("missing_sheet:Logs")
+    elif "Logs" not in workbook.sheetnames and _metadata(workbook).get("session_log_source") != "complete_capture_v1":
+        # Historical GUI-preview sheets could have lost or shortened records.
+        errors.append("unverified_session_log")
     if "Forward Test Results" not in workbook.sheetnames:
         return errors
     headers: set[str] | None = None
@@ -462,15 +467,33 @@ def _read_entry_evidence(workbook) -> tuple[dict[str, dict[str, Any]], dict[str,
     recovered_entry_analysis = 0
     blocked = 0
     rejected = 0
-    if "Logs" not in workbook.sheetnames:
+    if "Logs" in workbook.sheetnames:
+        log_sheets = [workbook["Logs"]]
+    elif "SessionLog" in workbook.sheetnames:
+        # Continuation sheets are ordered as written, after the first page.
+        continuation_names = sorted(
+            (name for name in workbook.sheetnames
+             if re.fullmatch(r"SessionLog (?:[2-9]|[1-9]\d+)", name)),
+            key=lambda name: int(name.split()[-1]),
+        )
+        log_sheets = [workbook["SessionLog"]] + [workbook[name] for name in continuation_names]
+    else:
         return by_decision, {
             "json_errors": 0,
             "recovered_entry_analysis": 0,
             "blocked_signals": 0,
             "rejected_signals": 0,
         }
-    for (value,) in workbook["Logs"].iter_rows(min_col=1, max_col=1, values_only=True):
-        text = "" if value is None else str(value)
+    def log_lines():
+        for sheet in log_sheets:
+            if sheet.title == "Logs":
+                for (value,) in sheet.iter_rows(min_col=1, max_col=1, values_only=True):
+                    yield "" if value is None else str(value)
+            else:
+                for row in sheet.iter_rows(min_row=2, values_only=True):
+                    yield "".join(str(value) for value in row if value is not None)
+
+    for text in log_lines():
         if "[EPE_RULE_FUNNEL] " in text:
             payload = _parse_json_after(text, "[EPE_RULE_FUNNEL] ")
             if payload and payload.get("entry_decision_id"):

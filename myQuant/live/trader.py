@@ -16,7 +16,7 @@ import os
 import queue
 import threading
 import pandas as pd
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable, Dict, Mapping, Optional, Union
@@ -30,18 +30,24 @@ from myQuant.core.tick_gate import (
 )
 from myQuant.live.feed_health_monitor import FeedHealthMonitor
 from myQuant.live.forward_test_results import ForwardTestResults
+from myQuant.live.session_log_capture import SessionLogCapture
 from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.live.runtime_composition import RuntimeComponents
 from myQuant.live.execution_contract import (
     AccountObservation, OptionContract, OrderKind, OrderObservation, OrderRequest, OrderStatus, Side, decimal_value,
 )
 from myQuant.live.paper_executor import PaperExecutor
-from myQuant.live.profiles.stream_live import BrokerAccountView
+from myQuant.live.angel_policy import IST
+from myQuant.live.profiles.stream_live import BrokerAccountView, BrokerExecutorNotEnabled
 from myQuant.live.broker_order_updates import BrokerUpdateEvent
 from myQuant.live.broker_execution_reconciliation import apply_broker_executions
 from myQuant.live.execution_journal import JournalError
 from myQuant.live.execution_updates import ExecutionReconciliationRequired
 from myQuant.live.live_bid import LiveBid
+from myQuant.live.live_exit_history import publish_confirmed_exit_history
+from myQuant.live.live_entry_protection import (
+    FlattenCancelDispatchResult, LiveEntryProtection, ProtectiveSellDispatchResult,
+)
 from myQuant.live.live_risk import LiveRisk
 from myQuant.utils.clock import now as runtime_now, to_market_time, trading_date
 from myQuant.utils.cloud_artifacts import (
@@ -70,6 +76,39 @@ class RawTickEngineEvent:
 class ConnectionEngineEvent:
     status: str
     connection_generation: int
+
+
+@dataclass(frozen=True)
+class BrokerAccountStatus:
+    """The engine's published account observation and execution readiness."""
+    revision: int = -1
+    observation: BrokerAccountView | None = None
+    last_verified: BrokerAccountView | None = None
+    blocker: str | None = 'Broker account state is unavailable'
+
+    @property
+    def execution_view(self) -> BrokerAccountView | None:
+        return self.observation if self.blocker is None else None
+
+    def summary(self) -> dict:
+        """Return operator-safe broker facts with their verification status."""
+        view = self.observation or self.last_verified
+        return {
+            'revision': self.revision,
+            'observed_at': None if view is None else view.as_of.isoformat(),
+            'current': self.observation is not None,
+            'verified': self.execution_view is not None,
+            'blocker': self.blocker,
+            'positions': None if view is None else [
+                {'symbol': row.symbol, 'exchange': row.exchange, 'product': row.product,
+                 'net_quantity': row.net_quantity}
+                for row in view.positions if row.net_quantity
+            ],
+            'working_orders': None if view is None else [
+                {'order_id': row.order_id, 'status': row.status, 'symbol': row.symbol}
+                for row in view.orders if not row.terminal
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -118,6 +157,8 @@ EngineEvent = Union[
     ConnectionEngineEvent,
     OperatorEngineEvent,
     BrokerUpdateEvent,
+    ProtectiveSellDispatchResult,
+    FlattenCancelDispatchResult,
     PaperEntryObservationEngineEvent,
     PaperExitObservationEngineEvent,
 ]
@@ -276,10 +317,8 @@ class LiveTrader:
         self._recovery_needs_operator = False
         self._recovery_notification_pending = False
         self._recovery_notification_message = ""
-        self._last_reconciliation_at: Optional[datetime] = None
-        self._broker_account: Optional[BrokerAccountView] = None
-        self._broker_revision = -1
-        self._broker_execution_blocker = None
+        self._broker_state = BrokerAccountStatus()
+        self._broker_read_retry_used = False
         self._broker_fill_wait_since = None
         self.skip_excel_export = False
         
@@ -330,6 +369,7 @@ class LiveTrader:
             paper_funds=self.executor.funds if paper_round_trip_contract is not None else None,
         )
         self._live_risk = None
+        self._live_entry_protection = None
         if live_risk_contract is not None:
             self._attach_live_risk(live_risk_contract)
         self._entry_telemetry_thread.start()
@@ -370,6 +410,37 @@ class LiveTrader:
         self._live_risk = LiveRisk(self, contract)
         self._live_bid = LiveBid(contract, self.config['feed_health']['live_bid_max_age_sec'])
         self._live_capital_event = None
+
+    def _attach_live_entry_protection(
+        self, client, *, stop_limit_gap, buy_working_seconds=None, tp1_working_seconds=None,
+        tp2_working_seconds=None, automatic_flatten=False, protective_price_floor=None,
+        protective_modification_unavailable=None, protective_sell_worker=False, recheck_working_buy=False,
+        trailing_and_cts=False, strategy_close=False,
+    ) -> None:
+        """Compose the reference path for offline tests or the GUI rehearsal."""
+        from myQuant.live.rehearsal import RehearsalOrderClient
+
+        rehearsal = isinstance(self.executor, RehearsalOrderClient)
+        if (trailing_and_cts or strategy_close) and not isinstance(
+                self.executor, BrokerExecutorNotEnabled):
+            raise ValueError('Strategy exits require the locked offline reference')
+        if getattr(self.intent_journal, 'allow_second_entry', False) and not isinstance(self.executor, BrokerExecutorNotEnabled):
+            raise ValueError('Sequential BUYs require the locked offline reference')
+        if getattr(self, '_live_risk', None) is None or not (
+                isinstance(self.executor, BrokerExecutorNotEnabled)
+                or (rehearsal and client is self.executor and protective_price_floor is None
+                    and protective_modification_unavailable is None and not recheck_working_buy)):
+            raise ValueError('Reference execution requires live risk and a locked or rehearsal executor')
+        self._live_entry_protection = LiveEntryProtection(
+            self, client, stop_limit_gap=stop_limit_gap, buy_working_seconds=buy_working_seconds,
+            tp1_working_seconds=tp1_working_seconds, tp2_working_seconds=tp2_working_seconds,
+            automatic_flatten=automatic_flatten,
+            protective_price_floor=protective_price_floor,
+            protective_modification_unavailable=protective_modification_unavailable,
+            protective_sell_clock=(lambda: runtime_now()) if protective_sell_worker else None,
+            recheck_working_buy=recheck_working_buy, trailing_and_cts=trailing_and_cts,
+            strategy_close=strategy_close,
+        )
 
     def _build_raw_tick(
         self,
@@ -440,12 +511,12 @@ class LiveTrader:
         self._engine_events.put(event)
 
     def _invalidate_live_view_if_needed(self, now: datetime) -> None:
-        if (self.config['run_profile'] == 'STREAM_LIVE'
-                and getattr(self.source, 'broker_updates_active', False)
-                and not self.source.is_broker_account_current(self._broker_revision)):
-            self._broker_account = None
+        if self.config['run_profile'] != 'STREAM_LIVE':
+            return
+        status = self.broker_account_status(now)
+        if status.observation is None:
             self.feed_health_monitor.record_reconciliation_observation(
-                as_of=now, matched=False, reason='BROKER_ACCOUNT_REFRESH_PENDING')
+                as_of=now, matched=False, reason=status.blocker)
 
     def _process_broker_update(self, event: BrokerUpdateEvent, now: datetime) -> None:
         if self.config['run_profile'] != 'STREAM_LIVE':
@@ -462,20 +533,34 @@ class LiveTrader:
                     self._live_capital_event = event if event.capital is not None else None
                     self._refresh_attached_live_risk(now)
             return
-        if event.revision < self._broker_revision:
+        previous = self._broker_state
+        if event.revision <= previous.revision:
             return
-        self._broker_account = None
+        read_failed = event.reason == 'BROKER_ACCOUNT_READ_FAILED'
         confirmed = (event.account is not None
+                     and getattr(self.source, 'broker_updates_active', False)
                      and self.source.is_broker_account_current(event.revision)
+                     and event.account.as_of.astimezone(IST).date() == now.astimezone(IST).date()
                      and 0 <= (now - event.account.as_of).total_seconds()
                      <= float(self.config['feed_health']['max_reconciliation_staleness_sec']))
         if confirmed:
-            self._broker_account = event.account
-            self._broker_revision = event.revision
-            self._last_reconciliation_at = event.account.as_of
+            execution_blocker = self._reconcile_live_executions(event)
+            blocker = execution_blocker or event.account.trade_reconciliation_blocker()
+            self._broker_state = BrokerAccountStatus(event.revision, event.account, previous.last_verified, blocker)
+            status = self.broker_account_status(now)
+            if status.execution_view is not None:
+                self._broker_state = replace(self._broker_state, last_verified=event.account)
+                self._broker_read_retry_used = False
+        else:
+            self._broker_state = BrokerAccountStatus(revision=event.revision, last_verified=previous.last_verified)
+            status = self._broker_state
         self.feed_health_monitor.record_reconciliation_observation(
-            as_of=event.account.as_of if confirmed else now, matched=confirmed,
-            reason=None if confirmed else event.reason)
+            as_of=status.observation.as_of if status.observation is not None else now,
+            matched=status.execution_view is not None, reason=status.blocker)
+        if read_failed or (confirmed and event.account.trades is None):
+            self._retry_failed_broker_read(status, now)
+        if confirmed and status.blocker is not None and status.blocker != previous.blocker:
+            logger.warning('[BROKER ACCOUNT] revision=%s blocker=%s', status.revision, status.blocker)
         if not confirmed:
             if event.reason.startswith('ORDER_UPDATES_') or event.reason == 'ORDER_UPDATE_INVALID':
                 self.feed_health_monitor.record_capital_observation(
@@ -483,16 +568,67 @@ class LiveTrader:
                 self._broker_fill_wait_since = None
             logger.warning('[BROKER UPDATES] %s | entries blocked', event.reason)
             self._refresh_attached_live_risk(now)
+            self._advance_live_entry_protection(now)
             return
-        self._reconcile_live_executions(event)
         self._refresh_attached_live_risk(now)
+        self._advance_live_entry_protection(now)
         if self._flatten_reason is not None:
             self._progress_flatten(at=now)
+        self._record_live_trade_completion(now)
+        self._publish_live_exit_history(now)
 
-    def _reconcile_live_executions(self, event: BrokerUpdateEvent) -> None:
+    def _retry_failed_broker_read(self, status: BrokerAccountStatus, at: datetime) -> None:
+        """Use one expedited retry until a broker view verifies again."""
+        if (getattr(self, '_broker_read_retry_used', False)
+                or not getattr(self.source, 'broker_updates_active', False)
+                or not self.source.is_broker_account_current(status.revision)):
+            return
+
+        # Last verified facts and durable intents establish urgency only.
+        # A new account view is required before any order write.
+        previous = status.last_verified
+        needs_settlement = getattr(self, '_flatten_reason', None) is not None or (
+            previous is not None and previous.as_of.astimezone(IST).date() == at.astimezone(IST).date()
+            and bool(previous.completion_blockers())
+        )
+        journal = getattr(self, 'intent_journal', None)
+        if not needs_settlement and journal is not None:
+            state = journal.state
+            entry = state['orders'].get(state['entry_claim'])
+            active_trade = (entry is not None and 'completed_at' not in entry
+                            and (entry['order_id'] is not None or entry['phase'] != 'TERMINAL'))
+            needs_settlement = state['flatten'] is not None or active_trade or (
+                not journal.fault and bool(journal.blockers())
+            )
+        if not needs_settlement:
+            return
+
+        self.source.request_account_refresh(force=True)
+        self._broker_read_retry_used = True
+
+    def _publish_live_exit_history(self, at: datetime) -> None:
+        journal = getattr(self, 'intent_journal', None)
+        if (journal is None or journal.fault
+                or not isinstance(getattr(self, 'executor', None), BrokerExecutorNotEnabled)
+                or not hasattr(getattr(self, 'strategy', None), 'record_confirmed_live_exit')):
+            return
+        view = self.broker_account_view(at)
+        if view is not None and view.trades:
+            publish_confirmed_exit_history(view, journal.state, self.position_manager, self.strategy)
+
+    def _record_live_trade_completion(self, at: datetime) -> None:
+        journal = getattr(self, 'intent_journal', None)
+        if journal is None or self._completion_blockers(at):
+            return
+        try:
+            journal.record_live_trade_completion(at, account_view=self.broker_account_view)
+        except JournalError as exc:
+            logger.error('[LIVE TRADE COMPLETE] completion could not be recorded: %s', exc)
+
+    def _reconcile_live_executions(self, event: BrokerUpdateEvent) -> str | None:
         journal = getattr(self, 'intent_journal', None)
         if journal is None:
-            return
+            return None
         try:
             unresolved_buy = journal.recover_live_entry(event.account)
             unresolved_sell = journal.recover_live_exit(event.account)
@@ -500,26 +636,37 @@ class LiveTrader:
             pending, applied = apply_broker_executions(
                 event.account, event.at, journal, self.position_manager)
         except (ExecutionReconciliationRequired, JournalError, KeyError, TypeError, ValueError) as exc:
-            self._broker_execution_blocker = 'Broker executions need operator review'
             logger.warning('[BROKER EXECUTIONS] %s', type(exc).__name__)
-            return
-        if unresolved_order and unresolved_order != getattr(self, '_broker_execution_blocker', None):
+            return 'Broker executions need operator review'
+        if unresolved_order and unresolved_order != self._broker_state.blocker:
             logger.warning('[BROKER RECOVERY] %s | entries blocked', unresolved_order)
-        self._broker_execution_blocker = unresolved_order or (
-            'Tracked broker executions await reconciliation' if pending else None)
         since = getattr(self, '_broker_fill_wait_since', None)
         if since is None:
             since = event.notification_monotonic
         if applied and event.published_monotonic is not None:
             confirmed_ms = None if since is None else round((event.published_monotonic - since) * 1000, 1)
-            applied_ms = round((time.monotonic() - event.published_monotonic) * 1000, 1)
+            applied_ms = round((time.perf_counter() - event.published_monotonic) * 1000, 1)
+            read_started = event.read_started_monotonic
+            wait_ms = None if read_started is None or since is None else round((read_started - since) * 1000, 1)
+            read_ms = None if read_started is None else round((event.published_monotonic - read_started) * 1000, 1)
             logger.info(
-                '[BROKER EXECUTIONS] fills=%d | notification_to_confirmation_ms=%s | confirmation_to_application_ms=%s',
-                applied, confirmed_ms, applied_ms,
+                '[BROKER EXECUTIONS] fills=%d | notification_to_confirmation_ms=%s | confirmation_to_application_ms=%s '
+                '| revision=%d | notification_to_confirming_read_start_ms=%s | confirming_read_to_publish_ms=%s',
+                applied, confirmed_ms, applied_ms, event.revision, wait_ms, read_ms,
             )
         self._broker_fill_wait_since = since if pending else None
         if pending:
             self.source.request_account_refresh(force=True)
+        if unresolved_order or pending:
+            return unresolved_order or 'Tracked broker executions await reconciliation'
+        owned = {order_id for action in journal.state['orders'].values()
+                 for order_id in (action['order_id'], action.get('triggered_order_id')) if order_id is not None}
+        if any(not row.terminal and row.order_id not in owned for row in event.account.orders):
+            return 'Broker reports an untracked working order'
+        if any(trade.order_id not in owned and (trade.exchange, trade.product) == ('NFO', 'INTRADAY')
+               for trade in event.account.trades or ()):
+            return 'Broker reports an untracked intraday execution'
+        return None
 
     def _process_connection_event(
         self,
@@ -545,11 +692,26 @@ class LiveTrader:
         risk = getattr(self, '_live_risk', None)
         if risk is None:
             return
-        mark = self._live_bid.current(at, self.source.connection_generation, self.feed_health_monitor)
+        risk.refresh(at=at, **self._live_risk_inputs(at))
+
+    def _live_risk_inputs(self, at: datetime) -> dict:
+        return {
+            "capital": self._current_live_capital(),
+            "mark": self._live_bid.current(at, self.source.connection_generation, self.feed_health_monitor),
+        }
+
+    def _current_live_capital(self):
         funds = self._live_capital_event
-        capital = (funds.capital if funds is not None
-                   and self.source.is_broker_connection_current(funds.connection_epoch) else None)
-        risk.refresh(at=at, capital=capital, mark=mark)
+        return (funds.capital if funds is not None
+                and self.source.is_broker_connection_current(funds.connection_epoch) else None)
+
+    def _advance_live_entry_protection(self, at: datetime, *, settle_targets_only=False,
+                                       working_entry: Optional[WorkingEntryCheck] = None,
+                                       trailing_tick: Optional[ClassifiedTick] = None) -> None:
+        protection = getattr(self, '_live_entry_protection', None)
+        if protection is not None:
+            protection.advance(at, settle_targets_only=settle_targets_only, working_entry=working_entry,
+                               trailing_tick=trailing_tick)
 
     def _refresh_daily_risk(self, at: datetime, trusted: bool) -> None:
         if self.config.get('run_profile') == 'STREAM_LIVE':
@@ -597,7 +759,8 @@ class LiveTrader:
             now,
             force_reconciliation=False,
         )
-        if self.active_position_id:
+        paper = self.config.get('run_profile') != 'STREAM_LIVE'
+        if paper and self.active_position_id:
             self.position_manager.process_calendar_exits(now)
         health = self.feed_health_monitor.on_clock(
             now=now,
@@ -605,7 +768,7 @@ class LiveTrader:
         )
         session_exit_detail = self._get_session_exit_detail(now)
         if (
-            self.active_position_id
+            paper and self.active_position_id
             and health.price_exit_allowed
             and self._last_classified_tick is not None
             and session_exit_detail is None
@@ -650,9 +813,16 @@ class LiveTrader:
                 trigger_time=now,
                 detail=session_exit_detail,
             )
+            if not paper:
+                self._advance_live_entry_protection(now, settle_targets_only=True)
             return
         if self._shutdown_requested or self._flatten_reason is not None:
+            if not paper:
+                self._advance_live_entry_protection(now, settle_targets_only=True)
             self._progress_flatten(at=now)
+            return
+        if not paper:
+            self._advance_live_entry_protection(now)
             return
         self._cancel_paper_entry_if_needed(now, health)
 
@@ -768,8 +938,9 @@ class LiveTrader:
         health: FeedHealthSnapshot,
         *,
         evaluated_position_id: Optional[str],
+        live_entry_check: Optional[WorkingEntryCheck] = None,
     ) -> None:
-        """Commit the current paper tick's actions in their existing order.
+        """Commit one tick on the selected execution path.
 
         Calendar/price exits precede the previously evaluated strategy signal.
         A partial exit leaves that signal applicable to the same position's
@@ -783,6 +954,19 @@ class LiveTrader:
             raise RuntimeError("Tick actions may only be committed by the engine thread")
         if self._shutdown_requested or self._flatten_reason is not None:
             self._progress_flatten(at=tick.ingest_ts)
+            return
+        if self.config.get('run_profile') == 'STREAM_LIVE':
+            if (signal is not None and signal.action == 'CLOSE' and health.price_exit_allowed
+                    and evaluated_position_id is not None and self.active_position_id == evaluated_position_id):
+                protection = getattr(self, '_live_entry_protection', None)
+                if protection is not None:
+                    protection.request_strategy_close(signal, evaluated_position_id, tick)
+            self._advance_live_entry_protection(
+                tick.ingest_ts, working_entry=live_entry_check,
+                trailing_tick=tick if health.price_exit_allowed else None,
+            )
+            if signal is not None and signal.action == 'BUY':
+                self._execute_signal(signal, tick, health)
             return
         self._process_existing_position(tick, health)
         if signal is not None and signal.action in {"CLOSE", "CLOSE_PARTIAL"}:
@@ -1382,6 +1566,11 @@ class LiveTrader:
                 self.strategy.cancel_pending_entry("EXECUTION_NOT_SETTLED")
                 logger.warning("[SIGNAL REJECTED] action=BUY | execution=%s", '; '.join(blockers))
                 return
+            live = self.config.get('run_profile') == 'STREAM_LIVE'
+            live_protection = getattr(self, '_live_entry_protection', None)
+            if live and live_protection is None:
+                self.strategy.cancel_pending_entry('LIVE_EXECUTION_UNAVAILABLE')
+                return
             if self._recovery_needs_operator:
                 self.strategy.cancel_pending_entry(
                     "RECOVERY_ACKNOWLEDGMENT_REQUIRED"
@@ -1428,12 +1617,12 @@ class LiveTrader:
                 return
             commit = {}
             entry_price = signal.price
-            if getattr(self, "_paper_round_trip_contract", None) is not None:
+            if live or getattr(self, "_paper_round_trip_contract", None) is not None:
                 if not tick.price_valid or tick.price is None:
                     self.strategy.cancel_pending_entry("ENTRY_PRICE_UNAVAILABLE")
                     return
                 entry_price = tick.price
-                commit["commit_entry"] = self._open_paper_position
+                commit["commit_entry"] = live_protection.submit if live else self._open_paper_position
             tick_row = self._create_tick_row(
                 tick.to_strategy_mapping(),
                 entry_price,
@@ -1456,6 +1645,8 @@ class LiveTrader:
                     f"state={getattr(signal, 'state', getattr(self.strategy, 'current_reentry_state', 'UNKNOWN'))} | "
                     f"reason={signal.reason}"
                 )
+        elif self.config.get('run_profile') == 'STREAM_LIVE':
+            return
         elif signal.action == "CLOSE_PARTIAL" and self.active_position_id:
             current_health = self.feed_health_monitor.get_snapshot()
             if (
@@ -1596,6 +1787,9 @@ class LiveTrader:
         self._refresh_paper_exit(tick.ingest_ts)
         self._invalidate_live_view_if_needed(tick.ingest_ts)
         health = self.feed_health_monitor.record_tick(tick)
+        capture = getattr(self, "_paper_exit_capture", None)
+        if capture is not None:
+            capture.record_tick(tick, health, self.active_position_id)
         if live_risk_attached:
             self._live_bid.observe(tick)
             self._refresh_attached_live_risk(tick.ingest_ts)
@@ -1611,6 +1805,9 @@ class LiveTrader:
                 dialog_text=self._results_dialog_text,
                 customfilename=self._results_customfilename,
                 rules_snapshot=self.rules_snapshot,
+            )
+            self.results_exporter.session_log_capture = getattr(
+                self, "_session_log_capture", None
             )
             if self._results_gui_instance is not None:
                 self.results_exporter.gui_instance = self._results_gui_instance
@@ -1631,8 +1828,12 @@ class LiveTrader:
                 trigger_time=event_time,
                 detail=session_exit_detail,
             )
+            if live_risk_attached:
+                self._advance_live_entry_protection(tick.ingest_ts, settle_targets_only=True)
             return
         if self._shutdown_requested or self._flatten_reason is not None:
+            if live_risk_attached:
+                self._advance_live_entry_protection(tick.ingest_ts, settle_targets_only=True)
             self._progress_flatten(at=tick.ingest_ts)
             return
 
@@ -1663,6 +1864,10 @@ class LiveTrader:
                 allowed=False if pending_buy.entry_cancel_reason else None,
                 reason=pending_buy.entry_cancel_reason or "",
             )
+        protection = getattr(self, '_live_entry_protection', None) if live_risk_attached else None
+        live_entry_check = protection.working_entry_check() if protection is not None else None
+        if live_entry_check is not None:
+            entry_check = live_entry_check
         signal = None
         if tick.timestamp_valid:
             if entry_check is None:
@@ -1670,10 +1875,11 @@ class LiveTrader:
             else:
                 signal = self.strategy.evaluate_tick(tick, entry_health=health, working_entry=entry_check)
         if entry_check is not None:
-            self._cancel_paper_entry_if_needed(
-                tick.ingest_ts, health,
-                (entry_check.reason or "ENTRY_RULE_BLOCKED") if entry_check.allowed is False else None,
-            )
+            if pending_buy is not None:
+                self._cancel_paper_entry_if_needed(
+                    tick.ingest_ts, health,
+                    (entry_check.reason or "ENTRY_RULE_BLOCKED") if entry_check.allowed is False else None,
+                )
             if signal is not None and signal.action == "BUY":
                 signal = None  # This tick was evaluating the original order.
 
@@ -1682,8 +1888,9 @@ class LiveTrader:
             tick,
             health,
             evaluated_position_id=evaluated_position_id,
+            live_entry_check=live_entry_check,
         )
-        if (entry_check is not None and entry_check.allowed is True
+        if (pending_buy is not None and entry_check.allowed is True
                 and self._paper_working is pending_buy and pending_buy.entry_cancel_reason is None
                 and health.entry_allowed and tick.price is not None and tick.exchange_ts is not None):
             self._advance_paper_order(Decimal(str(tick.price)), tick.exchange_ts, entry_tick=tick)
@@ -1717,21 +1924,26 @@ class LiveTrader:
             )
             return
         if event.command == "DAILY_ALLOWANCE":
-            if self.config.get('run_profile') == 'STREAM_LIVE':
-                logger.warning("Live daily allowance requires the broker-backed risk path")
-                return
-            at = self.last_processed_time or self._last_runtime_now
-            if self.config["data_source"]["kind"] != "FILE":
-                at = runtime_now()
+            at = (self.last_processed_time or self._last_runtime_now
+                  if self.config["data_source"]["kind"] == "FILE" else runtime_now())
             try:
                 if at is None:
                     raise ValueError("Daily risk has not started")
+                if self.config.get("run_profile") == "STREAM_LIVE":
+                    if self._live_risk is None:
+                        raise JournalError("Live daily allowance requires the broker-backed risk path")
+                    self._live_risk.authorize_allowance(
+                        event.amount, event.request_id, event.trading_date,
+                        at=at, **self._live_risk_inputs(at),
+                    )
+                    return
                 self.position_manager.authorize_daily_allowance(
                     event.amount, event.request_id, event.trading_date, at,
                 )
                 self._refresh_daily_risk(at, self.feed_health_monitor.get_snapshot().price_exit_allowed)
-            except ValueError as exc:
-                logger.warning("Daily allowance rejected: %s", exc)
+            except (JournalError, ValueError) as exc:
+                logger.warning("Daily allowance rejected date=%s request_id=%s: %s",
+                               event.trading_date, event.request_id, exc)
             return
         if event.command == "ACKNOWLEDGE_RECOVERY":
             if getattr(getattr(self, "position_manager", None), "risk_recovery_blocked", False):
@@ -1804,6 +2016,12 @@ class LiveTrader:
                 self._shutdown_detail or "NONE",
             )
         self._begin_flatten(self._shutdown_reason)
+        protection = getattr(self, '_live_entry_protection', None)
+        if (getattr(self, "is_live_rehearsal", False)
+                and (protection is None or not protection.protective_sell_pending)):
+            # Continue consuming events until an outstanding transport returns.
+            # The finalizer still reports unresolved broker exposure.
+            self.is_running = False
 
     def _progress_graceful_shutdown(self) -> None:
         """Compatibility entry point; Stop and Flatten share completion logic."""
@@ -1821,11 +2039,13 @@ class LiveTrader:
         """
         journal = getattr(self, 'intent_journal', None)
         if self.config["run_profile"] == "STREAM_LIVE":
-            view = self.broker_account_view(at) if at is not None else None
-            reasons = ("Broker account state is unavailable",) if view is None else view.completion_blockers()
-            execution_blocker = getattr(self, '_broker_execution_blocker', None)
-            if execution_blocker is not None:
-                reasons += (execution_blocker,)
+            status = self.broker_account_status(at)
+            reasons = () if status.observation is None else status.observation.completion_blockers()
+            if status.blocker is not None and status.blocker not in reasons:
+                reasons += (status.blocker,)
+            protection = getattr(self, '_live_entry_protection', None)
+            if protection is not None and protection.protective_sell_pending:
+                reasons += ("A protective broker write is still outstanding",)
             return reasons + (() if journal is None else journal.blockers())
         blockers = []
         if self.active_position_id is not None or self.position_manager.positions:
@@ -1878,7 +2098,7 @@ class LiveTrader:
             blockers.append(f"Execution provider state is unavailable ({type(exc).__name__})")
         return tuple(blockers) + (() if journal is None else journal.blockers())
 
-    def _begin_flatten(self, reason: str) -> None:
+    def _begin_flatten(self, reason: str, *, at: Optional[datetime] = None) -> None:
         """Persist an objective; a blocked close attempt does not consume it."""
         if threading.get_ident() != self._engine_thread_id:
             raise RuntimeError("Only the engine thread may request flattening")
@@ -1886,7 +2106,7 @@ class LiveTrader:
             self._flatten_reason = str(reason or "Manual Flatten")
             self._flatten_cancel_attempted.clear()
             self.strategy.cancel_pending_entry("FLATTEN_IN_PROGRESS")
-        self._progress_flatten()
+        self._progress_flatten(at=at)
 
     def _progress_flatten(self, *, at: Optional[datetime] = None) -> None:
         """Advance on ticks/clocks; only settled state can complete the objective."""
@@ -1901,9 +2121,13 @@ class LiveTrader:
         if journal is not None and at is not None:
             journal.request_flatten(self._flatten_reason, at)
         live = self.config['run_profile'] == 'STREAM_LIVE'
+        protection = getattr(self, '_live_entry_protection', None) if live else None
+        automatic_flatten = protection is not None and protection.automatic_flatten
         if at is not None:
             try:
-                if live:
+                if automatic_flatten:
+                    protection.advance_flatten(at)
+                elif live:
                     cancellation = getattr(self.executor, 'buy_cancellation', None)
                     if journal is not None and cancellation is not None:
                         journal.cancel_live_entry(
@@ -1913,9 +2137,8 @@ class LiveTrader:
                 else:
                     self._cancel_paper_flatten_entries(at, journal)
             except Exception as exc:
-                logger.error("[FLATTEN] entry cancellation could not progress: %s", type(exc).__name__)
+                logger.error("[FLATTEN] broker or provider action could not progress: %s", type(exc).__name__)
 
-        # Live closes require a separately authorized broker exit intent.
         if not live:
             position_id = self.active_position_id
             if (
@@ -1935,6 +2158,8 @@ class LiveTrader:
                 logger.warning("[FLATTEN] waiting | %s", '; '.join(blockers))
         if blockers:
             return
+        if automatic_flatten:
+            protection.finish_flatten()
         if journal is not None:
             journal.clear_flatten()
         logger.info("[FLATTEN] flat and settled | reason=%s", self._flatten_reason)
@@ -2011,14 +2236,27 @@ class LiveTrader:
                     self.source.record_engine_tick(observed_at)
             if self._engine_tick_count == 0:
                 logger.info("[ENGINE] Processing first queued market tick")
+            capture = getattr(self, "_paper_exit_capture", None)
+            if capture is not None:
+                capture.record_position(self.active_position_id, observed_at)
             self._process_raw_tick(
                 dict(event.raw_tick),
                 event.symbol,
                 observed_at=observed_at,
             )
+            if capture is not None:
+                capture.record_position(self.active_position_id, observed_at, tick=capture.tick_count)
             self._engine_tick_count += 1
             if self._engine_tick_count == 1:
                 logger.info("[ENGINE] First queued market tick processed")
+            return
+        if isinstance(event, (ProtectiveSellDispatchResult, FlattenCancelDispatchResult)):
+            at = runtime_now()
+            self._live_entry_protection.complete_protective_sell(event, at)
+            self._record_live_trade_completion(at)
+            self._publish_live_exit_history(at)
+            if self._shutdown_requested and getattr(self, "is_live_rehearsal", False):
+                self.is_running = False
             return
         if isinstance(event, BrokerUpdateEvent):
             now = runtime_now()
@@ -2136,6 +2374,9 @@ class LiveTrader:
             return
         self._finalization_started = True
         self.is_running = False
+        protection = getattr(self, '_live_entry_protection', None)
+        if protection is not None:
+            protection.close_protective_sell_worker()
 
         end_time = (
             self.last_processed_time
@@ -2164,6 +2405,14 @@ class LiveTrader:
             error = "execution_unresolved: " + '; '.join(self.completion_blockers)
             self.finalization_errors.append(error)
             logger.critical("[SESSION EXIT] %s", error)
+
+        capture = getattr(self, "_paper_exit_capture", None)
+        if capture is not None:
+            try:
+                capture.record_position(self.active_position_id, check_time)
+            finally:
+                capture.close()
+                self._paper_exit_capture = None
 
         try:
             self.source.disconnect()
@@ -2315,72 +2564,35 @@ class LiveTrader:
         """Refresh live account feeds into the FeedHealthMonitor SSOT."""
         if self.config["run_profile"] != "STREAM_LIVE":
             return
+        self._invalidate_live_view_if_needed(now)
         if getattr(self.source, 'broker_updates_active', False):
-            self._invalidate_live_view_if_needed(now)
             self.source.request_account_refresh(force=force_reconciliation)
-            return
-        self._refresh_broker_account_view(now, force=force_reconciliation)
-        try:
-            observation = self.capital.refresh(
-                now,
-                force=force_reconciliation,
-            )
-            self.feed_health_monitor.record_capital_observation(
-                as_of=observation.as_of,
-                available_capital=observation.available_capital,
-            )
-        except Exception as exc:
-            self.feed_health_monitor.record_capital_observation(
-                as_of=now,
-                available_capital=None,
-                error=f"MARGIN_FETCH_FAILED:{exc}",
-            )
 
-    def _refresh_broker_account_view(self, now: datetime, *, force: bool) -> None:
-        # Position and order reads can run independently of RMS. A later
-        # order-status notification can refresh this view directly.
-        interval = float(
-            self.config["feed_health"]["reconciliation_interval_sec"]
-        )
-        reconciliation_due = (
-            force
-            or self._last_reconciliation_at is None
-            or (now - self._last_reconciliation_at).total_seconds()
-            >= interval
-        )
-        if not reconciliation_due:
-            return
-        try:
-            view = BrokerAccountView.from_response(self.source.fetch_account_state(now))
-            if view.as_of != now:
-                raise ValueError("Broker account observation does not match its request time")
-            self._broker_account = view
-            self.feed_health_monitor.record_reconciliation_observation(
-                as_of=view.as_of,
-                matched=True,
-            )
-            self._last_reconciliation_at = view.as_of
-        except Exception as exc:
-            self._broker_account = None
-            reason = f"BROKER_RECONCILIATION_FAILED:{exc}"
-            self.feed_health_monitor.record_reconciliation_observation(
-                as_of=now,
-                matched=False,
-                reason=reason,
-            )
-            self._last_reconciliation_at = now
+    def broker_account_status(self, at: datetime | None) -> BrokerAccountStatus:
+        """Expose the shared observation, its usability and the last verified facts.
+
+        Angel One is the sole authority for live orders, positions and fills.
+        Every live feature must consume the same broker status published by
+        the account worker and engine reconciliation. Use broker_account_view
+        for execution decisions and route refresh requests through the shared
+        worker. The journal tracks intent and ownership, the position manager
+        projects fills, and last verified facts are for display only.
+        """
+        status = self._broker_state
+        view = status.observation
+        if view is None:
+            return status
+        if (not getattr(self.source, 'broker_updates_active', False)
+                or not self.source.is_broker_account_current(status.revision)):
+            return BrokerAccountStatus(revision=status.revision, last_verified=status.last_verified)
+        if (at is None or view.as_of.astimezone(IST).date() != at.astimezone(IST).date()
+                or not 0 <= (at - view.as_of).total_seconds()
+                <= float(self.config["feed_health"]["max_reconciliation_staleness_sec"])):
+            return replace(status, observation=None, blocker='Broker account state is stale')
+        return status
 
     def broker_account_view(self, at: datetime) -> Optional[BrokerAccountView]:
-        view = self._broker_account
-        if (getattr(self.source, 'broker_updates_active', False)
-                and not self.source.is_broker_account_current(self._broker_revision)):
-            return None
-        if view is None:
-            return None
-        age = (at - view.as_of).total_seconds()
-        if not 0 <= age <= float(self.config["feed_health"]["max_reconciliation_staleness_sec"]):
-            return None
-        return view
+        return self.broker_account_status(at).execution_view
 
     def _reconcile_recovery(self, outcome: RecoveryOutcome) -> None:
         recovered_ids = tuple(outcome.recovered_position_ids)
@@ -2704,6 +2916,12 @@ class LiveTrader:
         self.consecutive_valid_ticks = 0
         self.result_box = result_box
         self.run_once = run_once
+        self._session_log_capture = None
+        if not self.skip_excel_export and getattr(self, "capture_workbook_logs", True):
+            try:
+                self._session_log_capture = SessionLogCapture()
+            except OSError:
+                logger.exception("Could not start complete workbook log capture")
         try:
             if self.config["run_profile"] == "STREAM_PAPER":
                 recovery_now = runtime_now()
@@ -2722,6 +2940,8 @@ class LiveTrader:
                 connection_now = runtime_now()
                 self._last_runtime_now = connection_now
                 self.source.connect(connection_now)
+                if self.config["run_profile"] == "STREAM_PAPER":
+                    self._start_paper_exit_capture()
                 if self.config["run_profile"] == "STREAM_LIVE":
                     self.capital.bind_connection(
                         self.source.get_account_connection()
@@ -2736,8 +2956,25 @@ class LiveTrader:
             )
             self._run_engine_loop()
         finally:
-            self._finalize_session()
+            try:
+                self._finalize_session()
+            finally:
+                if self._session_log_capture is not None:
+                    self._session_log_capture.detach()
     
+    def _start_paper_exit_capture(self) -> None:
+        from myQuant.live.paper_exit_capture import PaperExitCapture
+
+        try:
+            status_reader = getattr(self.source, "get_tick_capture_status", None)
+            tick_capture = status_reader() if callable(status_reader) else None
+            path = tick_capture.get("path") if isinstance(tick_capture, Mapping) else None
+            if path and self.contract_snapshot is not None:
+                self._paper_exit_capture = PaperExitCapture(
+                    path, self.config, self.contract_snapshot, self.position_manager)
+        except (OSError, ValueError, RuntimeError):
+            logger.exception("[PAPER EXIT CAPTURE] Could not start optional evidence capture")
+
     def _run_polling_loop(
         self,
         run_once: bool,

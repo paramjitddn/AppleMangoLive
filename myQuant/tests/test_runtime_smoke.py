@@ -1,4 +1,6 @@
 from types import MappingProxyType, SimpleNamespace
+import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -7,23 +9,25 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from myQuant.main import (
     app,
+    get_status,
     normalize_cloud_runtime_paths,
     summarize_strategy_position,
 )
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 from myQuant.utils.contract_snapshot import CONTRACT_SNAPSHOT_SCHEMA
 from myQuant.live.broker_adapter import BrokerAdapter
+from myQuant.live.broker_order_updates import BrokerOrderUpdates
 from myQuant.live.feed_health_monitor import FeedHealthMonitor
 from myQuant.live.profiles.stream_live import BrokerAvailableCapital, build_executor
 from myQuant.live.runtime_composition import (
     PRODUCTION_FACTORIES,
     build_runtime_components,
 )
-from myQuant.live.trader import LiveTrader
+from myQuant.live.trader import BrokerAccountStatus, LiveTrader
 from myQuant.utils.config_helper import (
     RunProfile,
     config_to_json_dict,
@@ -69,20 +73,42 @@ class BrokerAccountReadTests(unittest.TestCase):
         trader.capital = BrokerAvailableCapital(trader.config)
         trader.capital.bind_connection(self.connection)
         trader.feed_health_monitor = FeedHealthMonitor(trader.config)
-        trader.source = adapter
         trader.position_manager = SimpleNamespace(
             positions={"stale": SimpleNamespace(symbol=self.position["tradingsymbol"], current_quantity=130)},
         )
-        trader._broker_account = None
-        trader._last_reconciliation_at = None
+        trader._broker_state = BrokerAccountStatus()
+        trader._flatten_reason = None
+        self.adapter = adapter
+        self.read_at = self.at
+        self.events = []
+        self.account_updates = BrokerOrderUpdates(
+            account_id="OFFLINE-ACCOUNT", api_key="mock",
+            session_info={"jwt_token": "mock-token", "feed_token": "mock-feed"},
+            read_account=adapter.fetch_account_state, read_capital=trader.capital.refresh,
+            callback=self.events.append, clock=lambda: self.read_at,
+        )
+        self.account_updates._invalidate("BROKER_ACCOUNT_REFRESH_PENDING", connected=True)
+        trader.source = SimpleNamespace(
+            broker_updates_active=True, request_account_refresh=self.account_updates.request_refresh,
+            is_broker_account_current=self.account_updates.is_current,
+            is_broker_connection_current=self.account_updates.is_connection_current,
+        )
         self.trader = trader
 
     def refresh(self, at: datetime) -> None:
+        self.read_at = at
         self.trader._refresh_live_account_health(at, force_reconciliation=True)
+        self.account_updates._read_once()
+        self.account_updates._read_capital_once()
+        for event in self.events:
+            self.trader._process_broker_update(event, at)
+        self.events.clear()
 
     def test_broker_quantity_and_funds_override_stale_local_quantity(self) -> None:
         self.refresh(self.at)
-        view = self.trader.broker_account_view(self.at)
+        status = self.trader.broker_account_status(self.at)
+        view = status.observation
+        self.assertIsNone(status.execution_view)
         self.assertEqual(view.account_id, "OFFLINE-ACCOUNT")
         self.assertEqual(view.positions[0].net_quantity, 65)
         self.assertEqual(view.positions[0].token, "12345")
@@ -93,6 +119,20 @@ class BrokerAccountReadTests(unittest.TestCase):
         self.assertEqual(self.trader.position_manager.positions["stale"].current_quantity, 130)
         self.assertEqual([call[0] for call in self.connection.mock_calls],
                          ["orderBook", "position", "tradeBook", "rmsLimit"])
+
+    def test_inactive_worker_never_reads_accounts_or_reuses_verified_state(self) -> None:
+        self.connection.position.return_value = {"status": True, "data": []}
+        self.refresh(self.at)
+        verified = self.trader.broker_account_view(self.at)
+        self.assertIsNotNone(verified)
+        self.connection.reset_mock()
+        self.trader.source = self.adapter
+        self.trader._refresh_live_account_health(self.at, force_reconciliation=True)
+        status = self.trader.broker_account_status(self.at)
+        self.assertIsNone(status.execution_view)
+        self.assertIs(status.last_verified, verified)
+        self.assertFalse(self.trader.feed_health_monitor.get_snapshot().reconciliation_trusted)
+        self.assertEqual(self.connection.mock_calls, [])
 
     def test_open_orders_occupy_slot_even_with_zero_broker_position(self) -> None:
         self.connection.position.return_value = {"status": True, "data": []}
@@ -170,6 +210,29 @@ class RuntimeSmokeTests(unittest.TestCase):
 
         self.assertTrue(active_trade)
         self.assertEqual(pnl, 10.5)
+
+    def test_live_status_uses_shared_broker_evidence_for_active_trade(self) -> None:
+        manager = SimpleNamespace(daily_risk_status={},
+                                  get_open_positions=Mock(return_value=[{"unrealized_pnl": 10.5}]))
+        broker = {"verified": False, "positions": [{"net_quantity": 65}],
+                  "blocker": "Broker trade book is unavailable or invalid"}
+        trader = SimpleNamespace(
+            config={"run_profile": "STREAM_LIVE"}, broker_account_status=Mock(
+                return_value=SimpleNamespace(summary=lambda: broker)),
+            position_manager=manager, _recovery_needs_operator=False, last_export_path=None, finalization_errors=[],
+        )
+        state = SimpleNamespace(lock=nullcontext(), cloud_run={}, strategy_instance=SimpleNamespace(
+            position_manager=manager), runner=SimpleNamespace(trader=trader), lifecycle_status="running",
+            current_params={})
+        with patch("myQuant.main.state", state), patch("myQuant.main.public_artifact_manifest", return_value={}), \
+                patch("myQuant.main.public_cloud_run_state", return_value={}):
+            status = asyncio.run(get_status())
+            self.assertIsNone(status["active_trade"])
+            self.assertIsNone(status["pnl"])
+            self.assertEqual(status["broker_account"], broker)
+            manager.get_open_positions.assert_not_called()
+            broker.update(verified=True, positions=[], blocker=None)
+            self.assertFalse(asyncio.run(get_status())["active_trade"])
 
     def test_file_paper_defaults_validate_and_freeze(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)

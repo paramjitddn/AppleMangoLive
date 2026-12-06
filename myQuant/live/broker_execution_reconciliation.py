@@ -5,6 +5,7 @@ import logging
 
 from myQuant.live.angel_policy import IST
 from myQuant.live.execution_contract import Fill, OptionContract, OrderKind, OrderObservation, OrderRequest, OrderStatus, Side
+from myQuant.live.execution_journal import order_entry_intent
 from myQuant.live.execution_updates import ExecutionReconciliationRequired
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ def apply_broker_executions(view, observed_at, journal, manager) -> tuple[bool, 
         raise ExecutionReconciliationRequired('Broker observation crossed the market date boundary')
 
     journal.observe_stop_children(view)
-    journal.observe_stop_amendments(view)
+    journal.observe_protective_amendments(view)
     state = journal.state
 
     actions = {}
@@ -41,12 +42,12 @@ def apply_broker_executions(view, observed_at, journal, manager) -> tuple[bool, 
     stop_children = set()
     amended_at = {}
     replacement_orders = {}
-    for action in state['orders'].values():
+    for intent_id, action in state['orders'].items():
         order_id = action.get('triggered_order_id', action['order_id'])
         if order_id is not None:
             if order_id in actions:
                 raise ExecutionReconciliationRequired('Broker order ID is linked to multiple intents')
-            actions[order_id] = action['request']
+            actions[order_id] = (order_entry_intent(state, intent_id, action), action['request'])
             if action.get('amendments'):
                 amended_at[order_id] = datetime.fromisoformat(action['amendments'][-1]['at'])
         if 'triggered_order_id' in action:
@@ -58,10 +59,12 @@ def apply_broker_executions(view, observed_at, journal, manager) -> tuple[bool, 
             replacement_id = state['orders'].get(plan['intent_id'], {}).get('order_id')
             if replacement_id is not None:
                 replacement_orders[replacement_id] = (plan['intent_id'], 'new')
-    entry = state['orders'].get(state['entry_claim'])
-    position_id = entry['order_id'] if entry else None
-    if not actions or position_id is None:
+    if not actions:
         return False, 0
+    active_id = state['entry_claim']
+    historical_ids = {order_id for order_id, (owner, _) in actions.items() if owner != active_id}
+    if historical_ids and not historical_ids <= {order.order_id for order in view.orders if order.terminal}:
+        return True, 0
 
     trades_by_order = {}
     for trade in view.trades:
@@ -76,10 +79,14 @@ def apply_broker_executions(view, observed_at, journal, manager) -> tuple[bool, 
         applied_ids.setdefault(fill.order_id, set()).add(fill.fill_id)
     settled = set()
     applications = []
+    historical_net = 0
     for order in view.orders:
-        record = actions.get(order.order_id)
-        if record is None:
+        action = actions.get(order.order_id)
+        if action is None:
             continue
+        owner_id, record = action
+        owner = state['orders'][owner_id]
+        position_id = owner['order_id']
         request = _recorded_request(record)
         contract = request.contract
         if request.created_at.astimezone(IST).date() != trade_day or any(
@@ -100,11 +107,19 @@ def apply_broker_executions(view, observed_at, journal, manager) -> tuple[bool, 
         ):
             raise ExecutionReconciliationRequired('Broker trade contradicts its recorded order')
 
-        if applied_ids.get(order.order_id, set()) - {trade.fill_id for trade in trades}:
-            pending = True
-            continue
+        missing_applied = applied_ids.get(order.order_id, set()) - {trade.fill_id for trade in trades}
         quantity = sum(trade.quantity for trade in trades)
         reported = order.filled_quantity
+        if owner_id != active_id:
+            if missing_applied or reported is None or quantity != reported:
+                return True, 0
+            completed = datetime.fromisoformat(owner['completed_at'])
+            if any(trade.executed_at > completed for trade in trades):
+                raise ExecutionReconciliationRequired('Broker reports a new fill after trade completion')
+            historical_net += quantity if request.side is Side.BUY else -quantity
+        if missing_applied:
+            pending = True
+            continue
         if quantity > request.quantity or (reported is not None and reported > request.quantity):
             raise ExecutionReconciliationRequired('Broker fill count exceeds the recorded order quantity')
         if order.status == 'REJECTED' and (quantity or reported):
@@ -133,14 +148,21 @@ def apply_broker_executions(view, observed_at, journal, manager) -> tuple[bool, 
             quantity, remaining, 0, average, observed_at,
         )
         for trade in trades:
-            applications.append((observation, Fill(
+            applications.append((owner_id, position_id, observation, Fill(
                 trade.fill_id, trade.order_id, view.account_id, contract, trade.side,
                 trade.quantity, trade.price, trade.executed_at,
             )))
 
+    if historical_net:
+        raise ExecutionReconciliationRequired('Completed trade no longer reconciles flat')
+
     applied = 0
-    for order, fill in sorted(applications, key=lambda item: (item[1].executed_at, item[1].side is Side.SELL)):
-        manager.bind_execution_order(order, position_id=position_id, entry_decision_id=state['entry_claim'])
+    # Rebuild the closed trade first, even when Angel One reports its final
+    # SELL and the next BUY in the same second.
+    for owner_id, position_id, order, fill in sorted(
+        applications, key=lambda item: (item[0] == active_id, item[3].executed_at, item[3].side is Side.SELL),
+    ):
+        manager.bind_execution_order(order, position_id=position_id, entry_decision_id=owner_id)
         posted = manager.apply_confirmed_execution(order, fill)
         applied += posted
         if posted and order.order_id in amended_at and fill.executed_at >= amended_at[order.order_id].replace(microsecond=0):

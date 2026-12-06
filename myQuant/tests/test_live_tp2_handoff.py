@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 from myQuant.live.angel_buy_cancellation import AngelOrderCancellation
 from myQuant.live.bsl_protection import BSL_EXIT
 from myQuant.live.execution_contract import Side
-from myQuant.live.execution_journal import JournalError
+from myQuant.live.execution_journal import BrokerWriteThrottled, JournalError
 from myQuant.live.tp2_handoff import Tp2State, advance_tp2
 from myQuant.tests.test_execution_contract import request
 from myQuant.tests.test_live_bsl_protection import LiveBslFixture
@@ -134,7 +134,7 @@ class LiveTp2HandoffTests(LiveBslFixture, unittest.TestCase):
         self.cancel_sdk.assert_called_once()
         self.sdk.assert_not_called()
 
-    def test_faded_target_restores_the_ratchet_after_stop_cancel(self):
+    def test_target_loses_eligibility_before_submission_and_restores_the_ratchet(self):
         self.assertIs(self.handoff(), Tp2State.STOP_SETTLEMENT)
         self.stop = dict(self.stop, status='cancelled')
         self.publish_tp2()
@@ -142,6 +142,8 @@ class LiveTp2HandoffTests(LiveBslFixture, unittest.TestCase):
         self.sdk.assert_not_called()
         self.accept('new-stop')
         self.assertIs(self.handoff(observed_price='203', target_eligible=False), Tp2State.RESTORE_PENDING)
+        self.assertIsNone(self.saved()['deadline'])
+        self.assertNotIn('tp2/target', self.journal.state['orders'])
         payload = self.sdk.call_args.args[0]
         self.assertEqual((payload['ordertype'], payload['quantity'], Decimal(payload['triggerprice'])),
                          ('STOPLOSS_LIMIT', '130', Decimal('200')))
@@ -149,6 +151,24 @@ class LiveTp2HandoffTests(LiveBslFixture, unittest.TestCase):
         self.publish_tp2(dict(row, ordertype='STOPLOSS_LIMIT', variety='STOPLOSS',
                               price='199', triggerprice='200'))
         self.assertIs(self.handoff(), Tp2State.RESTORED)
+        self.sdk.assert_called_once()
+
+    def test_throttled_target_write_does_not_start_the_working_window(self):
+        self.assertIs(self.handoff(), Tp2State.STOP_SETTLEMENT)
+        self.stop = dict(self.stop, status='cancelled')
+        self.publish_tp2()
+        with patch.object(self.journal, '_check_broker_write_budget', side_effect=BrokerWriteThrottled('throttled')):
+            with self.assertRaises(BrokerWriteThrottled):
+                self.handoff()
+        self.assertIsNone(self.saved()['deadline'])
+        self.assertNotIn('tp2/target', self.journal.state['orders'])
+        self.sdk.assert_not_called()
+
+        self.at += timedelta(seconds=4)
+        self.publish_tp2()
+        self.accept('target-order')
+        self.assertIs(self.handoff(), Tp2State.TARGET_WORKING)
+        self.assertEqual(datetime.fromisoformat(self.saved()['deadline']), self.at + timedelta(seconds=3))
         self.sdk.assert_called_once()
 
     def test_target_working_window_survives_restart_and_partial_fill_restores_only_remainder(self):
@@ -162,7 +182,8 @@ class LiveTp2HandoffTests(LiveBslFixture, unittest.TestCase):
         partial = dict(target, filledshares='65')
         fills = (*self.trades, self.fill('target-order', 'tp2-partial', 'SELL', 65, sent))
         self.publish_tp2(partial, net=65, trades=fills)
-        self.assertIs(self.handoff(working_seconds=100), Tp2State.TARGET_WORKING)
+        self.assertIs(self.handoff(working_seconds=100, observed_price='204.95', target_eligible=False),
+                      Tp2State.TARGET_WORKING)
         self.at = datetime.fromisoformat(deadline)
         self.assertIs(self.handoff(working_seconds=100), Tp2State.TARGET_SETTLEMENT)
         self.assertIs(self.handoff(), Tp2State.TARGET_SETTLEMENT)
@@ -243,11 +264,12 @@ class LiveTp2HandoffTests(LiveBslFixture, unittest.TestCase):
             self.assertIs(self.handoff(), Tp2State.FLAT)
             self.assertIs(self.handoff(), Tp2State.FLAT)
         logs = '\n'.join(captured.output)
-        for event in ('authorized', 'cancel_dispatch', 'cancel_result', 'decision',
+        for event in ('authorized', 'cancel_dispatch', 'cancel_result', 'window_started',
                       'placement_request', 'placement_result', 'broker_settled'):
             self.assertIn(f'[TP2 HANDOFF] event={event}', logs)
         self.assertIn('variety=STOPLOSS', logs)
-        self.assertIn('reason=target dispatch authorized deadline=', logs)
+        self.assertIn('intent=tp2/target deadline=', logs)
         self.assertIn('intent=tp2/target order=target-order status=COMPLETE filled=130', logs)
+        statuses = [line for line in captured.output if '[TP2 HANDOFF] event=status' in line]
         for state in ('TARGET_WORKING', 'FLAT'):
-            self.assertEqual(logs.count(f'state={state}'), 1)
+            self.assertEqual(sum(f'state={state} ' in line for line in statuses), 1)

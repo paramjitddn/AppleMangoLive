@@ -1,13 +1,15 @@
 """Translate one validated NIFTY LIMIT request to the SmartAPI placement contract."""
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, DecimalException
 from enum import Enum
 import re
 
-from myQuant.live.angel_policy import IST, validate_order
+from myQuant.live.angel_policy import IST, validate_order, validate_stop_limit_gap
+from myQuant.live.dispatch_timing import SdkTiming, timed_sdk_call
 from myQuant.live.execution_contract import OptionContract, OrderKind, OrderRequest, aware, identifier
+from myQuant.live.rehearsal import REHEARSAL_ORDER_REFUSAL, RehearsalOrderClient
 
 
 class PlacementOutcome(str, Enum):
@@ -26,6 +28,7 @@ class PlacementResult:
     unique_order_id: str | None = None
     error_code: str | None = None
     reason: str = ""
+    sdk_timing: SdkTiming | None = field(default=None, compare=False, repr=False)
 
 
 # These documented errors describe explicit validation rejections. General
@@ -58,6 +61,7 @@ class AngelLimitPlacement:
         if not isinstance(contract, OptionContract):
             raise ValueError("A selected option contract is required")
         self._place_order = client.placeOrderFullResponse
+        self._rehearsal = type(client) is RehearsalOrderClient
         self._account_id = account_id
         self._contract = contract
 
@@ -91,10 +95,7 @@ class AngelLimitPlacement:
                 raise ValueError("DAY order intent belongs to a different trading date")
             validate_order(replace(request, created_at=at))
             if kind is OrderKind.STOP_LIMIT:
-                trigger = request.trigger_price
-                maximum_gap = Decimal("10") if trigger <= 50 else trigger * Decimal("0.20")
-                if trigger - request.limit_price > maximum_gap:
-                    raise ValueError("Stop trigger-to-limit gap exceeds the NFO options range")
+                validate_stop_limit_gap(request.trigger_price, request.limit_price)
         except ValueError as exc:
             return PlacementResult(PlacementOutcome.NOT_SENT, reason=str(exc))
         except (DecimalException, OverflowError):
@@ -120,17 +121,22 @@ class AngelLimitPlacement:
         # An admission or journal failure here proves that no SDK call occurred.
         if before_send is not None:
             before_send()
-        try:
-            response = self._place_order(payload)
-        except Exception:
-            return PlacementResult(PlacementOutcome.SUBMISSION_UNKNOWN,
-                                   reason="SmartAPI placement returned no verifiable response")
+        return timed_sdk_call(
+            self._place_order, lambda response: self._classify(response, request.contract.symbol),
+            PlacementResult(PlacementOutcome.SUBMISSION_UNKNOWN,
+                            reason="SmartAPI placement returned no verifiable response"),
+            payload, local_rehearsal=self._rehearsal,
+        )
 
+    def _classify(self, response, symbol):
+        if self._rehearsal:
+            return PlacementResult(PlacementOutcome.REJECTED, error_code=REHEARSAL_ORDER_REFUSAL,
+                                   reason="Rehearsal order was blocked locally")
         if isinstance(response, Mapping):
             status, error, data = response.get("status"), response.get("errorcode"), response.get("data")
             if status is True and error in (None, "") and isinstance(data, Mapping):
                 order_id = parse_angel_order_id(data.get("orderid"))
-                if order_id is not None and data.get("script") in (None, "", request.contract.symbol):
+                if order_id is not None and data.get("script") in (None, "", symbol):
                     return PlacementResult(
                         PlacementOutcome.ACKNOWLEDGED, order_id=order_id,
                         unique_order_id=parse_angel_order_id(data.get("uniqueorderid")),

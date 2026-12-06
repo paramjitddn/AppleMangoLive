@@ -1163,7 +1163,7 @@ class ModularIntradayStrategy:
         if raw_exit_reason.startswith("Strategy Signal: "):
             raw_exit_reason = raw_exit_reason[len("Strategy Signal: "):].strip()
 
-        normalized_outcome = normalize_exit_outcome(str(raw_exit_reason or ""))
+        normalized_outcome = exit_info.get("broker_outcome") or normalize_exit_outcome(raw_exit_reason)
         entry_price = (
             float(exit_info.get('entry_price'))
             if exit_info.get('entry_price') is not None
@@ -1172,6 +1172,7 @@ class ModularIntradayStrategy:
         exit_price_float = float(exit_price) if exit_price is not None else None
         loss_points = self._compute_loss_points(entry_price, exit_price_float)
 
+        broker_order_ids = exit_info.get("broker_order_ids", ())
         event = ExitPatternEvent(
             raw_exit_reason=raw_exit_reason,
             normalized_outcome=normalized_outcome,
@@ -1179,26 +1180,44 @@ class ModularIntradayStrategy:
             exit_time=exit_time,
             exit_price=exit_price_float,
             entry_price=entry_price,
-            pnl=float(exit_info.get('pnl', 0.0) or 0.0),
+            pnl=None if broker_order_ids else float(exit_info.get('pnl', 0.0) or 0.0),
             loss_points=loss_points,
             cts_leg=self._infer_cts_leg_from_outcome(normalized_outcome),
             severity_tier=self._infer_severity_tier_from_outcome(normalized_outcome),
             was_adverse=self._is_adverse_outcome(normalized_outcome),
             was_severe=self._is_severe_outcome(normalized_outcome),
-            position_id=exit_info.get('position_id')
+            position_id=exit_info.get('position_id'),
+            is_final_exit=exit_info.get("is_final_exit") if broker_order_ids else None,
+            quantity=exit_info.get("quantity") if broker_order_ids else None,
+            remaining_quantity=exit_info.get("remaining_quantity") if broker_order_ids else None,
+            gross_pnl=exit_info.get("gross_pnl") if broker_order_ids else None,
+            broker_order_ids=broker_order_ids,
+            flatten_requested_reason=exit_info.get("flatten_requested_reason") if broker_order_ids else None,
         )
 
         self.exit_pattern_history.append(event)
         self.last_exit_pattern_event = event
 
+        pnl_display = "pending" if event.pnl is None else f"{event.pnl:.2f}"
         logger.info(
             f"[EXIT PATTERN] recorded | raw='{event.raw_exit_reason}' | norm={event.normalized_outcome} | "
             f"family={event.normalized_family} | tier={event.severity_tier} | "
             f"loss_pts={event.loss_points:.2f} | exit_price={event.exit_price} | "
-            f"exit_time={event.exit_time} | pnl={event.pnl:.2f} | "
+            f"exit_time={event.exit_time} | pnl={pnl_display} | "
             f"tail={[e.normalized_outcome for e in list(self.exit_pattern_history)[-5:]]}"
         )
         return event
+
+    def record_confirmed_live_exit(self, *, reason, price, at, **facts) -> None:
+        """Publish broker-confirmed history without running paper settlement callbacks."""
+        event = self._record_exit_pattern_event(reason, price, at, facts)
+        logger.info(
+            "[LIVE EXIT HISTORY] position=%s final=%s outcome=%s reason=%s orders=%s "
+            "quantity=%s remaining=%s price=%s at=%s gross_pnl=%s net_pnl=pending flatten_requested=%s",
+            event.position_id, event.is_final_exit, event.normalized_outcome, event.raw_exit_reason,
+            event.broker_order_ids, event.quantity, event.remaining_quantity, event.exit_price,
+            event.exit_time, event.gross_pnl, event.flatten_requested_reason,
+        )
 
     def _get_recent_exit_pattern_events(self, lookback: int) -> List[ExitPatternEvent]:
         if lookback <= 0:
@@ -1821,10 +1840,10 @@ class ModularIntradayStrategy:
         not as an entry block or position-sizing signal.
         """
         event = getattr(self, "last_exit_pattern_event", None)
-        try:
-            return str(getattr(event, "normalized_outcome", "") or "").upper() == "TP2"
-        except Exception:
-            return False
+        if getattr(event, "is_final_exit", None) is False:
+            event = next((item for item in reversed(self.exit_pattern_history)
+                          if item.is_final_exit is True), None)
+        return str(getattr(event, "normalized_outcome", "") or "").upper() == "TP2"
 
     def _coerce_int_or_none(self, value: Any) -> Optional[int]:
         try:
@@ -4956,6 +4975,9 @@ class ModularIntradayStrategy:
     ) -> None:
         if not self.early_failure_log_state:
             return
+        execute = self.early_failure_execute and (
+            action != "REDUCE" or getattr(self, "config", {}).get("run_profile") != "STREAM_LIVE"
+        )
         try:
             analysis_logger.info(
                 "[EARLY_FAILURE_STATE] %s",
@@ -4995,10 +5017,8 @@ class ModularIntradayStrategy:
                         "selective_late_weakening": bool(selective_late_weakening),
                         "action": str(action),
                         "reason": str(reason),
-                        "execute": bool(self.early_failure_execute),
-                        "execution_mode": (
-                            "ACTIVE" if self.early_failure_execute else "SHADOW"
-                        ),
+                        "execute": bool(execute),
+                        "execution_mode": "ACTIVE" if execute else "SHADOW",
                     },
                     default=str,
                     separators=(",", ":"),
@@ -5202,12 +5222,9 @@ class ModularIntradayStrategy:
             ):
                 action = "REDUCE"
                 reason = "45S_NO_TP1_SELECTIVE_ATR_ADVERSE"
-                if self.early_failure_execute:
-                    state["reduce_applied"] = True
+                if self.early_failure_execute and getattr(self, "config", {}).get("run_profile") != "STREAM_LIVE":
                     self._persist_early_failure_state(
-                        stage=stage,
-                        reduce_applied=True,
-                        checkpoint_time=timestamp,
+                        stage=stage, reduce_applied=True, checkpoint_time=timestamp,
                     )
                     signal = TradingSignal(
                         action="CLOSE_PARTIAL",
@@ -5269,12 +5286,9 @@ class ModularIntradayStrategy:
             elif selective_late_weakening and not state.get("reduce_applied"):
                 action = "REDUCE"
                 reason = "60S_NO_TP1_NEG_MOM_WEAK_ATR_LOW_ENERGY"
-                if self.early_failure_execute:
-                    state["reduce_applied"] = True
+                if self.early_failure_execute and getattr(self, "config", {}).get("run_profile") != "STREAM_LIVE":
                     self._persist_early_failure_state(
-                        stage=stage,
-                        reduce_applied=True,
-                        checkpoint_time=timestamp,
+                        stage=stage, reduce_applied=True, checkpoint_time=timestamp,
                     )
                     signal = TradingSignal(
                         action="CLOSE_PARTIAL",

@@ -3,6 +3,7 @@ import logging
 import asyncio
 import queue
 from copy import deepcopy
+from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from types import MappingProxyType
 
@@ -266,16 +267,23 @@ async def get_status():
             "cloud_run": run_status,
         }
 
-    active_trade, unrealized_pnl = summarize_strategy_position(
-        state.strategy_instance
-    )
-
     runner = state.runner
+    trader = runner.trader if runner is not None else None
+    broker_status = None
+    if trader is not None and trader.config["run_profile"] == "STREAM_LIVE":
+        broker_status = trader.broker_account_status(datetime.now(timezone.utc)).summary()
+    if broker_status is not None and not broker_status["verified"]:
+        active_trade, unrealized_pnl = None, None
+    else:
+        active_trade, unrealized_pnl = summarize_strategy_position(state.strategy_instance)
+        if broker_status is not None:
+            active_trade = bool(broker_status["positions"])
     workbook = runner.trader.last_export_path if runner is not None else None
     return {
         "status": state.lifecycle_status,
         "active_trade": active_trade,
         "pnl": unrealized_pnl,
+        **({"broker_account": broker_status} if broker_status is not None else {}),
         "daily_risk": deepcopy(runner.trader.position_manager.daily_risk_status) if runner is not None else {},
         "recovery_required": bool(runner.trader._recovery_needs_operator) if runner is not None else False,
         "params": state.current_params,

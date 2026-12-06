@@ -1,0 +1,4 @@
+population,positions,winning_positions,losing_positions,flat_positions,gross_points,winner_points,loss_points,point_pf,loss_lt_minus5_n,loss_le_minus5_n,worst_position_points,commission,net_pnl,share_of_all_loss_points_pct
+all AV203 positions,198,143,54,1,206.22166666666664,305.9716666666667,-99.74999999999999,3.0673851294903933,0,0,-4.6,9076.59,48318.409999999996,100.0
+workbook sessions with >1 losing position,81,45,36,0,16.32,80.37,-64.05,1.25480093676815,0,0,-4.55,3498.46,2845.5400000000004,64.21052631578948
+other workbook sessions,117,98,18,1,189.9016666666667,225.60166666666666,-35.7,6.319374416433239,0,0,-4.6,5578.130000000001,45472.869999999995,35.789473684210535

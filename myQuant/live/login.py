@@ -70,9 +70,9 @@ class SmartAPISessionManager:
         if SmartConnect is None:
             raise ImportError("SmartAPI client is not installed.")
 
-    def login(self) -> dict:
+    def login(self, *, persist: bool = True) -> dict:
         """
-        Authenticate with SmartAPI, save JWT and feed token to SESSION_FILE.
+        Authenticate with SmartAPI and optionally save tokens to SESSION_FILE.
         Only called when cached token is invalid/expired.
         Returns:
             dict with tokens, may raise Exception on auth failure
@@ -93,6 +93,9 @@ class SmartAPISessionManager:
             feed_token = res["data"].get("feedToken") or smartapi.getfeedToken()
             refresh_token = res["data"].get("refreshToken")
             profile = smartapi.getProfile(refresh_token)["data"]
+            if not persist and (not isinstance(profile, dict)
+                                or str(profile.get("clientcode", "")).upper() != self.client_code.upper()):
+                raise RuntimeError("SmartAPI profile does not match the rehearsal account")
             self.session_info = {
                 "jwt_token": jwt_token,
                 "feed_token": feed_token,
@@ -101,21 +104,24 @@ class SmartAPISessionManager:
                 "refresh_time": now().isoformat(),
                 "profile": profile,
             }
-            session_path = Path(SESSION_FILE)
-            session_path.parent.mkdir(parents=True, exist_ok=True)
-            with session_path.open("w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "schema": "SMARTAPI_SESSION_CACHE_V2",
-                        "jwt_token": jwt_token,
-                        "feed_token": feed_token,
-                        "refresh_token": refresh_token,
-                        "client_code": self.client_code,
-                        "refresh_time": self.session_info["refresh_time"],
-                    },
-                    f,
-                )
-            logging.info(f"✅ SmartAPI login successful for {self.client_code}. New session token saved to {SESSION_FILE}")
+            if persist:
+                session_path = Path(SESSION_FILE)
+                session_path.parent.mkdir(parents=True, exist_ok=True)
+                with session_path.open("w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "schema": "SMARTAPI_SESSION_CACHE_V2",
+                            "jwt_token": jwt_token,
+                            "feed_token": feed_token,
+                            "refresh_token": refresh_token,
+                            "client_code": self.client_code,
+                            "refresh_time": self.session_info["refresh_time"],
+                        },
+                        f,
+                    )
+                logging.info("SmartAPI login successful. Session token saved to %s", SESSION_FILE)
+            else:
+                logging.info("SmartAPI rehearsal login successful. Session kept in memory.")
             self.session = smartapi
             return self.session_info
         except Exception as e:
@@ -217,7 +223,7 @@ class SmartAPISessionManager:
             return session_info
         return None
 
-    def get_smartconnect(self, *, allow_login: bool = True):
+    def get_smartconnect(self, *, allow_login: bool = True, persist_login: bool = True):
         """
         Public API to get SmartConnect object with valid session.
         ALWAYS checks cached token first to avoid rate limits, even if PIN/TOTP available.
@@ -254,8 +260,10 @@ class SmartAPISessionManager:
         # Only login if cached session is invalid/expired
         logging.warning("⚠️ Cached session token INVALID or EXPIRED. Generating fresh token...")
         try:
-            self.login()
-            logging.info("✅ Fresh login successful. New session token saved.")
+            if persist_login:
+                self.login()
+            else:
+                self.login(persist=False)
             return self.session
         except Exception as e:
             logging.error(f"❌ Fresh login failed: {e}")

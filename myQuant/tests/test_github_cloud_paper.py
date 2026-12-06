@@ -59,11 +59,14 @@ def sample_snapshot():
 
 
 class GitHubContractPreparationTests(unittest.TestCase):
+    @patch("myQuant.live.github_cloud_paper.datetime", wraps=datetime)
     @patch("myQuant.live.github_cloud_paper.requests.get")
-    def test_prepare_resolves_and_validates_one_exact_contract(self, get):
+    def test_prepare_resolves_and_validates_one_exact_contract(self, get, clock):
+        clock.now.return_value = datetime(2026, 10, 1, tzinfo=timezone.utc)
         get.return_value = _MasterResponse([sample_row()])
 
-        snapshot, mapping_key = prepare_snapshot("nifty06oct2622100pe")
+        with patch("myQuant.utils.clock.now", return_value=clock.now.return_value):
+            snapshot, mapping_key = prepare_snapshot("nifty06oct2622100pe")
 
         self.assertEqual(mapping_key, "NIFTY")
         self.assertEqual(snapshot["symbol"], "NIFTY06OCT2622100PE")

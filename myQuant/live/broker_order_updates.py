@@ -34,6 +34,7 @@ class BrokerUpdateEvent:
     connection_epoch: int | None = None
     notification_monotonic: float | None = None
     published_monotonic: float | None = None
+    read_started_monotonic: float | None = None
 
 
 class BrokerOrderUpdates:
@@ -101,7 +102,7 @@ class BrokerOrderUpdates:
                 self._connection_epoch += 1
                 self._capital_wake.set()
             if order_notification and self._notification_monotonic is None:
-                self._notification_monotonic = time.monotonic()
+                self._notification_monotonic = time.perf_counter()
             elif connected is False:
                 self._notification_monotonic = None
             self._last_reason = reason
@@ -244,6 +245,7 @@ class BrokerOrderUpdates:
             self._reading = True
         started = self._clock()
         account = None
+        read_started = time.perf_counter()
         try:
             account = BrokerAccountView.from_response(self._read_account(started))
             if account.account_id != self.account_id or account.as_of != started:
@@ -266,7 +268,7 @@ class BrokerOrderUpdates:
                 self._revision, self._clock(),
                 'BROKER_ACCOUNT_CONFIRMED' if account is not None else 'BROKER_ACCOUNT_READ_FAILED',
                 account=account, notification_monotonic=self._notification_monotonic,
-                published_monotonic=time.monotonic()))
+                published_monotonic=time.perf_counter(), read_started_monotonic=read_started))
             self._notification_monotonic = None
 
     def _capital_loop(self):

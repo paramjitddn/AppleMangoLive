@@ -4562,15 +4562,19 @@ class UnifiedTradingGUI(tk.Tk):
             font=("Segoe UI", 10, "bold"),
         ).pack(pady=(4, 0))
 
-        risk_frame = ttk.Frame(btn_frame)
+        self.daily_risk_label = self._build_daily_risk_controls(btn_frame)
+        self.after(500, self._refresh_daily_risk_display)
+
+    def _build_daily_risk_controls(self, parent):
+        risk_frame = ttk.Frame(parent)
         risk_frame.pack(fill="x", pady=8)
-        self.daily_risk_label = ttk.Label(risk_frame, text="Daily risk: waiting for session", wraplength=900)
-        self.daily_risk_label.pack(fill="x", pady=4)
+        label = ttk.Label(risk_frame, text="Daily risk: waiting for session", wraplength=900)
+        label.pack(fill="x", pady=4)
         ttk.Button(risk_frame, text="Authorize Additional Allowance",
                    command=self._authorize_daily_risk).pack(side="left", padx=5)
         ttk.Button(risk_frame, text="Acknowledge Recovery",
                    command=self._acknowledge_daily_recovery).pack(side="left", padx=5)
-        self.after(500, self._refresh_daily_risk_display)
+        return label
 
     def _build_live_tab(self):
         """Tab 3: Live Cloud Trading"""
@@ -4593,7 +4597,7 @@ class UnifiedTradingGUI(tk.Tk):
                                   command=self._toggle_live_button)
         cb_enable.pack(anchor='center', pady=15)
         
-        ttk.Label(gate_frame, text="⚠️ Warning: This will execute REAL TRADES on the Cloud VPS.", 
+        ttk.Label(gate_frame, text="Cloud live execution is locked. Rehearsal uses broker reads with order writes disabled.", 
                  style='Live.TLabel', foreground="red").pack(pady=(0,15))
         
         # 3. Live start/exit controls (start is initially disabled)
@@ -4612,6 +4616,11 @@ class UnifiedTradingGUI(tk.Tk):
             padx=(0, 5),
             ipady=10,
         )
+        self.btn_live_rehearsal = ttk.Button(
+            live_action_frame, text="START LIVE REHEARSAL",
+            command=lambda: self._trigger_execution("LIVE_REHEARSAL"),
+        )
+        self.btn_live_rehearsal.pack(side="left", fill="x", expand=True, padx=5, ipady=10)
         self.btn_live_exit = ttk.Button(
             live_action_frame,
             text="EXIT LIVE SESSION",
@@ -4626,6 +4635,8 @@ class UnifiedTradingGUI(tk.Tk):
             ipady=10,
         )
 
+        self.live_daily_risk_label = self._build_daily_risk_controls(gate_frame)
+
     def _toggle_live_button(self):
         self._set_session_control_state()
 
@@ -4637,7 +4648,8 @@ class UnifiedTradingGUI(tk.Tk):
         scrip_master_refresh_active = bool(
             getattr(self, "_local_cache_refresh_active", False)
         )
-        is_active = trader is not None or serial_active or cloud_paper_active
+        is_active = (trader is not None or serial_active or cloud_paper_active
+                     or getattr(self, "_live_rehearsal_starting", False))
         profile = (
             trader.config["run_profile"]
             if trader is not None
@@ -4678,8 +4690,13 @@ class UnifiedTradingGUI(tk.Tk):
             self.btn_live_start.configure(
                 state="normal" if live_armed and not is_active else "disabled"
             )
+        if hasattr(self, "btn_live_rehearsal"):
+            self.btn_live_rehearsal.configure(
+                state="disabled" if is_active or scrip_master_refresh_active else "normal")
         if hasattr(self, "btn_live_exit"):
             self.btn_live_exit.configure(
+                text=("STOP LIVE REHEARSAL" if getattr(trader, "is_live_rehearsal", False) is True
+                      else "EXIT LIVE SESSION"),
                 state=(
                     "normal"
                     if profile == RunProfile.STREAM_LIVE.value
@@ -4745,20 +4762,25 @@ class UnifiedTradingGUI(tk.Tk):
     def _trigger_execution(self, mode):
         """
         Unified Start Logic with Pre-Flight Checks.
-        mode: "PAPER" or "LIVE"
+        Modes are PAPER, LIVE and LIVE_REHEARSAL.
         """
-        if hasattr(self, 'active_trader') and self.active_trader:
+        if (getattr(self, "active_trader", None) is not None
+                or getattr(self, "_live_rehearsal_starting", False)
+                or getattr(self, "_serial_simulation_active", False)
+                or getattr(self, "cloud_paper_active", False)):
             messagebox.showerror("Error", "A session is already running! Stop it first.")
             return
 
-        if mode == "LIVE":
+        rehearsal = mode == "LIVE_REHEARSAL"
+        live = rehearsal or mode == "LIVE"
+        if live:
             if self.ft_use_file_simulation.get():
                 messagebox.showerror(
                     "Invalid Live Data Source",
                     "Live launch cannot use a selected file.",
                 )
                 return
-            if not messagebox.askyesno(
+            if not rehearsal and not messagebox.askyesno(
                 "Update Scrip Master",
                 "Update Scrip Master",
                 icon="warning",
@@ -4772,14 +4794,16 @@ class UnifiedTradingGUI(tk.Tk):
                 else RunProfile.STREAM_PAPER
             )
 
-        config = self._ft_build_config_from_gui(
-            selected_profile=selected_profile
-        )
+        try:
+            config = self._ft_build_config_from_gui(selected_profile=selected_profile)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            messagebox.showerror("Session Configuration", str(error))
+            return
         if not config:
             return
             
         # 2. PRE-FLIGHT CHECK (The Safety Step)
-        if mode == "LIVE":
+        if live:
             # A. Switch to Strategy Tab so user sees config
             self.notebook.select(self.tab_strategy)
             self.update_idletasks()
@@ -4791,24 +4815,35 @@ class UnifiedTradingGUI(tk.Tk):
                 return
                 
             # C. Final Confirmation
-            if not messagebox.askyesno(
-                "FINAL CONFIRMATION",
-                "Initialize locked STREAM_LIVE runtime for "
-                f"{config['instrument']['symbol']}?",
-            ):
+            symbol = config["instrument"]["symbol"]
+            confirmation = (
+                f"Rehearse {symbol} with Angel One account and market data?\n\n"
+                "Order writes are disabled. If a usable session is unavailable, "
+                "the GUI may sign in and affect another session using this app."
+                if rehearsal else f"Initialize locked STREAM_LIVE runtime for {symbol}?"
+            )
+            if not messagebox.askyesno("FINAL CONFIRMATION", confirmation):
                 self.notebook.select(self.tab_live)
                 return
 
         try:
-            components = build_runtime_components(
-                config,
-                PRODUCTION_FACTORIES,
-            )
-            self.active_trader = LiveTrader(config, components)
-            trader = self.active_trader
+            if rehearsal:
+                self._live_rehearsal_starting = True
+                self._set_session_control_state()
+            else:
+                components = build_runtime_components(config, PRODUCTION_FACTORIES)
+                self.active_trader = LiveTrader(config, components)
 
             def run_triggered_session():
+                trader = self.active_trader
                 try:
+                    if rehearsal:
+                        from myQuant.live.rehearsal import build_live_rehearsal
+
+                        trader = build_live_rehearsal(config)
+                        self.active_trader = trader
+                        self.after(0, self._update_ft_result_box,
+                                   "Live rehearsal starting. Angel One order writes are disabled.\n", "live")
                     self.after(0, self._set_session_control_state)
                     trader.start()
                 except Exception as exc:
@@ -4832,6 +4867,7 @@ class UnifiedTradingGUI(tk.Tk):
             )
             self.active_thread.start()
         except Exception as e:
+            self._live_rehearsal_starting = False
             self.active_trader = None
             self.active_thread = None
             self._set_session_control_state()
@@ -6453,6 +6489,9 @@ class UnifiedTradingGUI(tk.Tk):
     # --- INJECTION 5: HYBRID EXECUTION LOGIC ---
     def start_cloud_paper(self) -> None:
         """Start STREAM_PAPER on EC2 using the current Paper Test controls."""
+        if getattr(self, "_live_rehearsal_starting", False):
+            messagebox.showinfo("Live Rehearsal", "Stop the live rehearsal before starting Cloud Paper.")
+            return
         if getattr(self, "_local_cache_refresh_active", False):
             messagebox.showwarning(
                 "Scrip Master Refresh",
@@ -6871,6 +6910,7 @@ class UnifiedTradingGUI(tk.Tk):
         if (
             getattr(self, "active_trader", None) is not None
             or getattr(self, "_serial_simulation_active", False)
+            or getattr(self, "_live_rehearsal_starting", False)
         ):
             messagebox.showerror(
                 "Session Already Active",
@@ -7552,36 +7592,51 @@ class UnifiedTradingGUI(tk.Tk):
         
         return "\n".join(lines)
     
+    def _daily_risk_target(self):
+        owner = getattr(self, "active_trader", None)
+        if owner is not None:
+            return getattr(owner, "trader", owner), False
+        return None, getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD"
+
     def _current_daily_risk(self) -> dict:
-        if getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD":
+        trader, cloud = self._daily_risk_target()
+        if trader is not None:
+            risk = trader.position_manager.daily_risk_status
+        elif cloud:
             risk = getattr(self, "_cloud_daily_risk", {})
         else:
-            owner = getattr(self, "active_trader", None)
-            trader = getattr(owner, "trader", owner)
-            risk = trader.position_manager.daily_risk_status if trader is not None else {}
+            return getattr(self, "_last_daily_risk", {})
         if risk.get("initialized") or risk.get("paused"):
             self._last_daily_risk = risk
-        return risk or getattr(self, "_last_daily_risk", {})
+        return risk
 
     def _refresh_daily_risk_display(self) -> None:
         risk = self._current_daily_risk()
+        reason = risk.get("blocker") or risk.get("reason")
         if risk.get("initialized"):
-            warning = "WARNING RETAINED | " if risk['warning'] else ""
-            state = "ENTRIES PAUSED" if risk['paused'] else "Allowance available"
+            warning = "WARNING RETAINED | " if risk["warning"] else ""
+            trusted = risk["valuation_trusted"]
+            state = "ENTRIES PAUSED" if risk["paused"] or not trusted else "Allowance available"
+            remaining = risk["remaining"]
+            remaining_text = "unavailable" if remaining is None else f"{remaining:,.2f}"
             text = (f"{warning}{state} | Start {risk['starting_capital']:,.2f} | "
                     f"Original {risk['original_limit']:,.2f} | Authorized {risk['authorized_limit']:,.2f} | "
-                    f"Assessed P&L {risk['assessed_pnl']:,.2f} | Left {risk['remaining']:,.2f}")
-            if not risk['valuation_trusted']:
-                text += " | Open valuation untrusted"
-            if risk.get('reason'):
-                text += " | " + risk['reason']
+                    f"Assessed P&L {risk['assessed_pnl']:,.2f} | Left {remaining_text}")
+            if not trusted:
+                text += " | Valuation untrusted"
+            if reason:
+                text += " | " + reason
         else:
-            text = "Daily risk: " + risk.get('reason', 'waiting for session')
+            text = "Daily risk: " + (reason or "waiting for session")
         self.daily_risk_label.configure(text=text)
+        live_label = getattr(self, "live_daily_risk_label", None)
+        if live_label is not None:
+            live_label.configure(text=text)
         self.after(500, self._refresh_daily_risk_display)
 
     def _authorize_daily_risk(self) -> None:
         import uuid
+        trader, cloud = self._daily_risk_target()
         risk = self._current_daily_risk()
         if not risk.get('warning'):
             messagebox.showinfo("Daily Allowance", "There is no daily risk warning to review.")
@@ -7602,30 +7657,33 @@ class UnifiedTradingGUI(tk.Tk):
                 f"Increase today's authorized loss allowance by {amount:,.2f}?\n"
                 "The original warning will remain visible.", parent=self):
             return
+        if self._daily_risk_target() != (trader, cloud):
+            messagebox.showinfo("Daily Allowance", "The active session changed. Review its daily risk before authorizing.")
+            return
         payload = {"amount": amount, "request_id": uuid.uuid4().hex,
-                   "trading_date": risk['trading_date']}
-        if getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD":
+                   "trading_date": risk["trading_date"]}
+        if cloud:
             self._send_risk_command("/risk/allowance", payload)
-        elif self.active_trader is not None:
-            trader = getattr(self.active_trader, "trader", self.active_trader)
-            if trader.is_running:
-                trader.request_daily_allowance(amount, payload['request_id'], payload['trading_date'])
-            else:
-                messagebox.showinfo("Daily Allowance", "The engine has stopped; authorization was not submitted.")
+        elif trader is not None and trader.is_running:
+            trader.request_daily_allowance(amount, payload["request_id"], payload["trading_date"])
+            logger.info("Daily allowance queued date=%s request_id=%s amount=%s",
+                        payload["trading_date"], payload["request_id"], amount)
         else:
             messagebox.showinfo("Daily Allowance", "No active engine. Authorization was not submitted.")
 
     def _acknowledge_daily_recovery(self) -> None:
+        trader, cloud = self._daily_risk_target()
         if not messagebox.askyesno("Recovery Review",
                 "Have you reviewed the recovered position?\n"
                 "This does not increase the daily allowance.", parent=self):
             return
-        if getattr(self, "cloud_paper_active", False) or self.system_mode.get() == "CLOUD":
+        if self._daily_risk_target() != (trader, cloud):
+            messagebox.showinfo("Recovery Review", "The active session changed. Review recovery again.")
+            return
+        if cloud:
             self._send_risk_command("/recovery/ack", {})
-        elif self.active_trader is not None:
-            trader = getattr(self.active_trader, "trader", self.active_trader)
-            if trader.is_running:
-                trader.request_recovery_acknowledgement()
+        elif trader is not None and trader.is_running:
+            trader.request_recovery_acknowledgement()
 
     def _send_risk_command(self, route: str, payload: dict) -> None:
         def worker() -> None:
@@ -7652,8 +7710,16 @@ class UnifiedTradingGUI(tk.Tk):
             )
             return
         trader.request_force_reconciliation()
+        broker = trader.broker_account_status(now()).summary()
+        positions = ", ".join(f"{row['symbol']} {row['net_quantity']:+d}" for row in broker["positions"] or ())
+        working = ", ".join(f"{row['order_id']} ({row['status']})" for row in broker["working_orders"] or ())
+        status = "Verified" if broker["verified"] else broker["blocker"]
+        observed = broker["observed_at"]
+        if observed:
+            label = "observed" if broker["current"] else "last verified"
+            status = f"{status} | {label} {observed} | position {positions or 'zero'} | working {working or 'none'}"
         self._update_ft_result_box(
-            "Broker reconciliation requested.\n",
+            f"Broker {status}\nBroker reconciliation requested.\n",
             "live",
         )
 
@@ -7681,13 +7747,17 @@ class UnifiedTradingGUI(tk.Tk):
             )
             return False
 
-        mode_label = "Live" if profile == RunProfile.STREAM_LIVE.value else "Paper"
+        rehearsal = getattr(trader, "is_live_rehearsal", False) is True
+        mode_label = "Live rehearsal" if rehearsal else (
+            "Live" if profile == RunProfile.STREAM_LIVE.value else "Paper")
+        exit_detail = ("This stops monitoring. Existing Angel One orders and positions require "
+                       "management at the broker." if rehearsal else
+                       "The bot will block new entries, flatten any open position using "
+                       "a trusted price, disconnect the feed, flush telemetry, and export "
+                       "the workbook before reporting completion.")
         if confirm and not messagebox.askyesno(
             f"Confirm {mode_label} Exit",
-            f"Exit the {mode_label.lower()} session?\n\n"
-            "The bot will block new entries, flatten any open position using "
-            "a trusted price, disconnect the feed, flush telemetry, and export "
-            "the workbook before reporting completion.",
+            f"Exit the {mode_label.lower()} session?\n\n{exit_detail}",
             icon="warning",
         ):
             logger.info("Session exit cancelled by the user")
@@ -7710,12 +7780,23 @@ class UnifiedTradingGUI(tk.Tk):
         self._set_session_control_state()
         return queued
 
-    def _on_trading_session_finished(self, trader: LiveTrader) -> None:
+    def _on_trading_session_finished(self, trader: Optional[LiveTrader]) -> None:
         """Publish the engine's final result and then release GUI references."""
         if getattr(self, "active_trader", None) is not trader:
             return
+        self._live_rehearsal_starting = False
+        if trader is None:
+            self.active_thread = None
+            self._set_session_control_state()
+            return
 
-        if trader.last_export_path:
+        if getattr(trader, "is_live_rehearsal", False) is True:
+            details = "\n".join(trader.finalization_errors)
+            if not details:
+                details = ("Broker account verified flat and settled."
+                           if trader.wait_until_stopped(timeout=0) else "Startup did not complete.")
+            self._update_ft_result_box(f"Live rehearsal stopped. {details}\n", "live")
+        elif trader.last_export_path:
             self._update_ft_result_box(
                 "Workbook exported:\n"
                 f"  {trader.last_export_path}\n",
@@ -8197,6 +8278,10 @@ class UnifiedTradingGUI(tk.Tk):
         Warns user if forward test is running and confirms intention to close.
         Stops active trader if user confirms closure.
         """
+        trader = getattr(self, "active_trader", None)
+        if getattr(self, "_live_rehearsal_starting", False) and trader is None:
+            messagebox.showinfo("Live Rehearsal", "Wait for rehearsal startup to finish before closing.")
+            return
         # Save preferences before closing
         self.save_user_preferences()
 
@@ -8207,6 +8292,9 @@ class UnifiedTradingGUI(tk.Tk):
             # Show warning with details about running bot
             response = messagebox.askyesno(
                 "Confirm Close",
+                "Stop the live rehearsal and close the GUI? Existing Angel One positions "
+                "and orders require management at the broker."
+                if getattr(trader, "is_live_rehearsal", False) is True else
                 "⚠️ WARNING: Forward test is currently running!\n\n"
                 "Closing the GUI will:\n"
                 "• Stop the trading bot immediately\n"

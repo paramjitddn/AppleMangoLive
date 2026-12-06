@@ -41,7 +41,7 @@ class BrokerReadContractTests(unittest.TestCase):
         fixture.connection.orderBook.return_value = {
             'status': True, 'message': 'SUCCESS', 'errorcode': '', 'data': None}
         fixture.refresh(fixture.at)
-        view = fixture.trader.broker_account_view(fixture.at)
+        view = fixture.trader.broker_account_status(fixture.at).observation
         self.assertEqual(view.positions[0].net_quantity, 65)
         self.assertEqual(view.orders, ())
         self.assertEqual(fixture.trader._completion_blockers(fixture.at), (
@@ -81,7 +81,7 @@ class BrokerTradeBookTests(unittest.TestCase):
     def refresh(self, at=None):
         at = at or self.at
         self.fixture.refresh(at)
-        return self.trader.broker_account_view(at)
+        return self.trader.broker_account_status(at).observation
 
     def test_success_null_trades_are_empty_evidence_when_flat(self):
         empty = {'status': True, 'message': 'SUCCESS', 'errorcode': '', 'data': None}

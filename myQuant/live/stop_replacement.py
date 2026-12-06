@@ -1,14 +1,15 @@
-"""Offline fallback to one replacement after a released stop is cancelled."""
+"""Offline fallback to one replacement after a protective LIMIT settles."""
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 import logging
 
+from myQuant.live.angel_buy_cancellation import CancellationOutcome
 from myQuant.live.angel_limit_placement import PlacementOutcome, PlacementResult
 from myQuant.live.angel_policy import IST
 from myQuant.live.bsl_protection import BSL_EXIT
 from myQuant.live.execution_contract import OrderKind, OrderRequest, Side, aware
-from myQuant.live.execution_journal import BrokerWriteThrottled, JournalError
+from myQuant.live.execution_journal import BrokerWriteThrottled, JournalError, is_protective_amendment_intent
 from myQuant.live.stop_repricing import BrokerSellQuote, executable_sell_bid
 
 logger = logging.getLogger(__name__)
@@ -31,8 +32,8 @@ class ReplaceProgress:
     result: PlacementResult | None = None
 
 
-def advance_stop_replacement(
-    trader, placement, cancellation, *, stop_intent_id, replacement_intent_id, contract, at,
+def advance_protective_replacement(
+    trader, placement, cancellation, *, intent_id, replacement_intent_id, contract, at,
     quote: BrokerSellQuote | None, max_quote_age_seconds: float, modification_unavailable=False,
 ) -> ReplaceProgress:
     """Advance a persisted replacement with a verified quote and broker snapshot.
@@ -44,11 +45,11 @@ def advance_stop_replacement(
     journal = trader.intent_journal
     state = journal.state
     orders = state['orders']
-    action = orders.get(stop_intent_id)
+    action = orders.get(intent_id)
     quantity = old_order_id = new_order_id = None
 
     def progress(status, reason='', result=None):
-        key = (stop_intent_id, status, reason, old_order_id, new_order_id, quantity)
+        key = (intent_id, status, reason, old_order_id, new_order_id, quantity)
         if status is not ReplaceStatus.IDLE and getattr(trader, '_last_stop_replace_state', None) != key:
             trader._last_stop_replace_state = key
             level = logging.WARNING if status in (ReplaceStatus.BLOCKED, ReplaceStatus.THROTTLED) else logging.INFO
@@ -57,7 +58,8 @@ def advance_stop_replacement(
                        replacement_intent_id, status.value, quantity, reason)
         return ReplaceProgress(status, quantity, reason, result)
 
-    if state['run_profile'] != 'STREAM_LIVE' or action is None or action['request']['kind'] != OrderKind.STOP_LIMIT.value:
+    if (state['run_profile'] != 'STREAM_LIVE' or action is None
+            or not is_protective_amendment_intent(state, intent_id, action)):
         return progress(ReplaceStatus.IDLE)
     plan = action.get('replacement')
     if plan is None and (state['flatten'] is None or modification_unavailable is not True):
@@ -76,7 +78,7 @@ def advance_stop_replacement(
     recorded = action['request']['contract']
     identity = (contract.symbol, contract.token, contract.exchange)
     if identity != (recorded['symbol'], recorded['token'], recorded['exchange']):
-        return progress(ReplaceStatus.BLOCKED, 'Contract differs from the journaled stop')
+        return progress(ReplaceStatus.BLOCKED, 'Contract differs from the journaled protective SELL')
     quantity = next((row.net_quantity for row in view.positions
                      if (row.symbol, row.token, row.exchange, row.product)
                      == (*identity, action['request']['product'])), 0)
@@ -98,10 +100,11 @@ def advance_stop_replacement(
         if not attempts or attempts[-1]['phase'] != 'REJECTED':
             return progress(ReplaceStatus.BLOCKED, 'Previous amendment has no confirmed rejection')
 
-    if action['phase'] != 'TERMINAL' and old_order_id in state['cancellations']:
+    old_cancellation = state['cancellations'].get(old_order_id)
+    if action['phase'] != 'TERMINAL' and old_cancellation is not None:
+        if old_cancellation.get('outcome') == CancellationOutcome.REJECTED.value:
+            return progress(ReplaceStatus.BLOCKED, 'Cancellation was rejected and the old SELL still owns the slot')
         return progress(ReplaceStatus.WAIT_CANCEL, 'Waiting for broker cancellation and fills')
-    if view.trade_reconciliation_blocker():
-        return progress(ReplaceStatus.BLOCKED, 'Broker order, trade and position books need reconciliation')
     if action['phase'] == 'TERMINAL':
         if plan is None or plan['settled_at'] is None or journal.blockers() or any(not row.terminal for row in view.orders):
             return progress(ReplaceStatus.BLOCKED, 'Previous protective order is not settled for replacement')
@@ -124,22 +127,23 @@ def advance_stop_replacement(
             if (broker_order is None or broker_order.terminal or broker_order.limit_price is None
                     or broker_order.filled_quantity is None or broker_order.quantity is None
                     or broker_order.quantity - broker_order.filled_quantity != quantity):
-                return progress(ReplaceStatus.BLOCKED, 'Released order does not cover the current broker long')
+                return progress(ReplaceStatus.BLOCKED, 'Protective order does not cover the current broker long')
             if bid >= broker_order.limit_price:
                 return progress(ReplaceStatus.IDLE, 'Current protective LIMIT already reaches the best bid')
             if plan is None:
-                journal.begin_stop_replacement(stop_intent_id, replacement_intent_id, view, at=at)
-            journal.cancel_live_released_stop(
-                cancellation, stop_intent_id, at=at,
+                journal.begin_protective_replacement(intent_id, replacement_intent_id, view, at=at)
+            journal.cancel_live_protective_replacement(
+                cancellation, intent_id, at=at,
                 account_view=trader.broker_account_view, request_refresh=refresh,
             )
             return progress(ReplaceStatus.WAIT_CANCEL, 'Waiting for broker cancellation and fills')
 
+        reason = action['request']['reason'] if action['request']['kind'] == OrderKind.LIMIT.value else BSL_EXIT
         request = OrderRequest(replacement_intent_id, view.account_id, contract, Side.SELL, quantity,
-                               OrderKind.LIMIT, at, bid, reason=BSL_EXIT)
+                               OrderKind.LIMIT, at, bid, reason=reason)
         logger.info('[BSL REPLACE] event=placement_request old_order=%s replacement_intent=%s '
-                    'quote_at=%s age_seconds=%.3f floor=%s quantity=%d limit=%s',
-                    old_order_id, replacement_intent_id, quote.as_of.isoformat(), age, floor, quantity, bid)
+                    'at=%s quote_at=%s age_seconds=%.3f floor=%s quantity=%d limit=%s',
+                    old_order_id, replacement_intent_id, at.isoformat(), quote.as_of.isoformat(), age, floor, quantity, bid)
         result = journal.submit_live_exit(placement, request, at=at, account_view=trader.broker_account_view,
                                           request_refresh=refresh)
         new_order_id = result.order_id
@@ -149,6 +153,11 @@ def advance_stop_replacement(
         return progress(ReplaceStatus.THROTTLED, str(exc))
     except JournalError as exc:
         return progress(ReplaceStatus.BLOCKED, str(exc))
+    if result.outcome is PlacementOutcome.ACKNOWLEDGED:
+        try:
+            refresh()
+        except Exception:
+            logger.warning('[BSL REPLACE] Could not queue the broker account refresh')
     if result.outcome in (PlacementOutcome.REJECTED, PlacementOutcome.NOT_SENT):
         return progress(ReplaceStatus.BLOCKED, result.reason, result)
     return progress(ReplaceStatus.WAIT_REPLACEMENT, 'Replacement still working or unresolved', result)

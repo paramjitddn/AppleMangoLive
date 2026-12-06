@@ -35,6 +35,10 @@ def identifier(value, name):
         raise ValueError(f'{name} must be a nonempty, trimmed string')
 
 
+def direct_tp1_target_intent(entry_id, attempt):
+    return f'{entry_id}:direct-tp1:{attempt}/target'
+
+
 class Side(str, Enum):
     BUY = 'BUY'
     SELL = 'SELL'
@@ -55,6 +59,21 @@ class OrderStatus(str, Enum):
     FILLED = 'FILLED'
     CANCELLED = 'CANCELLED'
     REJECTED = 'REJECTED'
+
+
+@dataclass(frozen=True)
+class InitialProtection:
+    """The entry's durable BSL plan. An absent arming distance means immediate."""
+    distance: Decimal
+    limit_gap: Decimal
+    arming_distance: Decimal | None = None
+
+    def __post_init__(self):
+        for field in ('distance', 'limit_gap'):
+            object.__setattr__(self, field, decimal_value(getattr(self, field), field, positive=True))
+        if self.arming_distance is not None:
+            object.__setattr__(self, 'arming_distance',
+                               decimal_value(self.arming_distance, 'arming distance', positive=True))
 
 
 @dataclass(frozen=True)

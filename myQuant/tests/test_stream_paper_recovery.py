@@ -214,6 +214,7 @@ class StreamPaperRecoveryTests(unittest.TestCase):
         trader.capital = SimpleNamespace(bind_connection=Mock())
         trader._shutdown_complete = threading.Event()
         trader.finalization_errors = []
+        trader.skip_excel_export = True
         trader._run_engine_loop = Mock()
         trader._finalize_session = Mock()
 

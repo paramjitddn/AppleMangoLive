@@ -325,7 +325,6 @@ class EngineUpdateFixture(UpdateFixture):
         fixture = runtime_cases.BrokerAccountReadTests()
         fixture.setUp()
         self.trader = fixture.trader
-        self.trader._broker_revision = -1
         self.trader._engine_thread_id = threading.get_ident()
         self.trader._engine_events = queue.SimpleQueue()
         self.trader._flatten_reason = None
@@ -449,6 +448,8 @@ class EngineBrokerUpdateTests(EngineUpdateFixture, unittest.TestCase):
         self.assertIsNone(self.trader.broker_account_view(self.at))
         self.drain()
         self.assertFalse(self.trader.feed_health_monitor.get_snapshot().reconciliation_trusted)
+        self.assertEqual(self.trader.broker_account_status(self.at).blocker, 'Broker account state is unavailable')
+        self.assertFalse(self.service._pending)  # An idle account uses its normal cadence.
 
 
 class LiveFillFollowupTests(EngineUpdateFixture, unittest.TestCase):
@@ -504,7 +505,10 @@ class LiveFillFollowupTests(EngineUpdateFixture, unittest.TestCase):
         self.message('AB05')
         self.service._read_once()
         self.drain()
-        self.assertEqual(self.trader.broker_account_view(self.at).positions[0].net_quantity, 65)
+        status = self.trader.broker_account_status(self.at)
+        self.assertEqual(status.observation.positions[0].net_quantity, 65)
+        self.assertIsNone(status.execution_view)
+        self.assertFalse(self.trader.feed_health_monitor.get_snapshot().reconciliation_trusted)
         self.assertEqual(self.trader.position_manager.confirmed_executions, ())
         self.assertTrue(self.service._pending)
         first_finished = self.service._last_read
@@ -532,6 +536,9 @@ class LiveFillFollowupTests(EngineUpdateFixture, unittest.TestCase):
                              r'notification_to_confirmation_ms=\d+\.\d+ .*confirmation_to_application_ms=\d+\.\d+')
             self.assertGreaterEqual(next_started[0] - first_finished, 1.04)
             self.assertEqual(self.trader.position_manager.positions['entry-order'].current_quantity, 65)
+            verified = self.trader.broker_account_status(self.at)
+            self.assertIs(verified.execution_view, verified.last_verified)
+            self.assertTrue(self.trader.feed_health_monitor.get_snapshot().reconciliation_trusted)
             self.assertEqual(self.journal.state['orders']['entry-1']['phase'], 'ACKNOWLEDGED')
             self.assertFalse(self.service._pending)
             self.assertEqual(self.read.call_count, 2)
@@ -540,6 +547,64 @@ class LiveFillFollowupTests(EngineUpdateFixture, unittest.TestCase):
             self.service._wake.set()
             worker.join(3)
 
+    def test_failed_account_read_uses_one_paced_retry_until_a_view_verifies(self):
+        self.prepare_entry()
+        self.read.side_effect = TimeoutError('mock account read failed')
+        self.message()
+        self.service._read_once()
+        self.drain()
+        self.assertIsNone(self.trader.broker_account_view(self.at))
+        self.assertEqual(self.trader.broker_account_status(self.at).blocker, 'Broker account state is unavailable')
+        self.assertTrue(self.service._pending)
+
+        published = threading.Event()
+        failed_at = self.service._last_read
+        retry_started = []
+
+        def fail_again(at):
+            retry_started.append(time.monotonic())
+            raise TimeoutError('mock retry failed')
+
+        def publish(event):
+            self.trader._enqueue_broker_update(event)
+            if event.reason in ('BROKER_ACCOUNT_READ_FAILED', 'BROKER_ACCOUNT_CONFIRMED'):
+                published.set()
+
+        self.read.side_effect = fail_again
+        self.service._callback = publish
+        worker = threading.Thread(target=self.service._reader_loop)
+        worker.start()
+        try:
+            self.assertTrue(published.wait(4))
+            self.drain()
+            self.assertGreaterEqual(retry_started[0] - failed_at, 1.04)
+            self.assertEqual(self.read.call_count, 2)
+            self.assertFalse(self.service._pending)
+            self.assertIsNone(self.trader.broker_account_view(self.at))
+            self.assertIn('Journal order outcome unresolved: entry-1', self.trader._completion_blockers(self.at))
+
+            published.clear()
+            self.read.side_effect = lambda at: self.snapshot(at, (self.trade,))
+            self.message('AB05')
+            self.assertTrue(published.wait(4))
+            self.drain()
+            self.assertIsNotNone(self.trader.broker_account_view(self.at))
+            self.assertEqual(self.trader.position_manager.positions['entry-order'].current_quantity, 65)
+            self.assertFalse(self.service._pending)
+
+            published.clear()
+            self.read.side_effect = TimeoutError('a new failure after recovery')
+            self.message('AB05')
+            self.assertTrue(published.wait(4))
+            self.drain()
+            self.assertTrue(self.service._pending)
+            self.assertIsNone(self.trader.broker_account_view(self.at))
+        finally:
+            self.service._stop.set()
+            self.service._wake.set()
+            worker.join(4)
+        self.assertFalse(worker.is_alive())
+
     def test_terminal_order_stays_pending_until_its_fill_is_applied(self):
         self.prepare_entry()
         self.order['status'] = 'cancelled'
@@ -547,7 +612,8 @@ class LiveFillFollowupTests(EngineUpdateFixture, unittest.TestCase):
         self.message()
         self.service._read_once()
         self.drain()
-        self.assertTrue(self.trader.broker_account_view(self.at).orders[0].terminal)
+        self.assertTrue(self.trader.broker_account_status(self.at).observation.orders[0].terminal)
+        self.assertIsNone(self.trader.broker_account_view(self.at))
         self.assertIn('Journal order outcome unresolved: entry-1', self.trader._completion_blockers(self.at))
         self.assertEqual(self.trader.position_manager.confirmed_executions, ())
 
@@ -607,7 +673,8 @@ class LiveFillFollowupTests(EngineUpdateFixture, unittest.TestCase):
         self.service._read_once()
         self.drain()
         self.assertEqual(self.trader.position_manager.confirmed_executions, ())
-        self.assertEqual(self.trader.broker_account_view(self.at).positions[0].net_quantity, 65)
+        self.assertEqual(self.trader.broker_account_status(self.at).observation.positions[0].net_quantity, 65)
+        self.assertIsNone(self.trader.broker_account_view(self.at))
         self.assertIn('Broker executions need operator review', self.trader._completion_blockers(self.at))
         self.assertEqual(self.journal.state['orders']['entry-1']['phase'], 'ACKNOWLEDGED')
 

@@ -55,11 +55,6 @@ class LiveRisk:
         if (not isinstance(view, BrokerAccountView) or view.account_id != state['account_id']
                 or not self._fresh(view.as_of, at, 'max_reconciliation_staleness_sec')):
             raise ValueError('Current broker account observation is required')
-        reason = view.trade_reconciliation_blocker()
-        if reason:
-            raise ValueError(reason)
-        if reason := getattr(self.trader, '_broker_execution_blocker', None):
-            raise ValueError(reason)
 
         identity = (self.contract.symbol, self.contract.token, self.contract.exchange)
         known = {
@@ -150,6 +145,8 @@ class LiveRisk:
         try:
             if state['run_profile'] != 'STREAM_LIVE' or self.journal.fault:
                 raise JournalError(self.journal.fault or 'Live valuation requires the live journal')
+            if view is None:
+                raise ValueError(self.trader.broker_account_status(at).blocker or 'Current broker account observation is required')
             if self.day != day:
                 self.risk.state = None
                 saved = state['daily_risk']
@@ -227,12 +224,16 @@ class LiveRisk:
             lots = min(lots, self.manager.max_lots)
         if self.manager.max_lots_cap_on_loss_enabled and status['assessed_pnl'] < 0:
             lots = min(lots, self.manager.max_lots_on_loss)
-        if not any(fill.side is Side.BUY and fill.executed_at.astimezone(IST).date() == self.day
-                   for fill in self.manager.confirmed_executions):
+        filled_buys = {fill.order_id for fill in self.manager.confirmed_executions
+                       if fill.side is Side.BUY and fill.executed_at.astimezone(IST).date() == self.day}
+        if self.journal.allow_second_entry and len(filled_buys) >= self.config['risk']['max_positions_per_day']:
+            raise JournalError('Session trade count limit reached')
+        if not filled_buys:
             lots = min(lots, self.manager.first_trade_lots)
         return LiveEntryBudget(daily, per_trade, charges, risk_per_lot, int(lots) * lot_size)
 
-    def submit_entry(self, placement, request, *, at, capital, adverse_exit_price, request_refresh):
+    def submit_entry(self, placement, request, *, at, capital, adverse_exit_price, request_refresh,
+                     initial_protection=None):
         """Enforce the live budget inside the journal's pre-send BUY reservation."""
         if request.contract != self.contract:
             raise JournalError('The BUY does not match the contract used for live risk')
@@ -245,5 +246,5 @@ class LiveRisk:
 
         return self.journal.submit_live_entry(
             placement, request, at=at, account_view=self.trader.broker_account_view,
-            request_refresh=request_refresh, check_risk=check_risk,
+            request_refresh=request_refresh, check_risk=check_risk, initial_protection=initial_protection,
         )

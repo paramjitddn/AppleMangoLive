@@ -29,8 +29,11 @@ from myQuant.live.rules_sheet import (
     append_rules_worksheet,
     capture_enabled_rules,
 )
+from myQuant.live.position_points import calculate_position_points
 
 logger = logging.getLogger(__name__)
+EXCEL_LOG_MAX_ROWS = 1_048_576
+EXCEL_CELL_CHARACTER_LIMIT = 32_767
 
 try:
     from openpyxl import Workbook
@@ -105,6 +108,7 @@ class ForwardTestResults:
         self.dialog_text = dialog_text
         self.customfilename = customfilename  # Store custom filename
         self.gui_instance: Optional['UnifiedTradingGUI'] = None  # To hold a reference to the GUI application instance for log retrieval
+        self.session_log_capture = None
         # 🔍 DEBUG: Log what dialog_text we received
         logger.info(f"🔍 ForwardTestResults.__init__ - dialog_text type: {type(dialog_text)}, length: {len(dialog_text) if dialog_text else 0}")
 
@@ -307,6 +311,8 @@ class ForwardTestResults:
                     "config_hash": self.artifact_metadata["config_hash"],
                     "entry_rules_sha256": self.artifact_metadata["entry_rules_sha256"],
                     "avoid_rules_sha256": self.artifact_metadata["avoid_rules_sha256"],
+                    # Promoted only after the complete sheet has been written.
+                    "session_log_source": "unavailable",
                 }
             ]
         )
@@ -375,14 +381,14 @@ class ForwardTestResults:
         logger.info("=" * 80)
         
         try:
-            # Get GUI log data if GUI instance is available
+            # Capture is independent of the deliberately bounded GUI preview.
             gui_log_text = None
-            if hasattr(self, 'gui_instance') and self.gui_instance:
+            if self.session_log_capture is not None:
                 try:
-                    gui_log_text = self.gui_instance._get_gui_log_text()
-                    logger.info(f"📋 Retrieved GUI log text: {len(gui_log_text)} characters")
+                    gui_log_text = self.session_log_capture.read_text()
+                    logger.info(f"📋 Retrieved session log: {len(gui_log_text)} characters")
                 except Exception as e:
-                    logger.warning(f"Could not retrieve GUI log text: {e}")
+                    logger.warning(f"Could not retrieve complete session log: {e}")
             
             if gui_log_text and gui_log_text.strip():
                 # Split log text into lines
@@ -391,32 +397,39 @@ class ForwardTestResults:
                 logger.info(f"📋 Session log sheet: {len(log_lines)} lines of log text")
                 logger.info(f"📝 First line: {log_lines[0] if log_lines else 'EMPTY'}")
                 
-                # Build DataFrame with one column for logs
-                log_df = pd.DataFrame({"Session Log": log_lines})
-                
-                # Append log sheet to the same file using pandas ExcelWriter
+                # Excel cells hold at most 32,767 characters. Store long
+                # records in adjacent cells, in order, instead of truncating.
                 with pd.ExcelWriter(working_filename, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
-                    log_df.to_excel(writer, sheet_name="SessionLog", index=False)
-                    
-                    # Access the worksheet to format font
-                    worksheet = writer.sheets['SessionLog']
                     from openpyxl.styles import Font
-                    
-                    # Use readable font styling - 1.5x size (11pt → 17pt) and bold
                     log_font = Font(name='Courier New', size=17, bold=True)
-                    header_font = Font(name='Courier New', size=17, bold=True)
-                    
-                    # Format header row (row 1)
-                    for cell in worksheet[1]:
-                        cell.font = header_font
-                    
-                    # Format all data rows (row 2 onwards)
-                    for row in worksheet.iter_rows(min_row=2, max_row=worksheet.max_row):
-                        for cell in row:
+                    worksheet = None
+                    for index, line in enumerate(log_lines):
+                        page, page_index = divmod(index, EXCEL_LOG_MAX_ROWS - 1)
+                        if page_index == 0:
+                            name = 'SessionLog' if page == 0 else f'SessionLog {page + 1}'
+                            if name in writer.book:
+                                del writer.book[name]
+                            worksheet = writer.book.create_sheet(name)
+                            worksheet.cell(1, 1, "Session Log").font = log_font
+                            worksheet.column_dimensions['A'].width = 120
+                        row_index = page_index + 2
+                        # XML cannot represent these controls; keep them visible
+                        # as escape sequences instead of dropping the entire sheet.
+                        line = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]',
+                                      lambda match: f"\\x{ord(match.group()):02x}", line)
+                        for offset in range(0, max(len(line), 1), EXCEL_CELL_CHARACTER_LIMIT):
+                            column = offset // EXCEL_CELL_CHARACTER_LIMIT + 1
+                            cell = worksheet.cell(row_index, column, line[offset:offset + EXCEL_CELL_CHARACTER_LIMIT])
+                            cell.data_type = 's'
                             cell.font = log_font
-                    
-                    # Set column width to accommodate log text
-                    worksheet.column_dimensions['A'].width = 120  # Wide enough for log lines
+                            if column > 1:
+                                worksheet.cell(1, column, f"Continuation {column - 1}").font = log_font
+                                worksheet.column_dimensions[get_column_letter(column)].width = 120
+                    metadata_sheet = writer.book["Run Metadata"]
+                    for cell in metadata_sheet[1]:
+                        if cell.value == "session_log_source":
+                            metadata_sheet.cell(2, cell.column, "complete_capture_v1")
+                            break
                 
                 # ----------------------------------------------------------
                 # State-vs-Outcome Scorecard
@@ -429,15 +442,15 @@ class ForwardTestResults:
                     logger.error(f"âš ï¸ Failed to add StateOutcomeScorecard sheet: {scorecard_err}", exc_info=True)
                 
                 logger.info(f"✅ Session log sheet added automatically with {len(log_lines)} log entries")
-                logger.info("✅ GUI Logs tab content saved to 3rd worksheet (SessionLog)")
+                logger.info("✅ Complete captured session log saved to SessionLog")
                 logger.info("✅ Session log font: 17pt (1.5x) bold for better readability")
                 
             else:
-                logger.warning("⚠️ No GUI log text available - session log sheet skipped")
+                logger.warning("⚠️ No complete session log available - session log sheet skipped")
                 
         except Exception as e:
             logger.error(f"⚠️ Failed to add Session Log sheet: {e}", exc_info=True)
-            logger.warning("Main dashboard still saved - Config sheet is supplementary")
+            logger.warning("Main dashboard saved, but the session log is incomplete or missing")
         
         if working_filename != filename:
             os.replace(working_filename, filename)
@@ -1042,7 +1055,7 @@ class ForwardTestResults:
 
     
 
-    def get_summary_metrics(self) -> List[Tuple[str, str]]:
+    def get_summary_metrics(self) -> List[Tuple[str, Any]]:
 
         """
 
@@ -1059,6 +1072,15 @@ class ForwardTestResults:
             trades_df["Net PnL"].sum()
             if not trades_df.empty
             else 0.0
+        )
+        calculated_gross_pnl = (
+            trades_df["Gross PnL"].sum()
+            if not trades_df.empty and "Gross PnL" in trades_df
+            else 0.0 if trades_df.empty else None
+        )
+        gross_points, net_points = calculate_position_points(
+            self.position_manager.completed_trades,
+            getattr(self.position_manager, "positions", None),
         )
 
         if self.config["capital"]["kind"] == "DUMMY":
@@ -1098,7 +1120,10 @@ class ForwardTestResults:
             ("Losing Trades", str(perf.get('losing_trades', 0))),     # Right (I→H)
 
             ("Net P&L", f"{calculated_net_pnl:,.2f}"),                # Left (B→C)
-            ("Gross P&L", f"{perf.get('total_pnl', 0):,.2f}"),        # Right (I→H)
+            ("Gross P&L", f"{calculated_gross_pnl:,.2f}" if calculated_gross_pnl is not None else "N/A"),
+
+            ("Gross Points", round(gross_points, 3) if gross_points is not None else "N/A"),
+            ("Net Points", round(net_points, 3) if net_points is not None else "N/A"),
 
             ("Best Trade", f"{perf.get('max_win', 0):,.2f}"),         # Left (B→C)
             ("Profit Factor", f"{perf.get('profit_factor', 0):.2f}"), # Right (I→H)
@@ -1773,3 +1798,8 @@ class ForwardTestResults:
             # Create empty trades message using table builder
 
             table_builder._create_no_trades_message("DETAILED TRADES LOG")
+
+        # Keep metric labels and trade identifiers readable at the dashboard font size.
+        for column in ("E", "H"):
+            dimension = layout_manager.ws.column_dimensions[column]
+            dimension.width = max(dimension.width or 0, 42)

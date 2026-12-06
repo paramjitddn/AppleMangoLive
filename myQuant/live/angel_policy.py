@@ -10,6 +10,11 @@ from myQuant.utils.trading_scope import is_nifty_symbol
 IST = ZoneInfo('Asia/Kolkata')
 
 
+def validate_stop_limit_gap(trigger: Decimal, limit: Decimal) -> None:
+    maximum_gap = Decimal('10') if trigger <= 50 else trigger * Decimal('0.20')
+    if trigger - limit > maximum_gap:
+        raise ValueError('Stop trigger-to-limit gap exceeds the NFO options range')
+
 def nifty_close(at, expiry):
     """Published normal sessions; exceptional sessions/calendar are a later gate."""
     if at.date() < date(2026, 12, 7):

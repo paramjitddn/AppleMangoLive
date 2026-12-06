@@ -243,7 +243,7 @@ def export_serial_results(
 
     # Table headers
 
-    headers = ['#', 'File Name', 'Net PnL', 'Notes', 'Trades', 'Winning', 'Losing', 'Win Rate %', 'Avg Win', 'Avg Loss', 'Max DD']
+    headers = ['#', 'File Name', 'Net PnL', 'Notes', 'Trades', 'Winning', 'Losing', 'Win Rate %', 'Avg Win', 'Avg Loss', 'Max DD', 'Gross Points', 'Net Points']
 
     for col_idx, header in enumerate(headers, 1):
 
@@ -368,6 +368,23 @@ def export_serial_results(
 
         cell.font = data_font
 
+        for points_name in ('gross_points', 'net_points'):
+
+            col += 1
+
+            points = result.get(points_name)
+
+            if not result.get('success', False) or pd.isna(points):
+                points = 'N/A'
+
+            cell = ws.cell(row=row, column=col, value=points)
+
+            cell.border = thin_border
+
+            cell.font = data_font
+
+            cell.number_format = '#,##0.000'
+
         row += 1
 
     ws[f'B{row}'] = f"{event_time.strftime('%Y-%m-%d %H:%M:%S')}"
@@ -450,6 +467,14 @@ def export_serial_results(
 
         avg_trades_per_file = 0
 
+    points_totals = {}
+    for points_name in ('gross_points', 'net_points'):
+        if successful_files and points_name in successful_results:
+            points = pd.to_numeric(successful_results[points_name], errors='coerce')
+            points_totals[points_name] = float(points.sum()) if points.notna().all() else 'N/A'
+        else:
+            points_totals[points_name] = 'N/A'
+
     overall_metrics = [
 
         ('Total Files Processed', total_files),
@@ -463,6 +488,10 @@ def export_serial_results(
         ('Total Trades (All Files)', total_trades_all),
 
         ('Total PnL (All Files)', f'{total_pnl_all:.2f}'),
+
+        ('Gross Points (Successful Files)', points_totals['gross_points']),
+
+        ('Net Points (Successful Files)', points_totals['net_points']),
 
         ('Average PnL per File', f'{avg_pnl_per_file:.2f}'),
 
@@ -494,6 +523,9 @@ def export_serial_results(
 
         ws[f'C{row}'].font = section_font
 
+        if 'Points' in label:
+            ws[f'C{row}'].number_format = '#,##0.000'
+
         # Bold the PnL values
 
         if 'PnL' in label:
@@ -506,7 +538,7 @@ def export_serial_results(
 
     ws.column_dimensions['A'].width = 3
 
-    ws.column_dimensions['B'].width = 20
+    ws.column_dimensions['B'].width = 32
 
     ws.column_dimensions['C'].width = 15
 
@@ -523,6 +555,10 @@ def export_serial_results(
     ws.column_dimensions['I'].width = 8
 
     ws.column_dimensions['J'].width = 8
+
+    ws.column_dimensions['L'].width = 16
+
+    ws.column_dimensions['M'].width = 16
 
     # Save main results sheet
 

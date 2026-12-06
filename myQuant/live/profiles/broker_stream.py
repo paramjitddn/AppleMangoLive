@@ -10,6 +10,7 @@ class BrokerStreamSource:
         self.contract_snapshot: ContractSnapshot = parse_contract_snapshot(config)
         self._adapter = None
         self._broker_updates = None
+        self.read_only_rehearsal = False
         self.gui_notification_callback: Optional[
             Callable[[str, Dict[str, Any]], None]
         ] = None
@@ -34,6 +35,7 @@ class BrokerStreamSource:
         from myQuant.live.broker_adapter import BrokerAdapter
 
         self._adapter = BrokerAdapter(self._config, runtime_start)
+        self._adapter.read_only_rehearsal = self.read_only_rehearsal
         self._adapter.lot_size = self.contract_snapshot.lot_size
         self._adapter.tick_size = self.contract_snapshot.tick_size
         self._adapter.gui_notification_callback = (

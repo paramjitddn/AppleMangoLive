@@ -193,16 +193,21 @@ class LiveReduceOnlySellTests(LiveSellFixture, unittest.TestCase):
         for net, trades in ((65, self.entry_trades), (130, None)):
             with self.subTest(net=net, trades=trades):
                 self.publish(net=net, orders=(self.entry_order,), trades=trades)
-                with self.assertRaisesRegex(JournalError, 'Broker trade[s ]'):
+                self.assertRegex(self.trader.broker_account_status(self.at).blocker, 'Broker trade[s ]')
+                with self.assertRaisesRegex(JournalError, 'current broker account'):
                     self.sell(65)
         manual = self.sell_row('manual', 'manual-order', self.at)
         self.publish(net=130, orders=(self.entry_order, manual), trades=self.entry_trades)
-        with self.assertRaisesRegex(JournalError, 'Broker reports unresolved orders'):
+        self.assertEqual(self.trader.broker_account_status(self.at).blocker, 'Broker reports an untracked working order')
+        with self.assertRaisesRegex(JournalError, 'current broker account'):
             self.sell(65)
         fills = (*self.entry_trades, self.fill('manual-order', 'manual-fill', 'SELL', 65, self.at))
         self.publish(net=65, orders=(self.entry_order, dict(manual, status='cancelled', filledshares='65')),
                      trades=fills)
-        with self.assertRaisesRegex(JournalError, 'ownership of the long position'):
+        status = self.trader.broker_account_status(self.at)
+        self.assertEqual(status.blocker, 'Broker reports an untracked intraday execution')
+        self.assertEqual(status.summary()['positions'][0]['net_quantity'], 65)
+        with self.assertRaisesRegex(JournalError, 'current broker account'):
             self.sell(65)
         self.sdk.assert_not_called()
 

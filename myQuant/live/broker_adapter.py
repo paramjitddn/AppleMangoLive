@@ -78,6 +78,7 @@ class BrokerAdapter:
             raise ValueError("BrokerAdapter requires aware runtime_start")
             
         self.params = config
+        self.read_only_rehearsal = False
         
         # Use strict config access - fail immediately if sections missing
         from myQuant.utils.config_helper import ConfigAccessor
@@ -449,9 +450,9 @@ class BrokerAdapter:
                 shared_session = os.environ.get(
                     "MYQUANT_SHARED_SESSION_REQUIRED", ""
                 ).strip().lower() in {"1", "true", "yes", "on"}
-                if shared_session:
+                if shared_session or getattr(self, "read_only_rehearsal", False):
                     logger.info(
-                        "Shared SmartAPI session retained; closed only this "
+                        "SmartAPI session retained; closed only this "
                         "consumer's WebSocket"
                     )
                 else:
@@ -483,7 +484,17 @@ class BrokerAdapter:
                 "MYQUANT_SHARED_SESSION_REQUIRED", ""
             ).strip().lower() in {"1", "true", "yes", "on"}
 
-            if shared_session:
+            if self.read_only_rehearsal and not shared_session:
+                session_manager = SmartAPISessionManager(
+                    api_key=live["api_key"], client_code=live["client_code"],
+                    pin=live.get("pin", ""), totp_secret=live.get("totp_secret", ""),
+                )
+                session_manager.get_smartconnect(
+                    allow_login=bool(live.get("pin") and live.get("totp_secret")),
+                    persist_login=False,
+                )
+                session_info = session_manager.session_info
+            elif shared_session:
                 logger.info("🔐 Loading required shared SmartAPI session...")
                 session_manager = SmartAPISessionManager(
                     api_key=live['api_key'],

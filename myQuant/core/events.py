@@ -29,7 +29,7 @@ class ExitPatternEvent:
     exit_time: Optional[datetime] = None
     exit_reason: str = ""
     exit_type: str = ""
-    pnl: float = 0.0
+    pnl: Optional[float] = 0.0
     duration_mins: float = 0.0
     # Backward-compatible fields currently consumed by liveStrategy
     raw_exit_reason: str = ""
@@ -43,6 +43,12 @@ class ExitPatternEvent:
     was_adverse: bool = False
     was_severe: bool = False
     position_id: Optional[str] = None
+    is_final_exit: Optional[bool] = None
+    quantity: Optional[int] = None
+    remaining_quantity: Optional[int] = None
+    gross_pnl: Optional[float] = None
+    broker_order_ids: tuple[str, ...] = ()
+    flatten_requested_reason: Optional[str] = None
 
 
 @dataclass(frozen=True)

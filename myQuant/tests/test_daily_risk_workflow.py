@@ -224,6 +224,7 @@ class DailyRiskWorkflowTests(unittest.TestCase):
         trader = SimpleNamespace(position_manager=pm, is_running=True, request_daily_allowance=Mock())
         gui = SimpleNamespace(active_trader=trader, system_mode=SimpleNamespace(get=lambda: 'LOCAL'),
                               daily_risk_label=Mock(), after=Mock(), _refresh_daily_risk_display=Mock())
+        gui._daily_risk_target = lambda: UnifiedTradingGUI._daily_risk_target(gui)
         gui._current_daily_risk = lambda: UnifiedTradingGUI._current_daily_risk(gui)
         with patch('myQuant.gui.noCamel1.simpledialog.askfloat', return_value=1500), \
              patch('myQuant.gui.noCamel1.messagebox.askyesno', return_value=True):
@@ -243,18 +244,24 @@ class DailyRiskWorkflowTests(unittest.TestCase):
         rows = exporter.get_config_table().to_dict("records")
         self.assertTrue(any('Daily Risk Status' in str(row) and 'starting_capital' in str(row) for row in rows))
 
-    def test_active_paper_tab_builds_risk_controls(self) -> None:
+    def test_paper_and_live_tabs_build_the_same_risk_controls(self) -> None:
         from myQuant.gui.noCamel1 import UnifiedTradingGUI
         gui = SimpleNamespace(tab_paper=object(), _build_symbol_management_frame=Mock(),
             _build_simulation_controls_frame=Mock(), start_cloud_paper=Mock(),
             _on_paper_exit=Mock(), _on_paper_start=Mock(), download_cloud_reports=Mock(),
             _authorize_daily_risk=Mock(), _acknowledge_daily_recovery=Mock(),
             _refresh_daily_risk_display=Mock(), after=Mock())
-        with patch('myQuant.gui.noCamel1.ttk') as ttk:
-            UnifiedTradingGUI._build_paper_tab(gui)
-            labels = [call.kwargs.get('text') for call in ttk.Button.call_args_list]
-            self.assertIn('Authorize Additional Allowance', labels)
-            self.assertIn('Acknowledge Recovery', labels)
+        gui._build_daily_risk_controls = lambda parent: UnifiedTradingGUI._build_daily_risk_controls(gui, parent)
+        gui.tab_live = object()
+        gui._toggle_live_button = Mock()
+        gui._on_live_exit = Mock()
+        with patch('myQuant.gui.noCamel1.ttk') as ttk, patch('myQuant.gui.noCamel1.tk.BooleanVar'):
+            for build_tab in (UnifiedTradingGUI._build_paper_tab, UnifiedTradingGUI._build_live_tab):
+                ttk.reset_mock()
+                build_tab(gui)
+                actions = {call.kwargs.get('text'): call.kwargs.get('command') for call in ttk.Button.call_args_list}
+                self.assertIs(actions['Authorize Additional Allowance'], gui._authorize_daily_risk)
+                self.assertIs(actions['Acknowledge Recovery'], gui._acknowledge_daily_recovery)
         gui.after.assert_called_once_with(500, gui._refresh_daily_risk_display)
 
     def test_cloud_start_override_and_stopped_local_warning_remain_visible(self) -> None:
@@ -262,6 +269,7 @@ class DailyRiskWorkflowTests(unittest.TestCase):
         gui = SimpleNamespace(system_mode=SimpleNamespace(get=lambda: 'LOCAL'),
             cloud_paper_active=True, _cloud_daily_risk={'initialized': True, 'warning': True},
             active_trader=None)
+        gui._daily_risk_target = lambda: UnifiedTradingGUI._daily_risk_target(gui)
         risk = UnifiedTradingGUI._current_daily_risk(gui)
         self.assertTrue(risk['warning'])
         gui.cloud_paper_active = False

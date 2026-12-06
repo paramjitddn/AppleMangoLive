@@ -1,0 +1,3062 @@
+{
+  "overall": {
+    "n": 1968,
+    "gross_points": 285.43666666666667,
+    "winner_points": 2595.221666666667,
+    "loss_points": -2309.785,
+    "point_pf": 1.1235771583358047,
+    "charge_points": 320.4111153846154,
+    "net_points": -34.974448717948746,
+    "mean_points": 0.1450389566395664,
+    "win_rate": 0.625,
+    "large_loss_n": 148,
+    "large_loss_pct": 0.07520325203252033,
+    "standalone_bsl_n": 26,
+    "standalone_bsl_pct": 0.013211382113821139,
+    "positive_months": 3,
+    "min_month_points": 7.506666666666665,
+    "month_points": {
+      "2025-09": 93.8,
+      "2025-10": 7.506666666666665,
+      "2025-11": 184.13
+    },
+    "month_n": {
+      "2025-09": 798,
+      "2025-10": 603,
+      "2025-11": 567
+    },
+    "month_pf": {
+      "2025-09": 1.1075059311641129,
+      "2025-10": 1.0096629550964367,
+      "2025-11": 1.2788053147594354
+    }
+  },
+  "months": {
+    "2025-09": {
+      "n": 798,
+      "gross_points": 93.80000000000001,
+      "winner_points": 966.3100000000001,
+      "loss_points": -872.51,
+      "point_pf": 1.1075059311641129,
+      "charge_points": 127.34735641025642,
+      "net_points": -33.54735641025643,
+      "mean_points": 0.11754385964912283,
+      "win_rate": 0.6102756892230576,
+      "large_loss_n": 53,
+      "large_loss_pct": 0.06641604010025062,
+      "standalone_bsl_n": 7,
+      "standalone_bsl_pct": 0.008771929824561403,
+      "positive_months": 1,
+      "min_month_points": 0.0,
+      "month_points": {
+        "2025-09": 93.8,
+        "2025-10": 0.0,
+        "2025-11": 0.0
+      },
+      "month_n": {
+        "2025-09": 798,
+        "2025-10": 0,
+        "2025-11": 0
+      },
+      "month_pf": {
+        "2025-09": 1.1075059311641129,
+        "2025-10": null,
+        "2025-11": null
+      }
+    },
+    "2025-10": {
+      "n": 603,
+      "gross_points": 7.506666666666678,
+      "winner_points": 784.3566666666667,
+      "loss_points": -776.8499999999999,
+      "point_pf": 1.0096629550964367,
+      "charge_points": 94.27197435897436,
+      "net_points": -86.76530769230766,
+      "mean_points": 0.012448866777225006,
+      "win_rate": 0.6119402985074627,
+      "large_loss_n": 51,
+      "large_loss_pct": 0.0845771144278607,
+      "standalone_bsl_n": 6,
+      "standalone_bsl_pct": 0.009950248756218905,
+      "positive_months": 1,
+      "min_month_points": 0.0,
+      "month_points": {
+        "2025-09": 0.0,
+        "2025-10": 7.506666666666665,
+        "2025-11": 0.0
+      },
+      "month_n": {
+        "2025-09": 0,
+        "2025-10": 603,
+        "2025-11": 0
+      },
+      "month_pf": {
+        "2025-09": null,
+        "2025-10": 1.0096629550964367,
+        "2025-11": null
+      }
+    },
+    "2025-11": {
+      "n": 567,
+      "gross_points": 184.13,
+      "winner_points": 844.5550000000001,
+      "loss_points": -660.425,
+      "point_pf": 1.2788053147594354,
+      "charge_points": 98.7917846153846,
+      "net_points": 85.3382153846154,
+      "mean_points": 0.32474426807760143,
+      "win_rate": 0.6596119929453262,
+      "large_loss_n": 44,
+      "large_loss_pct": 0.07760141093474426,
+      "standalone_bsl_n": 13,
+      "standalone_bsl_pct": 0.02292768959435626,
+      "positive_months": 1,
+      "min_month_points": 0.0,
+      "month_points": {
+        "2025-09": 0.0,
+        "2025-10": 0.0,
+        "2025-11": 184.13
+      },
+      "month_n": {
+        "2025-09": 0,
+        "2025-10": 0,
+        "2025-11": 567
+      },
+      "month_pf": {
+        "2025-09": null,
+        "2025-10": null,
+        "2025-11": 1.2788053147594354
+      }
+    }
+  },
+  "large_loss_exit_paths": {
+    "CTS1-H": 122,
+    "Standalone BSL": 26
+  },
+  "large_loss_points": -1159.35,
+  "standalone_bsl_points": -327.9,
+  "post_tp1": {
+    "n": 1058,
+    "gross_points": 2459.1866666666665,
+    "winner_points": 2459.621666666667,
+    "loss_points": -0.435,
+    "point_pf": 5654.302681992338,
+    "charge_points": 181.5060205128205,
+    "net_points": 2277.6806461538463,
+    "mean_points": 2.3243730308758663,
+    "win_rate": 0.997164461247637,
+    "large_loss_n": 0,
+    "large_loss_pct": 0.0,
+    "standalone_bsl_n": 0,
+    "standalone_bsl_pct": 0.0,
+    "positive_months": 3,
+    "min_month_points": 740.8066666666666,
+    "month_points": {
+      "2025-09": 903.55,
+      "2025-10": 740.8066666666666,
+      "2025-11": 814.83
+    },
+    "month_n": {
+      "2025-09": 402,
+      "2025-10": 317,
+      "2025-11": 339
+    },
+    "month_pf": {
+      "2025-09": 90355.99999999999,
+      "2025-10": null,
+      "2025-11": 1918.2470588235294
+    }
+  },
+  "pre_tp1": {
+    "n": 910,
+    "gross_points": -2173.75,
+    "winner_points": 135.6,
+    "loss_points": -2309.35,
+    "point_pf": 0.05871782103189209,
+    "charge_points": 138.90509487179486,
+    "net_points": -2312.655094871795,
+    "mean_points": -2.3887362637362637,
+    "win_rate": 0.19230769230769232,
+    "large_loss_n": 148,
+    "large_loss_pct": 0.16263736263736264,
+    "standalone_bsl_n": 26,
+    "standalone_bsl_pct": 0.02857142857142857,
+    "positive_months": 0,
+    "min_month_points": -809.75,
+    "month_points": {
+      "2025-09": -809.75,
+      "2025-10": -733.3,
+      "2025-11": -630.7
+    },
+    "month_n": {
+      "2025-09": 396,
+      "2025-10": 286,
+      "2025-11": 228
+    },
+    "month_pf": {
+      "2025-09": 0.07191977077363897,
+      "2025-10": 0.05605972839029414,
+      "2025-11": 0.044393939393939395
+    }
+  },
+  "stable_single_top": [
+    {
+      "metric": "session_high",
+      "column": "d_adverse_points_session_high",
+      "low": 3.0,
+      "high": 15.0,
+      "label": "session_high [3,15)",
+      "n": 375,
+      "gross_points": 195.78166666666667,
+      "winner_points": 525.7416666666667,
+      "loss_points": -329.96000000000004,
+      "point_pf": 1.5933496989534084,
+      "charge_points": 69.51314615384614,
+      "net_points": 126.26852051282053,
+      "mean_points": 0.5220844444444445,
+      "win_rate": 0.6773333333333333,
+      "large_loss_n": 17,
+      "large_loss_pct": 0.04533333333333334,
+      "standalone_bsl_n": 6,
+      "standalone_bsl_pct": 0.016,
+      "positive_months": 3,
+      "min_month_points": 48.385,
+      "month_points": {
+        "2025-09": 87.33,
+        "2025-10": 60.06666666666667,
+        "2025-11": 48.385
+      },
+      "month_n": {
+        "2025-09": 201,
+        "2025-10": 81,
+        "2025-11": 93
+      },
+      "month_pf": {
+        "2025-09": 1.5499023990932563,
+        "2025-10": 1.7950584601808952,
+        "2025-11": 1.5061192468619247
+      }
+    },
+    {
+      "metric": "entry_ema_gap_signed",
+      "column": "d_entry_ema_gap_signed",
+      "low": 0.15,
+      "high": 0.2,
+      "label": "entry_ema_gap_signed [0.15,0.2)",
+      "n": 667,
+      "gross_points": 230.20166666666665,
+      "winner_points": 902.1366666666668,
+      "loss_points": -671.935,
+      "point_pf": 1.342595141891205,
+      "charge_points": 99.63440256410257,
+      "net_points": 130.5672641025641,
+      "mean_points": 0.34512993503248374,
+      "win_rate": 0.6251874062968515,
+      "large_loss_n": 36,
+      "large_loss_pct": 0.053973013493253376,
+      "standalone_bsl_n": 3,
+      "standalone_bsl_pct": 0.004497751124437781,
+      "positive_months": 3,
+      "min_month_points": 48.85166666666667,
+      "month_points": {
+        "2025-09": 82.03999999999999,
+        "2025-10": 48.85166666666667,
+        "2025-11": 99.31
+      },
+      "month_n": {
+        "2025-09": 270,
+        "2025-10": 215,
+        "2025-11": 182
+      },
+      "month_pf": {
+        "2025-09": 1.3169892971678068,
+        "2025-10": 1.195133479794954,
+        "2025-11": 1.6101059745046846
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 41400.0,
+      "high": 50400.0,
+      "label": "entry_time [41400,50400)",
+      "n": 810,
+      "gross_points": 150.245,
+      "winner_points": 973.245,
+      "loss_points": -823.0,
+      "point_pf": 1.182557715674362,
+      "charge_points": 132.9492794871795,
+      "net_points": 17.295720512820473,
+      "mean_points": 0.18548765432098765,
+      "win_rate": 0.608641975308642,
+      "large_loss_n": 45,
+      "large_loss_pct": 0.05555555555555555,
+      "standalone_bsl_n": 5,
+      "standalone_bsl_pct": 0.006172839506172839,
+      "positive_months": 3,
+      "min_month_points": 9.864999999999997,
+      "month_points": {
+        "2025-09": 9.864999999999997,
+        "2025-10": 42.339999999999996,
+        "2025-11": 98.04
+      },
+      "month_n": {
+        "2025-09": 344,
+        "2025-10": 251,
+        "2025-11": 215
+      },
+      "month_pf": {
+        "2025-09": 1.0266585596541007,
+        "2025-10": 1.1602270577105016,
+        "2025-11": 1.519554848966614
+      }
+    },
+    {
+      "metric": "session_high",
+      "column": "d_adverse_points_session_high",
+      "low": 3.0,
+      "high": 20.0,
+      "label": "session_high [3,20)",
+      "n": 537,
+      "gross_points": 168.22166666666666,
+      "winner_points": 710.2816666666666,
+      "loss_points": -542.06,
+      "point_pf": 1.3103377239911942,
+      "charge_points": 99.07897948717948,
+      "net_points": 69.14268717948721,
+      "mean_points": 0.31326194909993793,
+      "win_rate": 0.6480446927374302,
+      "large_loss_n": 30,
+      "large_loss_pct": 0.055865921787709494,
+      "standalone_bsl_n": 9,
+      "standalone_bsl_pct": 0.01675977653631285,
+      "positive_months": 3,
+      "min_month_points": 21.766666666666666,
+      "month_points": {
+        "2025-09": 108.10000000000001,
+        "2025-10": 21.766666666666666,
+        "2025-11": 38.355000000000004
+      },
+      "month_n": {
+        "2025-09": 290,
+        "2025-10": 123,
+        "2025-11": 124
+      },
+      "month_pf": {
+        "2025-09": 1.4486221779548472,
+        "2025-10": 1.130144494270055,
+        "2025-11": 1.2865521105715352
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 43200.0,
+      "high": 50400.0,
+      "label": "entry_time [43200,50400)",
+      "n": 663,
+      "gross_points": 108.205,
+      "winner_points": 801.5550000000001,
+      "loss_points": -693.3500000000001,
+      "point_pf": 1.1560611523761446,
+      "charge_points": 108.50181282051284,
+      "net_points": -0.29681282051284086,
+      "mean_points": 0.1632051282051282,
+      "win_rate": 0.6048265460030166,
+      "large_loss_n": 40,
+      "large_loss_pct": 0.06033182503770739,
+      "standalone_bsl_n": 5,
+      "standalone_bsl_pct": 0.007541478129713424,
+      "positive_months": 3,
+      "min_month_points": 9.48,
+      "month_points": {
+        "2025-09": 9.48,
+        "2025-10": 26.944999999999997,
+        "2025-11": 71.78
+      },
+      "month_n": {
+        "2025-09": 273,
+        "2025-10": 216,
+        "2025-11": 174
+      },
+      "month_pf": {
+        "2025-09": 1.0319299427416637,
+        "2025-10": 1.1126227795193313,
+        "2025-11": 1.456615776081425
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 45000.0,
+      "high": 50400.0,
+      "label": "entry_time [45000,50400)",
+      "n": 494,
+      "gross_points": 110.07,
+      "winner_points": 620.1700000000001,
+      "loss_points": -510.1,
+      "point_pf": 1.2157812193687514,
+      "charge_points": 80.37223846153847,
+      "net_points": 29.69776153846154,
+      "mean_points": 0.2228137651821862,
+      "win_rate": 0.6133603238866396,
+      "large_loss_n": 30,
+      "large_loss_pct": 0.06072874493927125,
+      "standalone_bsl_n": 4,
+      "standalone_bsl_pct": 0.008097165991902834,
+      "positive_months": 3,
+      "min_month_points": 19.244999999999997,
+      "month_points": {
+        "2025-09": 19.244999999999997,
+        "2025-10": 36.375,
+        "2025-11": 54.45
+      },
+      "month_n": {
+        "2025-09": 210,
+        "2025-10": 160,
+        "2025-11": 124
+      },
+      "month_pf": {
+        "2025-09": 1.0843339176161262,
+        "2025-10": 1.2138447971781308,
+        "2025-11": 1.4870304114490163
+      }
+    },
+    {
+      "metric": "session_high",
+      "column": "d_adverse_points_session_high",
+      "low": 3.0,
+      "high": 30.0,
+      "label": "session_high [3,30)",
+      "n": 822,
+      "gross_points": 263.7266666666667,
+      "winner_points": 1106.0116666666668,
+      "loss_points": -842.285,
+      "point_pf": 1.313108587552511,
+      "charge_points": 148.663041025641,
+      "net_points": 115.06362564102565,
+      "mean_points": 0.32083536090835363,
+      "win_rate": 0.6435523114355232,
+      "large_loss_n": 50,
+      "large_loss_pct": 0.06082725060827251,
+      "standalone_bsl_n": 10,
+      "standalone_bsl_pct": 0.012165450121654502,
+      "positive_months": 3,
+      "min_month_points": 29.09166666666667,
+      "month_points": {
+        "2025-09": 106.575,
+        "2025-10": 29.09166666666667,
+        "2025-11": 128.06
+      },
+      "month_n": {
+        "2025-09": 429,
+        "2025-10": 194,
+        "2025-11": 199
+      },
+      "month_pf": {
+        "2025-09": 1.2613990336268428,
+        "2025-10": 1.1127802545713,
+        "2025-11": 1.7250389242745934
+      }
+    },
+    {
+      "metric": "session_high",
+      "column": "d_adverse_points_session_high",
+      "low": 5.0,
+      "high": 30.0,
+      "label": "session_high [5,30)",
+      "n": 739,
+      "gross_points": 227.03166666666667,
+      "winner_points": 979.6566666666668,
+      "loss_points": -752.625,
+      "point_pf": 1.30165310302829,
+      "charge_points": 132.3903076923077,
+      "net_points": 94.64135897435898,
+      "mean_points": 0.30721470455570593,
+      "win_rate": 0.6359945872801083,
+      "large_loss_n": 45,
+      "large_loss_pct": 0.06089309878213803,
+      "standalone_bsl_n": 8,
+      "standalone_bsl_pct": 0.010825439783491205,
+      "positive_months": 3,
+      "min_month_points": 5.82666666666667,
+      "month_points": {
+        "2025-09": 76.345,
+        "2025-10": 5.82666666666667,
+        "2025-11": 144.86
+      },
+      "month_n": {
+        "2025-09": 385,
+        "2025-10": 179,
+        "2025-11": 175
+      },
+      "month_pf": {
+        "2025-09": 1.2027755644090306,
+        "2025-10": 1.023428494839834,
+        "2025-11": 2.1368255836766723
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 39600.0,
+      "high": 50400.0,
+      "label": "entry_time [39600,50400)",
+      "n": 982,
+      "gross_points": 140.27999999999997,
+      "winner_points": 1190.9299999999998,
+      "loss_points": -1050.65,
+      "point_pf": 1.1335173464046064,
+      "charge_points": 160.82796153846152,
+      "net_points": -20.54796153846155,
+      "mean_points": 0.14285132382892055,
+      "win_rate": 0.5957230142566191,
+      "large_loss_n": 61,
+      "large_loss_pct": 0.062118126272912425,
+      "standalone_bsl_n": 5,
+      "standalone_bsl_pct": 0.0050916496945010185,
+      "positive_months": 3,
+      "min_month_points": 1.214999999999996,
+      "month_points": {
+        "2025-09": 1.214999999999996,
+        "2025-10": 33.83,
+        "2025-11": 105.235
+      },
+      "month_n": {
+        "2025-09": 402,
+        "2025-10": 308,
+        "2025-11": 272
+      },
+      "month_pf": {
+        "2025-09": 1.0026662277814353,
+        "2025-10": 1.0973245109321061,
+        "2025-11": 1.4254497675358806
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 41400.0,
+      "high": 52200.0,
+      "label": "entry_time [41400,52200)",
+      "n": 972,
+      "gross_points": 127.99999999999997,
+      "winner_points": 1190.16,
+      "loss_points": -1062.1599999999999,
+      "point_pf": 1.1205091511636667,
+      "charge_points": 159.1973282051282,
+      "net_points": -31.197328205128223,
+      "mean_points": 0.1316872427983539,
+      "win_rate": 0.6100823045267489,
+      "large_loss_n": 63,
+      "large_loss_pct": 0.06481481481481481,
+      "standalone_bsl_n": 10,
+      "standalone_bsl_pct": 0.0102880658436214,
+      "positive_months": 3,
+      "min_month_points": 19.345,
+      "month_points": {
+        "2025-09": 19.345,
+        "2025-10": 27.54,
+        "2025-11": 81.115
+      },
+      "month_n": {
+        "2025-09": 420,
+        "2025-10": 294,
+        "2025-11": 258
+      },
+      "month_pf": {
+        "2025-09": 1.0422832287818846,
+        "2025-10": 1.0852499613062998,
+        "2025-11": 1.2880504261363637
+      }
+    },
+    {
+      "metric": "green_ticks",
+      "column": "d_green_ticks",
+      "low": 7.0,
+      "high": 9.0,
+      "label": "green_ticks [7,9)",
+      "n": 409,
+      "gross_points": 94.84166666666667,
+      "winner_points": 540.7416666666666,
+      "loss_points": -445.9,
+      "point_pf": 1.2126971667787994,
+      "charge_points": 64.87271538461538,
+      "net_points": 29.968951282051293,
+      "mean_points": 0.23188671556642218,
+      "win_rate": 0.6308068459657702,
+      "large_loss_n": 27,
+      "large_loss_pct": 0.06601466992665037,
+      "standalone_bsl_n": 5,
+      "standalone_bsl_pct": 0.012224938875305624,
+      "positive_months": 3,
+      "min_month_points": 27.956666666666667,
+      "month_points": {
+        "2025-09": 34.745000000000005,
+        "2025-10": 27.956666666666667,
+        "2025-11": 32.14
+      },
+      "month_n": {
+        "2025-09": 148,
+        "2025-10": 138,
+        "2025-11": 123
+      },
+      "month_pf": {
+        "2025-09": 1.2320975283901137,
+        "2025-10": 1.1745655114996358,
+        "2025-11": 1.2362366776920248
+      }
+    },
+    {
+      "metric": "entry_atr",
+      "column": "d_entry_atr",
+      "low": 0.25,
+      "high": 0.3,
+      "label": "entry_atr [0.25,0.3)",
+      "n": 302,
+      "gross_points": 64.42666666666666,
+      "winner_points": 399.27666666666664,
+      "loss_points": -334.84999999999997,
+      "point_pf": 1.192404559255388,
+      "charge_points": 50.89095384615385,
+      "net_points": 13.53571282051281,
+      "mean_points": 0.21333333333333332,
+      "win_rate": 0.6324503311258278,
+      "large_loss_n": 20,
+      "large_loss_pct": 0.06622516556291391,
+      "standalone_bsl_n": 5,
+      "standalone_bsl_pct": 0.016556291390728478,
+      "positive_months": 3,
+      "min_month_points": 5.639999999999996,
+      "month_points": {
+        "2025-09": 9.100000000000001,
+        "2025-10": 49.68666666666667,
+        "2025-11": 5.639999999999996
+      },
+      "month_n": {
+        "2025-09": 119,
+        "2025-10": 95,
+        "2025-11": 88
+      },
+      "month_pf": {
+        "2025-09": 1.0668871738331498,
+        "2025-10": 1.6273569023569026,
+        "2025-11": 1.047157190635451
+      }
+    },
+    {
+      "metric": "entry_ema_gap_signed",
+      "column": "d_entry_ema_gap_signed",
+      "low": 0.15,
+      "high": 0.275,
+      "label": "entry_ema_gap_signed [0.15,0.275)",
+      "n": 1186,
+      "gross_points": 201.88166666666666,
+      "winner_points": 1531.4166666666665,
+      "loss_points": -1329.5349999999999,
+      "point_pf": 1.1518438150681756,
+      "charge_points": 185.34479743589742,
+      "net_points": 16.536869230769227,
+      "mean_points": 0.17022062956717257,
+      "win_rate": 0.6163575042158516,
+      "large_loss_n": 79,
+      "large_loss_pct": 0.06661045531197302,
+      "standalone_bsl_n": 11,
+      "standalone_bsl_pct": 0.00927487352445194,
+      "positive_months": 3,
+      "min_month_points": 25.44166666666667,
+      "month_points": {
+        "2025-09": 92.475,
+        "2025-10": 25.44166666666667,
+        "2025-11": 83.965
+      },
+      "month_n": {
+        "2025-09": 465,
+        "2025-10": 386,
+        "2025-11": 335
+      },
+      "month_pf": {
+        "2025-09": 1.203349019262908,
+        "2025-10": 1.0530476786210732,
+        "2025-11": 1.212475485544379
+      }
+    },
+    {
+      "metric": "adverse_energy",
+      "column": "d_adverse_per_minute_last10",
+      "low": -30.0,
+      "high": -20.0,
+      "label": "adverse_energy [-30,-20)",
+      "n": 402,
+      "gross_points": 114.68166666666669,
+      "winner_points": 541.4816666666666,
+      "loss_points": -426.8,
+      "point_pf": 1.268701187129022,
+      "charge_points": 70.03803076923079,
+      "net_points": 44.6436358974359,
+      "mean_points": 0.28527777777777785,
+      "win_rate": 0.6417910447761194,
+      "large_loss_n": 27,
+      "large_loss_pct": 0.06716417910447761,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.004975124378109453,
+      "positive_months": 3,
+      "min_month_points": 15.32666666666667,
+      "month_points": {
+        "2025-09": 17.51,
+        "2025-10": 15.32666666666667,
+        "2025-11": 81.845
+      },
+      "month_n": {
+        "2025-09": 175,
+        "2025-10": 112,
+        "2025-11": 115
+      },
+      "month_pf": {
+        "2025-09": 1.092255005268704,
+        "2025-10": 1.1212073283247663,
+        "2025-11": 1.7403437358661242
+      }
+    },
+    {
+      "metric": "spacing",
+      "column": "d_seconds_since_last_entry",
+      "low": 120.0,
+      "high": 300.0,
+      "label": "spacing [120,300)",
+      "n": 549,
+      "gross_points": 37.089999999999996,
+      "winner_points": 691.39,
+      "loss_points": -654.3,
+      "point_pf": 1.0566865352284884,
+      "charge_points": 82.24451794871794,
+      "net_points": -45.154517948717945,
+      "mean_points": 0.0675591985428051,
+      "win_rate": 0.604735883424408,
+      "large_loss_n": 37,
+      "large_loss_pct": 0.06739526411657559,
+      "standalone_bsl_n": 6,
+      "standalone_bsl_pct": 0.01092896174863388,
+      "positive_months": 3,
+      "min_month_points": 5.549999999999999,
+      "month_points": {
+        "2025-09": 7.864999999999997,
+        "2025-10": 23.675,
+        "2025-11": 5.549999999999999
+      },
+      "month_n": {
+        "2025-09": 233,
+        "2025-10": 170,
+        "2025-11": 146
+      },
+      "month_pf": {
+        "2025-09": 1.031086956521739,
+        "2025-10": 1.1103986943343436,
+        "2025-11": 1.02970297029703
+      }
+    },
+    {
+      "metric": "entry_ema_gap_signed",
+      "column": "d_entry_ema_gap_signed",
+      "low": 0.15,
+      "high": 0.225,
+      "label": "entry_ema_gap_signed [0.15,0.225)",
+      "n": 878,
+      "gross_points": 188.2266666666667,
+      "winner_points": 1159.9116666666666,
+      "loss_points": -971.685,
+      "point_pf": 1.193711610930154,
+      "charge_points": 133.99566153846155,
+      "net_points": 54.2310051282051,
+      "mean_points": 0.21438116932422174,
+      "win_rate": 0.6161731207289294,
+      "large_loss_n": 60,
+      "large_loss_pct": 0.0683371298405467,
+      "standalone_bsl_n": 5,
+      "standalone_bsl_pct": 0.0056947608200455585,
+      "positive_months": 3,
+      "min_month_points": 30.10666666666667,
+      "month_points": {
+        "2025-09": 65.7,
+        "2025-10": 30.10666666666667,
+        "2025-11": 92.42
+      },
+      "month_n": {
+        "2025-09": 347,
+        "2025-10": 280,
+        "2025-11": 251
+      },
+      "month_pf": {
+        "2025-09": 1.1880312526830945,
+        "2025-10": 1.0862408097011367,
+        "2025-11": 1.3383179280680884
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 41400.0,
+      "high": 54900.0,
+      "label": "entry_time [41400,54900)",
+      "n": 1224,
+      "gross_points": 169.38166666666666,
+      "winner_points": 1511.6916666666666,
+      "loss_points": -1342.31,
+      "point_pf": 1.1261866980553423,
+      "charge_points": 197.0637358974359,
+      "net_points": -27.68206923076923,
+      "mean_points": 0.1383837145969499,
+      "win_rate": 0.619281045751634,
+      "large_loss_n": 84,
+      "large_loss_pct": 0.06862745098039216,
+      "standalone_bsl_n": 12,
+      "standalone_bsl_pct": 0.00980392156862745,
+      "positive_months": 3,
+      "min_month_points": 17.291666666666668,
+      "month_points": {
+        "2025-09": 56.12,
+        "2025-10": 17.291666666666668,
+        "2025-11": 95.97
+      },
+      "month_n": {
+        "2025-09": 543,
+        "2025-10": 364,
+        "2025-11": 317
+      },
+      "month_pf": {
+        "2025-09": 1.0978791684107716,
+        "2025-10": 1.0420721816707217,
+        "2025-11": 1.2681100712389999
+      }
+    },
+    {
+      "metric": "entry_ema_gap_signed",
+      "column": "d_entry_ema_gap_signed",
+      "low": 0.15,
+      "high": 0.25,
+      "label": "entry_ema_gap_signed [0.15,0.25)",
+      "n": 1045,
+      "gross_points": 178.46166666666664,
+      "winner_points": 1357.6466666666665,
+      "loss_points": -1179.185,
+      "point_pf": 1.1513432299992508,
+      "charge_points": 161.28778205128205,
+      "net_points": 17.17388461538461,
+      "mean_points": 0.1707767145135566,
+      "win_rate": 0.6133971291866028,
+      "large_loss_n": 72,
+      "large_loss_pct": 0.06889952153110047,
+      "standalone_bsl_n": 9,
+      "standalone_bsl_pct": 0.00861244019138756,
+      "positive_months": 3,
+      "min_month_points": 38.57166666666667,
+      "month_points": {
+        "2025-09": 75.295,
+        "2025-10": 38.57166666666667,
+        "2025-11": 64.595
+      },
+      "month_n": {
+        "2025-09": 417,
+        "2025-10": 330,
+        "2025-11": 298
+      },
+      "month_pf": {
+        "2025-09": 1.1848138239120296,
+        "2025-10": 1.0954153782725213,
+        "2025-11": 1.1757567512414122
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 39600.0,
+      "high": 52200.0,
+      "label": "entry_time [39600,52200)",
+      "n": 1144,
+      "gross_points": 118.03499999999998,
+      "winner_points": 1407.845,
+      "loss_points": -1289.8100000000002,
+      "point_pf": 1.0915134787294252,
+      "charge_points": 187.07601025641026,
+      "net_points": -69.04101025641025,
+      "mean_points": 0.10317744755244754,
+      "win_rate": 0.5987762237762237,
+      "large_loss_n": 79,
+      "large_loss_pct": 0.06905594405594405,
+      "standalone_bsl_n": 10,
+      "standalone_bsl_pct": 0.008741258741258742,
+      "positive_months": 3,
+      "min_month_points": 10.694999999999997,
+      "month_points": {
+        "2025-09": 10.694999999999997,
+        "2025-10": 19.029999999999998,
+        "2025-11": 88.31
+      },
+      "month_n": {
+        "2025-09": 478,
+        "2025-10": 351,
+        "2025-11": 315
+      },
+      "month_pf": {
+        "2025-09": 1.019690330657633,
+        "2025-10": 1.0468257874015747,
+        "2025-11": 1.259544452608376
+      }
+    },
+    {
+      "metric": "entry_time",
+      "column": "d_entry_time_seconds",
+      "low": 37800.0,
+      "high": 52200.0,
+      "label": "entry_time [37800,52200)",
+      "n": 1317,
+      "gross_points": 129.8,
+      "winner_points": 1638.56,
+      "loss_points": -1508.7600000000002,
+      "point_pf": 1.0860309128025663,
+      "charge_points": 215.3470307692308,
+      "net_points": -85.54703076923074,
+      "mean_points": 0.0985573272589218,
+      "win_rate": 0.6006074411541382,
+      "large_loss_n": 91,
+      "large_loss_pct": 0.06909643128321943,
+      "standalone_bsl_n": 12,
+      "standalone_bsl_pct": 0.009111617312072893,
+      "positive_months": 3,
+      "min_month_points": 5.794999999999998,
+      "month_points": {
+        "2025-09": 5.794999999999998,
+        "2025-10": 10.405,
+        "2025-11": 113.60000000000001
+      },
+      "month_n": {
+        "2025-09": 539,
+        "2025-10": 405,
+        "2025-11": 373
+      },
+      "month_pf": {
+        "2025-09": 1.0092807610384202,
+        "2025-10": 1.021482399091566,
+        "2025-11": 1.284
+      }
+    }
+  ],
+  "stable_pair_top": [
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "momentum [10,30)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 158,
+      "gross_points": 164.27166666666665,
+      "winner_points": 256.12166666666667,
+      "loss_points": -91.85000000000001,
+      "point_pf": 2.788477590273997,
+      "charge_points": 28.411561538461534,
+      "net_points": 135.86010512820513,
+      "mean_points": 1.0396940928270042,
+      "win_rate": 0.7531645569620253,
+      "large_loss_n": 3,
+      "large_loss_pct": 0.0189873417721519,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.006329113924050633,
+      "positive_months": 3,
+      "min_month_points": 35.83166666666666,
+      "month_points": {
+        "2025-09": 51.6,
+        "2025-10": 35.83166666666666,
+        "2025-11": 76.84
+      },
+      "month_n": {
+        "2025-09": 81,
+        "2025-10": 37,
+        "2025-11": 40
+      },
+      "month_pf": {
+        "2025-09": 1.8557213930348262,
+        "2025-10": 2.3345127250155184,
+        "2025-11": 17.348936170212767
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "entry_ema_gap_signed [0.15,0.225)",
+      "metric_1": "session_high",
+      "metric_2": "entry_ema_gap_signed",
+      "n": 159,
+      "gross_points": 111.51666666666667,
+      "winner_points": 226.2266666666667,
+      "loss_points": -114.71000000000001,
+      "point_pf": 1.9721616830848807,
+      "charge_points": 28.22291538461538,
+      "net_points": 83.29375128205129,
+      "mean_points": 0.7013626834381551,
+      "win_rate": 0.6855345911949685,
+      "large_loss_n": 4,
+      "large_loss_pct": 0.025157232704402517,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.006289308176100629,
+      "positive_months": 3,
+      "min_month_points": 31.451666666666668,
+      "month_points": {
+        "2025-09": 41.855000000000004,
+        "2025-10": 31.451666666666668,
+        "2025-11": 38.21
+      },
+      "month_n": {
+        "2025-09": 92,
+        "2025-10": 33,
+        "2025-11": 34
+      },
+      "month_pf": {
+        "2025-09": 1.5524683210137276,
+        "2025-10": 2.8075670498084286,
+        "2025-11": 2.7730858468677497
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "momentum [10,30)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 200,
+      "gross_points": 202.93666666666667,
+      "winner_points": 323.28666666666663,
+      "loss_points": -120.35000000000001,
+      "point_pf": 2.6862207450491615,
+      "charge_points": 36.730033333333324,
+      "net_points": 166.20663333333334,
+      "mean_points": 1.0146833333333334,
+      "win_rate": 0.75,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.025,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.005,
+      "positive_months": 3,
+      "min_month_points": 45.50666666666667,
+      "month_points": {
+        "2025-09": 72.865,
+        "2025-10": 45.50666666666667,
+        "2025-11": 84.565
+      },
+      "month_n": {
+        "2025-09": 104,
+        "2025-10": 43,
+        "2025-11": 53
+      },
+      "month_pf": {
+        "2025-09": 1.9741310160427812,
+        "2025-10": 2.588365328679464,
+        "2025-11": 6.003846153846154
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "spacing [120,600)",
+      "metric_1": "session_high",
+      "metric_2": "spacing",
+      "n": 180,
+      "gross_points": 118.33500000000001,
+      "winner_points": 255.295,
+      "loss_points": -136.96,
+      "point_pf": 1.8640113901869158,
+      "charge_points": 31.544397435897444,
+      "net_points": 86.79060256410258,
+      "mean_points": 0.6574166666666668,
+      "win_rate": 0.6777777777777778,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.027777777777777776,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.005555555555555556,
+      "positive_months": 3,
+      "min_month_points": 32.695,
+      "month_points": {
+        "2025-09": 32.695,
+        "2025-10": 38.765,
+        "2025-11": 46.875
+      },
+      "month_n": {
+        "2025-09": 100,
+        "2025-10": 40,
+        "2025-11": 40
+      },
+      "month_pf": {
+        "2025-09": 1.3816833994863416,
+        "2025-10": 2.298659966499162,
+        "2025-11": 3.1853146853146854
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "adverse_energy [-inf,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 171,
+      "gross_points": 112.26166666666666,
+      "winner_points": 243.4116666666667,
+      "loss_points": -131.14999999999998,
+      "point_pf": 1.8559791587241077,
+      "charge_points": 32.99000512820513,
+      "net_points": 79.27166153846154,
+      "mean_points": 0.6565009746588694,
+      "win_rate": 0.6842105263157895,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029239766081871343,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011695906432748537,
+      "positive_months": 3,
+      "min_month_points": 15.576666666666668,
+      "month_points": {
+        "2025-09": 20.72,
+        "2025-10": 15.576666666666668,
+        "2025-11": 75.965
+      },
+      "month_n": {
+        "2025-09": 82,
+        "2025-10": 40,
+        "2025-11": 49
+      },
+      "month_pf": {
+        "2025-09": 1.3013818181818186,
+        "2025-10": 1.2933458882611424,
+        "2025-11": 9.168279569892475
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "adverse_energy [-100,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 169,
+      "gross_points": 110.61166666666665,
+      "winner_points": 241.76166666666663,
+      "loss_points": -131.14999999999998,
+      "point_pf": 1.8433981446181218,
+      "charge_points": 32.46929743589743,
+      "net_points": 78.14236923076923,
+      "mean_points": 0.6545069033530571,
+      "win_rate": 0.6804733727810651,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029585798816568046,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011834319526627219,
+      "positive_months": 3,
+      "min_month_points": 15.576666666666668,
+      "month_points": {
+        "2025-09": 20.72,
+        "2025-10": 15.576666666666668,
+        "2025-11": 74.315
+      },
+      "month_n": {
+        "2025-09": 82,
+        "2025-10": 40,
+        "2025-11": 47
+      },
+      "month_pf": {
+        "2025-09": 1.3013818181818186,
+        "2025-10": 1.2933458882611424,
+        "2025-11": 8.990860215053765
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "recent_high [5,12)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 167,
+      "gross_points": 126.69666666666664,
+      "winner_points": 249.94666666666666,
+      "loss_points": -123.25000000000001,
+      "point_pf": 2.027964841108857,
+      "charge_points": 32.76786923076922,
+      "net_points": 93.92879743589745,
+      "mean_points": 0.7586626746506985,
+      "win_rate": 0.6946107784431138,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029940119760479042,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011976047904191617,
+      "positive_months": 3,
+      "min_month_points": 29.526666666666667,
+      "month_points": {
+        "2025-09": 51.25,
+        "2025-10": 29.526666666666667,
+        "2025-11": 45.92
+      },
+      "month_n": {
+        "2025-09": 81,
+        "2025-10": 40,
+        "2025-11": 46
+      },
+      "month_pf": {
+        "2025-09": 1.8128469468675654,
+        "2025-10": 1.842415596766524,
+        "2025-11": 2.825844930417495
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "recent_high [5,12)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 167,
+      "gross_points": 126.69666666666664,
+      "winner_points": 249.94666666666666,
+      "loss_points": -123.25000000000001,
+      "point_pf": 2.027964841108857,
+      "charge_points": 32.76786923076922,
+      "net_points": 93.92879743589745,
+      "mean_points": 0.7586626746506985,
+      "win_rate": 0.6946107784431138,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029940119760479042,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011976047904191617,
+      "positive_months": 3,
+      "min_month_points": 29.526666666666667,
+      "month_points": {
+        "2025-09": 51.25,
+        "2025-10": 29.526666666666667,
+        "2025-11": 45.92
+      },
+      "month_n": {
+        "2025-09": 81,
+        "2025-10": 40,
+        "2025-11": 46
+      },
+      "month_pf": {
+        "2025-09": 1.8128469468675654,
+        "2025-10": 1.842415596766524,
+        "2025-11": 2.825844930417495
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "adverse_energy [-80,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 163,
+      "gross_points": 92.54666666666668,
+      "winner_points": 223.69666666666663,
+      "loss_points": -131.14999999999998,
+      "point_pf": 1.7056551023001651,
+      "charge_points": 31.371825641025637,
+      "net_points": 61.17484102564102,
+      "mean_points": 0.5677709611451943,
+      "win_rate": 0.6687116564417178,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.03067484662576687,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.012269938650306749,
+      "positive_months": 3,
+      "min_month_points": 10.861666666666668,
+      "month_points": {
+        "2025-09": 20.72,
+        "2025-10": 10.861666666666668,
+        "2025-11": 60.964999999999996
+      },
+      "month_n": {
+        "2025-09": 82,
+        "2025-10": 38,
+        "2025-11": 43
+      },
+      "month_pf": {
+        "2025-09": 1.3013818181818186,
+        "2025-10": 1.2045511613308222,
+        "2025-11": 7.555376344086023
+      }
+    },
+    {
+      "condition_1": "session_high [3,20)",
+      "condition_2": "entry_time [43200,50400)",
+      "metric_1": "session_high",
+      "metric_2": "entry_time",
+      "n": 158,
+      "gross_points": 101.57499999999999,
+      "winner_points": 209.32500000000002,
+      "loss_points": -107.75000000000001,
+      "point_pf": 1.9426914153132249,
+      "charge_points": 28.87526666666667,
+      "net_points": 72.69973333333333,
+      "mean_points": 0.6428797468354429,
+      "win_rate": 0.6518987341772152,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.03164556962025317,
+      "standalone_bsl_n": 0,
+      "standalone_bsl_pct": 0.0,
+      "positive_months": 3,
+      "min_month_points": 26.62,
+      "month_points": {
+        "2025-09": 42.51,
+        "2025-10": 26.62,
+        "2025-11": 32.445
+      },
+      "month_n": {
+        "2025-09": 84,
+        "2025-10": 44,
+        "2025-11": 30
+      },
+      "month_pf": {
+        "2025-09": 1.6555127216653818,
+        "2025-10": 1.8018072289156626,
+        "2025-11": 4.344845360824743
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "adverse_energy [-inf,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 221,
+      "gross_points": 160.86666666666667,
+      "winner_points": 323.6766666666666,
+      "loss_points": -162.81,
+      "point_pf": 1.9880637962451115,
+      "charge_points": 43.54181025641025,
+      "net_points": 117.3248564102564,
+      "mean_points": 0.7279034690799397,
+      "win_rate": 0.7058823529411765,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.027149321266968326,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.00904977375565611,
+      "positive_months": 3,
+      "min_month_points": 33.90166666666667,
+      "month_points": {
+        "2025-09": 43.525,
+        "2025-10": 33.90166666666667,
+        "2025-11": 83.44
+      },
+      "month_n": {
+        "2025-09": 107,
+        "2025-10": 49,
+        "2025-11": 65
+      },
+      "month_pf": {
+        "2025-09": 1.5243344175400557,
+        "2025-10": 1.6141606280193237,
+        "2025-11": 4.391869918699187
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "adverse_energy [-100,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 218,
+      "gross_points": 155.66666666666669,
+      "winner_points": 318.4766666666667,
+      "loss_points": -162.81,
+      "point_pf": 1.9561247261634216,
+      "charge_points": 42.80715384615384,
+      "net_points": 112.8595128205128,
+      "mean_points": 0.7140672782874619,
+      "win_rate": 0.7018348623853211,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.027522935779816515,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.009174311926605505,
+      "positive_months": 3,
+      "min_month_points": 30.351666666666667,
+      "month_points": {
+        "2025-09": 43.525,
+        "2025-10": 30.351666666666667,
+        "2025-11": 81.78999999999999
+      },
+      "month_n": {
+        "2025-09": 107,
+        "2025-10": 48,
+        "2025-11": 63
+      },
+      "month_pf": {
+        "2025-09": 1.5243344175400557,
+        "2025-10": 1.5498490338164252,
+        "2025-11": 4.32479674796748
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "adverse_energy [-80,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 211,
+      "gross_points": 135.80166666666665,
+      "winner_points": 298.6116666666667,
+      "loss_points": -162.81,
+      "point_pf": 1.8341113363225028,
+      "charge_points": 41.471682051282045,
+      "net_points": 94.3299846153846,
+      "mean_points": 0.6436097946287519,
+      "win_rate": 0.6919431279620853,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.02843601895734597,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.009478672985781991,
+      "positive_months": 3,
+      "min_month_points": 23.836666666666666,
+      "month_points": {
+        "2025-09": 43.525,
+        "2025-10": 23.836666666666666,
+        "2025-11": 68.44
+      },
+      "month_n": {
+        "2025-09": 107,
+        "2025-10": 45,
+        "2025-11": 59
+      },
+      "month_pf": {
+        "2025-09": 1.5243344175400557,
+        "2025-10": 1.4318236714975843,
+        "2025-11": 3.7821138211382115
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "momentum [0,30)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 210,
+      "gross_points": 158.17166666666662,
+      "winner_points": 301.9216666666666,
+      "loss_points": -143.75000000000003,
+      "point_pf": 2.1003246376811586,
+      "charge_points": 38.24066410256409,
+      "net_points": 119.93100256410257,
+      "mean_points": 0.7531984126984125,
+      "win_rate": 0.7,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.02857142857142857,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.009523809523809525,
+      "positive_months": 3,
+      "min_month_points": 40.306666666666665,
+      "month_points": {
+        "2025-09": 53.135,
+        "2025-10": 40.306666666666665,
+        "2025-11": 64.73
+      },
+      "month_n": {
+        "2025-09": 114,
+        "2025-10": 44,
+        "2025-11": 52
+      },
+      "month_pf": {
+        "2025-09": 1.6200116686114352,
+        "2025-10": 2.1683091787439603,
+        "2025-11": 3.748619957537154
+      }
+    },
+    {
+      "condition_1": "session_high [3,20)",
+      "condition_2": "entry_time [41400,50400)",
+      "metric_1": "session_high",
+      "metric_2": "entry_time",
+      "n": 194,
+      "gross_points": 102.715,
+      "winner_points": 244.565,
+      "loss_points": -141.85000000000002,
+      "point_pf": 1.7241099753260483,
+      "charge_points": 35.46877692307693,
+      "net_points": 67.24622307692307,
+      "mean_points": 0.529458762886598,
+      "win_rate": 0.6443298969072165,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.030927835051546393,
+      "standalone_bsl_n": 0,
+      "standalone_bsl_pct": 0.0,
+      "positive_months": 3,
+      "min_month_points": 28.044999999999998,
+      "month_points": {
+        "2025-09": 39.935,
+        "2025-10": 28.044999999999998,
+        "2025-11": 34.735
+      },
+      "month_n": {
+        "2025-09": 110,
+        "2025-10": 49,
+        "2025-11": 35
+      },
+      "month_pf": {
+        "2025-09": 1.4390874106652007,
+        "2025-10": 1.7747237569060776,
+        "2025-11": 3.362925170068027
+      }
+    },
+    {
+      "condition_1": "entry_ema_gap_signed [0.15,0.2)",
+      "condition_2": "entry_time [45000,50400)",
+      "metric_1": "entry_ema_gap_signed",
+      "metric_2": "entry_time",
+      "n": 181,
+      "gross_points": 85.82999999999998,
+      "winner_points": 235.38000000000002,
+      "loss_points": -149.55,
+      "point_pf": 1.5739217652958877,
+      "charge_points": 27.587697435897436,
+      "net_points": 58.242302564102566,
+      "mean_points": 0.47419889502762425,
+      "win_rate": 0.6353591160220995,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.03314917127071823,
+      "standalone_bsl_n": 0,
+      "standalone_bsl_pct": 0.0,
+      "positive_months": 3,
+      "min_month_points": 19.134999999999998,
+      "month_points": {
+        "2025-09": 43.315000000000005,
+        "2025-10": 23.38,
+        "2025-11": 19.134999999999998
+      },
+      "month_n": {
+        "2025-09": 73,
+        "2025-10": 64,
+        "2025-11": 44
+      },
+      "month_pf": {
+        "2025-09": 1.903336809176225,
+        "2025-10": 1.3653124999999995,
+        "2025-11": 1.5089095744680852
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "entry_ema_gap_signed [0.15,0.275)",
+      "metric_1": "session_high",
+      "metric_2": "entry_ema_gap_signed",
+      "n": 178,
+      "gross_points": 105.63166666666667,
+      "winner_points": 246.83166666666665,
+      "loss_points": -141.2,
+      "point_pf": 1.7480996222851748,
+      "charge_points": 31.524807692307682,
+      "net_points": 74.10685897435897,
+      "mean_points": 0.5934363295880151,
+      "win_rate": 0.6741573033707865,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.033707865168539325,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011235955056179775,
+      "positive_months": 3,
+      "min_month_points": 21.815,
+      "month_points": {
+        "2025-09": 21.815,
+        "2025-10": 33.391666666666666,
+        "2025-11": 50.425000000000004
+      },
+      "month_n": {
+        "2025-09": 98,
+        "2025-10": 40,
+        "2025-11": 40
+      },
+      "month_pf": {
+        "2025-09": 1.2409166206515738,
+        "2025-10": 2.080636461704423,
+        "2025-11": 3.553164556962025
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "recent_high [5,13)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 175,
+      "gross_points": 125.37166666666666,
+      "winner_points": 259.97166666666664,
+      "loss_points": -134.6,
+      "point_pf": 1.931438831104507,
+      "charge_points": 34.35648461538461,
+      "net_points": 91.01518205128207,
+      "mean_points": 0.7164095238095237,
+      "win_rate": 0.6914285714285714,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.03428571428571429,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011428571428571429,
+      "positive_months": 3,
+      "min_month_points": 32.80166666666667,
+      "month_points": {
+        "2025-09": 51.85,
+        "2025-10": 32.80166666666667,
+        "2025-11": 40.72
+      },
+      "month_n": {
+        "2025-09": 84,
+        "2025-10": 44,
+        "2025-11": 47
+      },
+      "month_pf": {
+        "2025-09": 1.773303504847129,
+        "2025-10": 1.8817652329749106,
+        "2025-11": 2.3416803953871494
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "recent_high [5,13)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 175,
+      "gross_points": 125.37166666666666,
+      "winner_points": 259.97166666666664,
+      "loss_points": -134.6,
+      "point_pf": 1.931438831104507,
+      "charge_points": 34.35648461538461,
+      "net_points": 91.01518205128207,
+      "mean_points": 0.7164095238095237,
+      "win_rate": 0.6914285714285714,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.03428571428571429,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011428571428571429,
+      "positive_months": 3,
+      "min_month_points": 32.80166666666667,
+      "month_points": {
+        "2025-09": 51.85,
+        "2025-10": 32.80166666666667,
+        "2025-11": 40.72
+      },
+      "month_n": {
+        "2025-09": 84,
+        "2025-10": 44,
+        "2025-11": 47
+      },
+      "month_pf": {
+        "2025-09": 1.773303504847129,
+        "2025-10": 1.8817652329749106,
+        "2025-11": 2.3416803953871494
+      }
+    },
+    {
+      "condition_1": "session_high [3,20)",
+      "condition_2": "ema_gap_slope [0.1,inf)",
+      "metric_1": "session_high",
+      "metric_2": "ema_gap_slope",
+      "n": 168,
+      "gross_points": 118.01166666666666,
+      "winner_points": 258.5616666666666,
+      "loss_points": -140.54999999999998,
+      "point_pf": 1.8396418830783823,
+      "charge_points": 35.54149743589743,
+      "net_points": 82.47016923076924,
+      "mean_points": 0.7024503968253968,
+      "win_rate": 0.7380952380952381,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.03571428571428571,
+      "standalone_bsl_n": 3,
+      "standalone_bsl_pct": 0.017857142857142856,
+      "positive_months": 3,
+      "min_month_points": 29.19666666666667,
+      "month_points": {
+        "2025-09": 47.88,
+        "2025-10": 29.19666666666667,
+        "2025-11": 40.935
+      },
+      "month_n": {
+        "2025-09": 66,
+        "2025-10": 45,
+        "2025-11": 57
+      },
+      "month_pf": {
+        "2025-09": 2.0569536423841064,
+        "2025-10": 1.594636795655126,
+        "2025-11": 1.8869989165763812
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "entry_ema_gap_signed [0.15,0.25)",
+      "metric_1": "session_high",
+      "metric_2": "entry_ema_gap_signed",
+      "n": 157,
+      "gross_points": 79.78666666666666,
+      "winner_points": 209.08666666666664,
+      "loss_points": -129.3,
+      "point_pf": 1.6170662541892238,
+      "charge_points": 27.452305128205126,
+      "net_points": 52.33436153846155,
+      "mean_points": 0.5081953290870488,
+      "win_rate": 0.6624203821656051,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.03821656050955414,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.012738853503184714,
+      "positive_months": 3,
+      "min_month_points": 19.09166666666667,
+      "month_points": {
+        "2025-09": 19.740000000000002,
+        "2025-10": 19.09166666666667,
+        "2025-11": 40.955
+      },
+      "month_n": {
+        "2025-09": 90,
+        "2025-10": 33,
+        "2025-11": 34
+      },
+      "month_pf": {
+        "2025-09": 1.23584229390681,
+        "2025-10": 1.705791743684535,
+        "2025-11": 3.2078167115902962
+      }
+    },
+    {
+      "condition_1": "session_high [3,30)",
+      "condition_2": "recent_high [6,8)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 153,
+      "gross_points": 58.075,
+      "winner_points": 212.72499999999997,
+      "loss_points": -154.65,
+      "point_pf": 1.3755253798900742,
+      "charge_points": 28.445066666666662,
+      "net_points": 29.629933333333337,
+      "mean_points": 0.37957516339869285,
+      "win_rate": 0.6209150326797386,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.0392156862745098,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.013071895424836602,
+      "positive_months": 3,
+      "min_month_points": 10.84,
+      "month_points": {
+        "2025-09": 12.055,
+        "2025-10": 35.18,
+        "2025-11": 10.84
+      },
+      "month_n": {
+        "2025-09": 84,
+        "2025-10": 32,
+        "2025-11": 37
+      },
+      "month_pf": {
+        "2025-09": 1.13110386079391,
+        "2025-10": 2.5066381156316915,
+        "2025-11": 1.2754764930114357
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "momentum [10,inf)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 195,
+      "gross_points": 173.74166666666667,
+      "winner_points": 309.8416666666667,
+      "loss_points": -136.1,
+      "point_pf": 2.276573597844722,
+      "charge_points": 34.795076923076905,
+      "net_points": 138.94658974358975,
+      "mean_points": 0.890982905982906,
+      "win_rate": 0.7333333333333333,
+      "large_loss_n": 7,
+      "large_loss_pct": 0.035897435897435895,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.010256410256410256,
+      "positive_months": 3,
+      "min_month_points": 34.67666666666666,
+      "month_points": {
+        "2025-09": 59.775,
+        "2025-10": 34.67666666666666,
+        "2025-11": 79.28999999999999
+      },
+      "month_n": {
+        "2025-09": 101,
+        "2025-10": 48,
+        "2025-11": 46
+      },
+      "month_pf": {
+        "2025-09": 1.771788250484184,
+        "2025-10": 1.7433369060378703,
+        "2025-11": 7.607499999999999
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "entry_ema_gap_signed [0.15,0.25)",
+      "metric_1": "session_high",
+      "metric_2": "entry_ema_gap_signed",
+      "n": 191,
+      "gross_points": 107.93166666666666,
+      "winner_points": 263.14166666666665,
+      "loss_points": -155.21000000000004,
+      "point_pf": 1.6953911904301693,
+      "charge_points": 34.1957923076923,
+      "net_points": 73.73587435897437,
+      "mean_points": 0.565087260034904,
+      "win_rate": 0.675392670157068,
+      "large_loss_n": 7,
+      "large_loss_pct": 0.03664921465968586,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.010471204188481676,
+      "positive_months": 3,
+      "min_month_points": 22.56666666666667,
+      "month_points": {
+        "2025-09": 42.03,
+        "2025-10": 22.56666666666667,
+        "2025-11": 43.335
+      },
+      "month_n": {
+        "2025-09": 111,
+        "2025-10": 38,
+        "2025-11": 42
+      },
+      "month_pf": {
+        "2025-09": 1.460048161120841,
+        "2025-10": 1.7398907103825136,
+        "2025-11": 2.2994002998500753
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "momentum [10,40)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 186,
+      "gross_points": 167.94166666666666,
+      "winner_points": 296.44166666666666,
+      "loss_points": -128.5,
+      "point_pf": 2.3069390402075225,
+      "charge_points": 33.650692307692296,
+      "net_points": 134.29097435897438,
+      "mean_points": 0.9029121863799283,
+      "win_rate": 0.7365591397849462,
+      "large_loss_n": 7,
+      "large_loss_pct": 0.03763440860215054,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.010752688172043012,
+      "positive_months": 3,
+      "min_month_points": 27.301666666666666,
+      "month_points": {
+        "2025-09": 62.5,
+        "2025-10": 27.301666666666666,
+        "2025-11": 78.14
+      },
+      "month_n": {
+        "2025-09": 95,
+        "2025-10": 46,
+        "2025-11": 45
+      },
+      "month_pf": {
+        "2025-09": 1.8947745168217613,
+        "2025-10": 1.5852447302608073,
+        "2025-11": 7.511666666666666
+      }
+    },
+    {
+      "condition_1": "entry_ema_gap_signed [0.15,0.2)",
+      "condition_2": "session_high [3,20)",
+      "metric_1": "entry_ema_gap_signed",
+      "metric_2": "session_high",
+      "n": 168,
+      "gross_points": 71.22666666666666,
+      "winner_points": 220.63666666666668,
+      "loss_points": -149.41000000000003,
+      "point_pf": 1.4767195413069183,
+      "charge_points": 28.910179487179484,
+      "net_points": 42.31648717948718,
+      "mean_points": 0.42396825396825394,
+      "win_rate": 0.6309523809523809,
+      "large_loss_n": 7,
+      "large_loss_pct": 0.041666666666666664,
+      "standalone_bsl_n": 0,
+      "standalone_bsl_pct": 0.0,
+      "positive_months": 3,
+      "min_month_points": 11.146666666666667,
+      "month_points": {
+        "2025-09": 37.445,
+        "2025-10": 11.146666666666667,
+        "2025-11": 22.634999999999998
+      },
+      "month_n": {
+        "2025-09": 101,
+        "2025-10": 36,
+        "2025-11": 31
+      },
+      "month_pf": {
+        "2025-09": 1.4252214399273226,
+        "2025-10": 1.2496453900709221,
+        "2025-11": 2.355389221556886
+      }
+    },
+    {
+      "condition_1": "session_high [3,20)",
+      "condition_2": "momentum_quality [70,101)",
+      "metric_1": "session_high",
+      "metric_2": "momentum_quality",
+      "n": 157,
+      "gross_points": 126.67499999999998,
+      "winner_points": 238.085,
+      "loss_points": -111.41,
+      "point_pf": 2.137016425814559,
+      "charge_points": 26.454238461538456,
+      "net_points": 100.22076153846155,
+      "mean_points": 0.8068471337579617,
+      "win_rate": 0.732484076433121,
+      "large_loss_n": 7,
+      "large_loss_pct": 0.044585987261146494,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.006369426751592357,
+      "positive_months": 3,
+      "min_month_points": 18.18,
+      "month_points": {
+        "2025-09": 55.08,
+        "2025-10": 18.18,
+        "2025-11": 53.415
+      },
+      "month_n": {
+        "2025-09": 79,
+        "2025-10": 40,
+        "2025-11": 38
+      },
+      "month_pf": {
+        "2025-09": 2.0672350319705486,
+        "2025-10": 1.4048997772828506,
+        "2025-11": 4.584899328859061
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "green_ticks [6,8)",
+      "metric_1": "session_high",
+      "metric_2": "green_ticks",
+      "n": 246,
+      "gross_points": 170.89166666666665,
+      "winner_points": 346.89166666666665,
+      "loss_points": -176.0,
+      "point_pf": 1.9709753787878788,
+      "charge_points": 45.81488717948717,
+      "net_points": 125.0767794871795,
+      "mean_points": 0.6946815718157181,
+      "win_rate": 0.6869918699186992,
+      "large_loss_n": 8,
+      "large_loss_pct": 0.032520325203252036,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.008130081300813009,
+      "positive_months": 3,
+      "min_month_points": 41.961666666666666,
+      "month_points": {
+        "2025-09": 62.5,
+        "2025-10": 41.961666666666666,
+        "2025-11": 66.42999999999999
+      },
+      "month_n": {
+        "2025-09": 132,
+        "2025-10": 56,
+        "2025-11": 58
+      },
+      "month_pf": {
+        "2025-09": 1.6510416666666674,
+        "2025-10": 1.869671848013817,
+        "2025-11": 3.092283464566929
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "entry_ema_gap_signed [0.15,0.275)",
+      "metric_1": "session_high",
+      "metric_2": "entry_ema_gap_signed",
+      "n": 219,
+      "gross_points": 115.05166666666666,
+      "winner_points": 305.51166666666666,
+      "loss_points": -190.45999999999998,
+      "point_pf": 1.6040725961706745,
+      "charge_points": 39.70470512820512,
+      "net_points": 75.34696153846156,
+      "mean_points": 0.5253500761035007,
+      "win_rate": 0.6712328767123288,
+      "large_loss_n": 8,
+      "large_loss_pct": 0.0365296803652968,
+      "standalone_bsl_n": 3,
+      "standalone_bsl_pct": 0.0136986301369863,
+      "positive_months": 3,
+      "min_month_points": 34.69166666666666,
+      "month_points": {
+        "2025-09": 41.255,
+        "2025-10": 34.69166666666666,
+        "2025-11": 39.105
+      },
+      "month_n": {
+        "2025-09": 121,
+        "2025-10": 48,
+        "2025-11": 50
+      },
+      "month_pf": {
+        "2025-09": 1.4042230060748582,
+        "2025-10": 1.8640514736405145,
+        "2025-11": 1.8104663212435237
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "entry_atr [0.2,inf)",
+      "metric_1": "session_high",
+      "metric_2": "entry_atr",
+      "n": 210,
+      "gross_points": 129.41666666666666,
+      "winner_points": 304.66666666666663,
+      "loss_points": -175.25,
+      "point_pf": 1.7384688540180693,
+      "charge_points": 40.54874358974358,
+      "net_points": 88.86792307692309,
+      "mean_points": 0.6162698412698412,
+      "win_rate": 0.6904761904761905,
+      "large_loss_n": 8,
+      "large_loss_pct": 0.0380952380952381,
+      "standalone_bsl_n": 4,
+      "standalone_bsl_pct": 0.01904761904761905,
+      "positive_months": 3,
+      "min_month_points": 23.376666666666665,
+      "month_points": {
+        "2025-09": 47.21,
+        "2025-10": 23.376666666666665,
+        "2025-11": 58.83
+      },
+      "month_n": {
+        "2025-09": 102,
+        "2025-10": 49,
+        "2025-11": 59
+      },
+      "month_pf": {
+        "2025-09": 1.6014012738853507,
+        "2025-10": 1.4020063055316707,
+        "2025-11": 2.524093264248705
+      }
+    }
+  ],
+  "strict_pair_top": [
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "momentum [10,30)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 158,
+      "gross_points": 164.27166666666665,
+      "winner_points": 256.12166666666667,
+      "loss_points": -91.85000000000001,
+      "point_pf": 2.788477590273997,
+      "charge_points": 28.411561538461534,
+      "net_points": 135.86010512820513,
+      "mean_points": 1.0396940928270042,
+      "win_rate": 0.7531645569620253,
+      "large_loss_n": 3,
+      "large_loss_pct": 0.0189873417721519,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.006329113924050633,
+      "positive_months": 3,
+      "min_month_points": 35.83166666666666,
+      "month_points": {
+        "2025-09": 51.6,
+        "2025-10": 35.83166666666666,
+        "2025-11": 76.84
+      },
+      "month_n": {
+        "2025-09": 81,
+        "2025-10": 37,
+        "2025-11": 40
+      },
+      "month_pf": {
+        "2025-09": 1.8557213930348262,
+        "2025-10": 2.3345127250155184,
+        "2025-11": 17.348936170212767
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "entry_ema_gap_signed [0.15,0.225)",
+      "metric_1": "session_high",
+      "metric_2": "entry_ema_gap_signed",
+      "n": 159,
+      "gross_points": 111.51666666666667,
+      "winner_points": 226.2266666666667,
+      "loss_points": -114.71000000000001,
+      "point_pf": 1.9721616830848807,
+      "charge_points": 28.22291538461538,
+      "net_points": 83.29375128205129,
+      "mean_points": 0.7013626834381551,
+      "win_rate": 0.6855345911949685,
+      "large_loss_n": 4,
+      "large_loss_pct": 0.025157232704402517,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.006289308176100629,
+      "positive_months": 3,
+      "min_month_points": 31.451666666666668,
+      "month_points": {
+        "2025-09": 41.855000000000004,
+        "2025-10": 31.451666666666668,
+        "2025-11": 38.21
+      },
+      "month_n": {
+        "2025-09": 92,
+        "2025-10": 33,
+        "2025-11": 34
+      },
+      "month_pf": {
+        "2025-09": 1.5524683210137276,
+        "2025-10": 2.8075670498084286,
+        "2025-11": 2.7730858468677497
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "momentum [10,30)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 200,
+      "gross_points": 202.93666666666667,
+      "winner_points": 323.28666666666663,
+      "loss_points": -120.35000000000001,
+      "point_pf": 2.6862207450491615,
+      "charge_points": 36.730033333333324,
+      "net_points": 166.20663333333334,
+      "mean_points": 1.0146833333333334,
+      "win_rate": 0.75,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.025,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.005,
+      "positive_months": 3,
+      "min_month_points": 45.50666666666667,
+      "month_points": {
+        "2025-09": 72.865,
+        "2025-10": 45.50666666666667,
+        "2025-11": 84.565
+      },
+      "month_n": {
+        "2025-09": 104,
+        "2025-10": 43,
+        "2025-11": 53
+      },
+      "month_pf": {
+        "2025-09": 1.9741310160427812,
+        "2025-10": 2.588365328679464,
+        "2025-11": 6.003846153846154
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "recent_high [5,12)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 167,
+      "gross_points": 126.69666666666664,
+      "winner_points": 249.94666666666666,
+      "loss_points": -123.25000000000001,
+      "point_pf": 2.027964841108857,
+      "charge_points": 32.76786923076922,
+      "net_points": 93.92879743589745,
+      "mean_points": 0.7586626746506985,
+      "win_rate": 0.6946107784431138,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029940119760479042,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011976047904191617,
+      "positive_months": 3,
+      "min_month_points": 29.526666666666667,
+      "month_points": {
+        "2025-09": 51.25,
+        "2025-10": 29.526666666666667,
+        "2025-11": 45.92
+      },
+      "month_n": {
+        "2025-09": 81,
+        "2025-10": 40,
+        "2025-11": 46
+      },
+      "month_pf": {
+        "2025-09": 1.8128469468675654,
+        "2025-10": 1.842415596766524,
+        "2025-11": 2.825844930417495
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "recent_high [5,12)",
+      "metric_1": "session_high",
+      "metric_2": "recent_high",
+      "n": 167,
+      "gross_points": 126.69666666666664,
+      "winner_points": 249.94666666666666,
+      "loss_points": -123.25000000000001,
+      "point_pf": 2.027964841108857,
+      "charge_points": 32.76786923076922,
+      "net_points": 93.92879743589745,
+      "mean_points": 0.7586626746506985,
+      "win_rate": 0.6946107784431138,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029940119760479042,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011976047904191617,
+      "positive_months": 3,
+      "min_month_points": 29.526666666666667,
+      "month_points": {
+        "2025-09": 51.25,
+        "2025-10": 29.526666666666667,
+        "2025-11": 45.92
+      },
+      "month_n": {
+        "2025-09": 81,
+        "2025-10": 40,
+        "2025-11": 46
+      },
+      "month_pf": {
+        "2025-09": 1.8128469468675654,
+        "2025-10": 1.842415596766524,
+        "2025-11": 2.825844930417495
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "spacing [120,600)",
+      "metric_1": "session_high",
+      "metric_2": "spacing",
+      "n": 180,
+      "gross_points": 118.33500000000001,
+      "winner_points": 255.295,
+      "loss_points": -136.96,
+      "point_pf": 1.8640113901869158,
+      "charge_points": 31.544397435897444,
+      "net_points": 86.79060256410258,
+      "mean_points": 0.6574166666666668,
+      "win_rate": 0.6777777777777778,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.027777777777777776,
+      "standalone_bsl_n": 1,
+      "standalone_bsl_pct": 0.005555555555555556,
+      "positive_months": 3,
+      "min_month_points": 32.695,
+      "month_points": {
+        "2025-09": 32.695,
+        "2025-10": 38.765,
+        "2025-11": 46.875
+      },
+      "month_n": {
+        "2025-09": 100,
+        "2025-10": 40,
+        "2025-11": 40
+      },
+      "month_pf": {
+        "2025-09": 1.3816833994863416,
+        "2025-10": 2.298659966499162,
+        "2025-11": 3.1853146853146854
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "adverse_energy [-inf,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 171,
+      "gross_points": 112.26166666666666,
+      "winner_points": 243.4116666666667,
+      "loss_points": -131.14999999999998,
+      "point_pf": 1.8559791587241077,
+      "charge_points": 32.99000512820513,
+      "net_points": 79.27166153846154,
+      "mean_points": 0.6565009746588694,
+      "win_rate": 0.6842105263157895,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029239766081871343,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011695906432748537,
+      "positive_months": 3,
+      "min_month_points": 15.576666666666668,
+      "month_points": {
+        "2025-09": 20.72,
+        "2025-10": 15.576666666666668,
+        "2025-11": 75.965
+      },
+      "month_n": {
+        "2025-09": 82,
+        "2025-10": 40,
+        "2025-11": 49
+      },
+      "month_pf": {
+        "2025-09": 1.3013818181818186,
+        "2025-10": 1.2933458882611424,
+        "2025-11": 9.168279569892475
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "adverse_energy [-100,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 169,
+      "gross_points": 110.61166666666665,
+      "winner_points": 241.76166666666663,
+      "loss_points": -131.14999999999998,
+      "point_pf": 1.8433981446181218,
+      "charge_points": 32.46929743589743,
+      "net_points": 78.14236923076923,
+      "mean_points": 0.6545069033530571,
+      "win_rate": 0.6804733727810651,
+      "large_loss_n": 5,
+      "large_loss_pct": 0.029585798816568046,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.011834319526627219,
+      "positive_months": 3,
+      "min_month_points": 15.576666666666668,
+      "month_points": {
+        "2025-09": 20.72,
+        "2025-10": 15.576666666666668,
+        "2025-11": 74.315
+      },
+      "month_n": {
+        "2025-09": 82,
+        "2025-10": 40,
+        "2025-11": 47
+      },
+      "month_pf": {
+        "2025-09": 1.3013818181818186,
+        "2025-10": 1.2933458882611424,
+        "2025-11": 8.990860215053765
+      }
+    },
+    {
+      "condition_1": "session_high [5,15)",
+      "condition_2": "momentum [0,30)",
+      "metric_1": "session_high",
+      "metric_2": "momentum",
+      "n": 210,
+      "gross_points": 158.17166666666662,
+      "winner_points": 301.9216666666666,
+      "loss_points": -143.75000000000003,
+      "point_pf": 2.1003246376811586,
+      "charge_points": 38.24066410256409,
+      "net_points": 119.93100256410257,
+      "mean_points": 0.7531984126984125,
+      "win_rate": 0.7,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.02857142857142857,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.009523809523809525,
+      "positive_months": 3,
+      "min_month_points": 40.306666666666665,
+      "month_points": {
+        "2025-09": 53.135,
+        "2025-10": 40.306666666666665,
+        "2025-11": 64.73
+      },
+      "month_n": {
+        "2025-09": 114,
+        "2025-10": 44,
+        "2025-11": 52
+      },
+      "month_pf": {
+        "2025-09": 1.6200116686114352,
+        "2025-10": 2.1683091787439603,
+        "2025-11": 3.748619957537154
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "adverse_energy [-inf,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 221,
+      "gross_points": 160.86666666666667,
+      "winner_points": 323.6766666666666,
+      "loss_points": -162.81,
+      "point_pf": 1.9880637962451115,
+      "charge_points": 43.54181025641025,
+      "net_points": 117.3248564102564,
+      "mean_points": 0.7279034690799397,
+      "win_rate": 0.7058823529411765,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.027149321266968326,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.00904977375565611,
+      "positive_months": 3,
+      "min_month_points": 33.90166666666667,
+      "month_points": {
+        "2025-09": 43.525,
+        "2025-10": 33.90166666666667,
+        "2025-11": 83.44
+      },
+      "month_n": {
+        "2025-09": 107,
+        "2025-10": 49,
+        "2025-11": 65
+      },
+      "month_pf": {
+        "2025-09": 1.5243344175400557,
+        "2025-10": 1.6141606280193237,
+        "2025-11": 4.391869918699187
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "adverse_energy [-100,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 218,
+      "gross_points": 155.66666666666669,
+      "winner_points": 318.4766666666667,
+      "loss_points": -162.81,
+      "point_pf": 1.9561247261634216,
+      "charge_points": 42.80715384615384,
+      "net_points": 112.8595128205128,
+      "mean_points": 0.7140672782874619,
+      "win_rate": 0.7018348623853211,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.027522935779816515,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.009174311926605505,
+      "positive_months": 3,
+      "min_month_points": 30.351666666666667,
+      "month_points": {
+        "2025-09": 43.525,
+        "2025-10": 30.351666666666667,
+        "2025-11": 81.78999999999999
+      },
+      "month_n": {
+        "2025-09": 107,
+        "2025-10": 48,
+        "2025-11": 63
+      },
+      "month_pf": {
+        "2025-09": 1.5243344175400557,
+        "2025-10": 1.5498490338164252,
+        "2025-11": 4.32479674796748
+      }
+    },
+    {
+      "condition_1": "session_high [3,15)",
+      "condition_2": "adverse_energy [-80,-20)",
+      "metric_1": "session_high",
+      "metric_2": "adverse_energy",
+      "n": 211,
+      "gross_points": 135.80166666666665,
+      "winner_points": 298.6116666666667,
+      "loss_points": -162.81,
+      "point_pf": 1.8341113363225028,
+      "charge_points": 41.471682051282045,
+      "net_points": 94.3299846153846,
+      "mean_points": 0.6436097946287519,
+      "win_rate": 0.6919431279620853,
+      "large_loss_n": 6,
+      "large_loss_pct": 0.02843601895734597,
+      "standalone_bsl_n": 2,
+      "standalone_bsl_pct": 0.009478672985781991,
+      "positive_months": 3,
+      "min_month_points": 23.836666666666666,
+      "month_points": {
+        "2025-09": 43.525,
+        "2025-10": 23.836666666666666,
+        "2025-11": 68.44
+      },
+      "month_n": {
+        "2025-09": 107,
+        "2025-10": 45,
+        "2025-11": 59
+      },
+      "month_pf": {
+        "2025-09": 1.5243344175400557,
+        "2025-10": 1.4318236714975843,
+        "2025-11": 3.7821138211382115
+      }
+    }
+  ],
+  "stable_avoid_top": [
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.2,0.3)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 633,
+      "removed_points": -73.54500000000002,
+      "removed_large_loss_n": 58,
+      "removed_large_loss_share": 0.3918918918918919,
+      "removed_winner_points": 763.0050000000001,
+      "removed_loss_points": -836.5499999999998,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -42.11000000000001,
+        "2025-10": -49.584999999999994,
+        "2025-11": 18.150000000000002
+      },
+      "kept_n": 1335,
+      "kept_points": 358.9816666666667,
+      "kept_pf": 1.2436689779068963,
+      "kept_net_points": 142.8795948717949,
+      "kept_large_loss_n": 90,
+      "kept_large_loss_pct": 0.06741573033707865,
+      "kept_bsl_pct": 0.012734082397003745,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 135.91,
+        "2025-10": 57.09166666666666,
+        "2025-11": 165.98
+      },
+      "ll_efficiency": 1.2183937491994363
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.275,0.45)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 613,
+      "removed_points": 50.65500000000001,
+      "removed_large_loss_n": 54,
+      "removed_large_loss_share": 0.36486486486486486,
+      "removed_winner_points": 830.305,
+      "removed_loss_points": -779.6500000000001,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -31.070000000000004,
+        "2025-10": -30.924999999999997,
+        "2025-11": 112.65
+      },
+      "kept_n": 1355,
+      "kept_points": 234.78166666666664,
+      "kept_pf": 1.1534385310228619,
+      "kept_net_points": 19.56424102564105,
+      "kept_large_loss_n": 94,
+      "kept_large_loss_pct": 0.06937269372693727,
+      "kept_bsl_pct": 0.010332103321033211,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 124.86999999999999,
+        "2025-10": 38.431666666666665,
+        "2025-11": 71.48
+      },
+      "ll_efficiency": 1.1713769234160751
+    },
+    {
+      "avoid_slice": "entry_time [36000,43200)",
+      "metric": "entry_time",
+      "removed_n": 676,
+      "removed_points": 39.504999999999995,
+      "removed_large_loss_n": 52,
+      "removed_large_loss_share": 0.35135135135135137,
+      "removed_winner_points": 879.5799999999999,
+      "removed_loss_points": -840.075,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -16.000000000000004,
+        "2025-10": -7.859999999999996,
+        "2025-11": 63.365
+      },
+      "kept_n": 1292,
+      "kept_points": 245.93166666666667,
+      "kept_pf": 1.1673334648785587,
+      "kept_net_points": 37.36844102564103,
+      "kept_large_loss_n": 96,
+      "kept_large_loss_pct": 0.07430340557275542,
+      "kept_bsl_pct": 0.014705882352941176,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 109.8,
+        "2025-10": 15.366666666666667,
+        "2025-11": 120.765
+      },
+      "ll_efficiency": 1.022869022869023
+    },
+    {
+      "avoid_slice": "adverse_energy [-20,-10)",
+      "metric": "adverse_energy",
+      "removed_n": 631,
+      "removed_points": -5.580000000000002,
+      "removed_large_loss_n": 51,
+      "removed_large_loss_share": 0.34459459459459457,
+      "removed_winner_points": 781.42,
+      "removed_loss_points": -787.0,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": 61.17,
+        "2025-10": -43.56,
+        "2025-11": -23.19
+      },
+      "kept_n": 1337,
+      "kept_points": 291.01666666666665,
+      "kept_pf": 1.1911081778889776,
+      "kept_net_points": 67.762,
+      "kept_large_loss_n": 97,
+      "kept_large_loss_pct": 0.07255048616305161,
+      "kept_bsl_pct": 0.012715033657442034,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 32.629999999999995,
+        "2025-10": 51.06666666666667,
+        "2025-11": 207.32
+      },
+      "ll_efficiency": 1.0747419368655502
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.25,0.4)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 623,
+      "removed_points": 57.144999999999996,
+      "removed_large_loss_n": 49,
+      "removed_large_loss_share": 0.3310810810810811,
+      "removed_winner_points": 822.595,
+      "removed_loss_points": -765.45,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -36.81,
+        "2025-10": -18.435000000000002,
+        "2025-11": 112.39
+      },
+      "kept_n": 1345,
+      "kept_points": 228.29166666666666,
+      "kept_pf": 1.147825223585988,
+      "kept_net_points": 13.532158974358985,
+      "kept_large_loss_n": 99,
+      "kept_large_loss_pct": 0.07360594795539034,
+      "kept_bsl_pct": 0.011895910780669145,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 130.60999999999999,
+        "2025-10": 25.94166666666667,
+        "2025-11": 71.74000000000001
+      },
+      "ll_efficiency": 1.0458548436076525
+    },
+    {
+      "avoid_slice": "momentum [-20,10)",
+      "metric": "momentum",
+      "removed_n": 641,
+      "removed_points": -57.035,
+      "removed_large_loss_n": 49,
+      "removed_large_loss_share": 0.3310810810810811,
+      "removed_winner_points": 739.7750000000001,
+      "removed_loss_points": -796.81,
+      "removed_negative_months": 3,
+      "removed_month_points": {
+        "2025-09": -6.800000000000001,
+        "2025-10": -16.175,
+        "2025-11": -34.06
+      },
+      "kept_n": 1327,
+      "kept_points": 342.4716666666667,
+      "kept_pf": 1.2263564610563076,
+      "kept_net_points": 127.04393076923071,
+      "kept_large_loss_n": 99,
+      "kept_large_loss_pct": 0.0746043707611153,
+      "kept_bsl_pct": 0.012057272042200452,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 100.6,
+        "2025-10": 23.681666666666658,
+        "2025-11": 218.19
+      },
+      "ll_efficiency": 1.0164860648479994
+    },
+    {
+      "avoid_slice": "entry_time [36000,41400)",
+      "metric": "entry_time",
+      "removed_n": 529,
+      "removed_points": -2.5349999999999957,
+      "removed_large_loss_n": 47,
+      "removed_large_loss_share": 0.31756756756756754,
+      "removed_winner_points": 707.89,
+      "removed_loss_points": -710.425,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -16.384999999999998,
+        "2025-10": -23.255,
+        "2025-11": 37.105000000000004
+      },
+      "kept_n": 1439,
+      "kept_points": 287.9716666666667,
+      "kept_pf": 1.1800543133920236,
+      "kept_net_points": 54.96097435897434,
+      "kept_large_loss_n": 101,
+      "kept_large_loss_pct": 0.07018763029881862,
+      "kept_bsl_pct": 0.01320361362056984,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 110.185,
+        "2025-10": 30.761666666666667,
+        "2025-11": 147.025
+      },
+      "ll_efficiency": 1.1814233893628978
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.225,0.35)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 608,
+      "removed_points": 24.349999999999994,
+      "removed_large_loss_n": 46,
+      "removed_large_loss_share": 0.3108108108108108,
+      "removed_winner_points": 766.95,
+      "removed_loss_points": -742.6,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -21.220000000000002,
+        "2025-10": -16.33,
+        "2025-11": 61.9
+      },
+      "kept_n": 1360,
+      "kept_points": 261.0866666666667,
+      "kept_pf": 1.166595945384027,
+      "kept_net_points": 42.13942820512821,
+      "kept_large_loss_n": 102,
+      "kept_large_loss_pct": 0.075,
+      "kept_bsl_pct": 0.0125,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 115.02,
+        "2025-10": 23.836666666666666,
+        "2025-11": 122.23
+      },
+      "ll_efficiency": 1.006045519203414
+    },
+    {
+      "avoid_slice": "session_high [50,100)",
+      "metric": "session_high",
+      "removed_n": 531,
+      "removed_points": 15.454999999999998,
+      "removed_large_loss_n": 45,
+      "removed_large_loss_share": 0.30405405405405406,
+      "removed_winner_points": 695.955,
+      "removed_loss_points": -680.5,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -10.814999999999998,
+        "2025-10": -4.3749999999999964,
+        "2025-11": 30.644999999999996
+      },
+      "kept_n": 1437,
+      "kept_points": 269.9816666666667,
+      "kept_pf": 1.1657056111525403,
+      "kept_net_points": 23.890758974358988,
+      "kept_large_loss_n": 103,
+      "kept_large_loss_pct": 0.07167710508002784,
+      "kept_bsl_pct": 0.013917884481558803,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 104.615,
+        "2025-10": 11.881666666666664,
+        "2025-11": 153.485
+      },
+      "ll_efficiency": 1.1268896014658727
+    },
+    {
+      "avoid_slice": "adverse_velocity [-15,0)",
+      "metric": "adverse_velocity",
+      "removed_n": 688,
+      "removed_points": -7.79000000000001,
+      "removed_large_loss_n": 45,
+      "removed_large_loss_share": 0.30405405405405406,
+      "removed_winner_points": 810.11,
+      "removed_loss_points": -817.9000000000001,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -8.230000000000006,
+        "2025-10": -43.269999999999996,
+        "2025-11": 43.71
+      },
+      "kept_n": 1280,
+      "kept_points": 293.22666666666663,
+      "kept_pf": 1.1965477678686138,
+      "kept_net_points": 76.13891025641026,
+      "kept_large_loss_n": 103,
+      "kept_large_loss_pct": 0.08046875,
+      "kept_bsl_pct": 0.015625,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 102.03,
+        "2025-10": 50.776666666666664,
+        "2025-11": 140.42
+      },
+      "ll_efficiency": 0.8697360150848523
+    },
+    {
+      "avoid_slice": "adverse_energy [-15,-5)",
+      "metric": "adverse_energy",
+      "removed_n": 636,
+      "removed_points": 12.764999999999999,
+      "removed_large_loss_n": 44,
+      "removed_large_loss_share": 0.2972972972972973,
+      "removed_winner_points": 771.915,
+      "removed_loss_points": -759.1500000000001,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": 40.195,
+        "2025-10": -16.045,
+        "2025-11": -11.385000000000002
+      },
+      "kept_n": 1332,
+      "kept_points": 272.6716666666667,
+      "kept_pf": 1.1758451645078738,
+      "kept_net_points": 47.23631025641027,
+      "kept_large_loss_n": 104,
+      "kept_large_loss_pct": 0.07807807807807808,
+      "kept_bsl_pct": 0.012012012012012012,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 53.605,
+        "2025-10": 23.551666666666666,
+        "2025-11": 195.515
+      },
+      "ll_efficiency": 0.9199388067312596
+    },
+    {
+      "avoid_slice": "session_high [30,50)",
+      "metric": "session_high",
+      "removed_n": 464,
+      "removed_points": -41.81499999999998,
+      "removed_large_loss_n": 43,
+      "removed_large_loss_share": 0.2905405405405405,
+      "removed_winner_points": 583.485,
+      "removed_loss_points": -625.3,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -30.385,
+        "2025-10": -12.735000000000003,
+        "2025-11": 1.3050000000000015
+      },
+      "kept_n": 1504,
+      "kept_points": 327.25166666666667,
+      "kept_pf": 1.1942740164897085,
+      "kept_net_points": 81.58074102564102,
+      "kept_large_loss_n": 105,
+      "kept_large_loss_pct": 0.06981382978723404,
+      "kept_bsl_pct": 0.011303191489361703,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 124.185,
+        "2025-10": 20.241666666666678,
+        "2025-11": 182.825
+      },
+      "ll_efficiency": 1.2322926374650511
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.2,0.275)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 519,
+      "removed_points": -28.319999999999993,
+      "removed_large_loss_n": 43,
+      "removed_large_loss_share": 0.2905405405405405,
+      "removed_winner_points": 629.28,
+      "removed_loss_points": -657.6,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": 10.435,
+        "2025-10": -23.41,
+        "2025-11": -15.344999999999999
+      },
+      "kept_n": 1449,
+      "kept_points": 313.75666666666666,
+      "kept_pf": 1.1899040765208901,
+      "kept_net_points": 79.05594615384616,
+      "kept_large_loss_n": 105,
+      "kept_large_loss_pct": 0.07246376811594203,
+      "kept_bsl_pct": 0.012422360248447204,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 83.365,
+        "2025-10": 30.916666666666664,
+        "2025-11": 199.475
+      },
+      "ll_efficiency": 1.1017028589282922
+    },
+    {
+      "avoid_slice": "entry_time [37800,45000)",
+      "metric": "entry_time",
+      "removed_n": 661,
+      "removed_points": 41.97499999999999,
+      "removed_large_loss_n": 43,
+      "removed_large_loss_share": 0.2905405405405405,
+      "removed_winner_points": 801.475,
+      "removed_loss_points": -759.5,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -22.930000000000003,
+        "2025-10": -11.17,
+        "2025-11": 76.075
+      },
+      "kept_n": 1307,
+      "kept_points": 243.46166666666664,
+      "kept_pf": 1.1570431673315982,
+      "kept_net_points": 31.77729487179488,
+      "kept_large_loss_n": 105,
+      "kept_large_loss_pct": 0.08033664881407804,
+      "kept_bsl_pct": 0.017597551644988524,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 116.72999999999999,
+        "2025-10": 18.67666666666667,
+        "2025-11": 108.05499999999999
+      },
+      "ll_efficiency": 0.8650284172220631
+    },
+    {
+      "avoid_slice": "entry_atr [-inf,0.2)",
+      "metric": "entry_atr",
+      "removed_n": 677,
+      "removed_points": -27.850000000000023,
+      "removed_large_loss_n": 43,
+      "removed_large_loss_share": 0.2905405405405405,
+      "removed_winner_points": 757.35,
+      "removed_loss_points": -785.2,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -19.295000000000005,
+        "2025-10": -54.410000000000004,
+        "2025-11": 45.855000000000004
+      },
+      "kept_n": 1291,
+      "kept_points": 313.28666666666663,
+      "kept_pf": 1.205489799956491,
+      "kept_net_points": 88.87127179487182,
+      "kept_large_loss_n": 105,
+      "kept_large_loss_pct": 0.08133230054221534,
+      "kept_bsl_pct": 0.016266460108443067,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 113.095,
+        "2025-10": 61.916666666666664,
+        "2025-11": 138.275
+      },
+      "ll_efficiency": 0.8445846141562537
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.275,0.4)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 482,
+      "removed_points": 33.724999999999994,
+      "removed_large_loss_n": 42,
+      "removed_large_loss_share": 0.28378378378378377,
+      "removed_winner_points": 648.825,
+      "removed_loss_points": -615.0999999999999,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -53.99,
+        "2025-10": -5.305000000000003,
+        "2025-11": 93.02
+      },
+      "kept_n": 1486,
+      "kept_points": 251.71166666666667,
+      "kept_pf": 1.1485300611421394,
+      "kept_net_points": 12.89514358974359,
+      "kept_large_loss_n": 106,
+      "kept_large_loss_pct": 0.07133243606998654,
+      "kept_bsl_pct": 0.012113055181695828,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 147.79,
+        "2025-10": 12.811666666666673,
+        "2025-11": 91.11
+      },
+      "ll_efficiency": 1.1586856566109678
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.25,0.375)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 537,
+      "removed_points": 33.29000000000001,
+      "removed_large_loss_n": 42,
+      "removed_large_loss_share": 0.28378378378378377,
+      "removed_winner_points": 705.5899999999999,
+      "removed_loss_points": -672.3,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -31.235,
+        "2025-10": -23.12,
+        "2025-11": 87.645
+      },
+      "kept_n": 1431,
+      "kept_points": 252.14666666666665,
+      "kept_pf": 1.1539841077424626,
+      "kept_net_points": 22.496200000000016,
+      "kept_large_loss_n": 106,
+      "kept_large_loss_pct": 0.07407407407407407,
+      "kept_bsl_pct": 0.011879804332634521,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 125.035,
+        "2025-10": 30.62666666666667,
+        "2025-11": 96.485
+      },
+      "ll_efficiency": 1.0400120791182244
+    },
+    {
+      "avoid_slice": "entry_atr [0.1,0.2)",
+      "metric": "entry_atr",
+      "removed_n": 646,
+      "removed_points": -18.44999999999999,
+      "removed_large_loss_n": 42,
+      "removed_large_loss_share": 0.28378378378378377,
+      "removed_winner_points": 733.05,
+      "removed_loss_points": -751.5,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -10.420000000000007,
+        "2025-10": -45.160000000000004,
+        "2025-11": 37.13
+      },
+      "kept_n": 1322,
+      "kept_points": 303.88666666666666,
+      "kept_pf": 1.195013535179166,
+      "kept_net_points": 75.23220256410258,
+      "kept_large_loss_n": 106,
+      "kept_large_loss_pct": 0.08018154311649017,
+      "kept_bsl_pct": 0.01588502269288956,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 104.22,
+        "2025-10": 52.666666666666664,
+        "2025-11": 147.0
+      },
+      "ll_efficiency": 0.8645301648397623
+    },
+    {
+      "avoid_slice": "entry_time [50400,54900)",
+      "metric": "entry_time",
+      "removed_n": 414,
+      "removed_points": 19.136666666666677,
+      "removed_large_loss_n": 39,
+      "removed_large_loss_share": 0.2635135135135135,
+      "removed_winner_points": 538.4466666666667,
+      "removed_loss_points": -519.31,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": 46.255,
+        "2025-10": -25.04833333333333,
+        "2025-11": -2.070000000000001
+      },
+      "kept_n": 1554,
+      "kept_points": 266.29999999999995,
+      "kept_pf": 1.1487314818693364,
+      "kept_net_points": 10.003341025641049,
+      "kept_large_loss_n": 109,
+      "kept_large_loss_pct": 0.07014157014157014,
+      "kept_bsl_pct": 0.012226512226512226,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 47.544999999999995,
+        "2025-10": 32.555,
+        "2025-11": 186.20000000000002
+      },
+      "ll_efficiency": 1.252643948296122
+    },
+    {
+      "avoid_slice": "entry_ema_gap_signed [0.225,0.325)",
+      "metric": "entry_ema_gap_signed",
+      "removed_n": 504,
+      "removed_points": -9.269999999999996,
+      "removed_large_loss_n": 39,
+      "removed_large_loss_share": 0.2635135135135135,
+      "removed_winner_points": 627.23,
+      "removed_loss_points": -636.5,
+      "removed_negative_months": 2,
+      "removed_month_points": {
+        "2025-09": -23.880000000000003,
+        "2025-10": -24.43,
+        "2025-11": 39.04
+      },
+      "kept_n": 1464,
+      "kept_points": 294.70666666666665,
+      "kept_pf": 1.1761246091769584,
+      "kept_net_points": 57.88869230769228,
+      "kept_large_loss_n": 109,
+      "kept_large_loss_pct": 0.0744535519125683,
+      "kept_bsl_pct": 0.011612021857923498,
+      "kept_positive_months": 3,
+      "kept_month_points": {
+        "2025-09": 117.67999999999999,
+        "2025-10": 31.936666666666664,
+        "2025-11": 145.09
+      },
+      "ll_efficiency": 1.0289575289575288
+    }
+  ]
+}

@@ -426,7 +426,7 @@ COMMON_CONFIG: Dict[str, Any] = {
         "use_trail_stop": True,
         "trail_activation_points": 3.0,
         "trail_distance_points": 8.0,
-        "risk_per_trade_percent": 10.0,  # 0 disables the extra per-trade sizing cap.
+        "risk_per_trade_percent": 5.0,  # 0 disables the extra per-trade sizing cap.
         "daily_loss_limit_percent": 5.0,  # Percentage of available capital at session start.
         "live_estimated_charge_per_executed_order": 30.0,  # INR estimate for live risk only.
         # Safety baseline: the first entry of each trading date is always
@@ -1195,7 +1195,7 @@ PROFILE_CONFIG: Dict[str, Dict[str, Any]] = {
         "data_source": {
             "kind": "BROKER_STREAM",
             "exchange_type": "NFO",
-            "feed_type": "QUOTE",
+            "feed_type": "SnapQuote",
         },
         "execution": {
             "kind": "PAPER",
@@ -1214,7 +1214,7 @@ PROFILE_CONFIG: Dict[str, Dict[str, Any]] = {
         "data_source": {
             "kind": "BROKER_STREAM",
             "exchange_type": "NFO",
-            "feed_type": "SNAP_QUOTE",
+            "feed_type": "SnapQuote",
         },
         "execution": {
             "kind": "BROKER",

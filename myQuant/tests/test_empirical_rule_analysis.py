@@ -202,6 +202,7 @@ class EmpiricalRuleAnalysisTests(unittest.TestCase):
             "net_pnl": [95, -25, 75, -15],
             "gross_points": [1, -0.2, 0.8, -0.1],
             "net_points": [0.95, -0.25, 0.75, -0.15],
+            "commission_points": [0.05, 0.05, 0.05, 0.05],
         })
         config = AnalysisConfig(
             results_folder=Path.cwd(),
@@ -277,10 +278,11 @@ class EmpiricalRuleAnalysisTests(unittest.TestCase):
         current = pd.DataFrame({
             "file": ["a.xlsx"], "entry_dt": pd.to_datetime(["2025-07-01 10:00"]),
             "gross_pnl": [100], "commission": [10], "net_pnl": [90],
-            "gross_points": [1], "net_points": [0.9],
+            "gross_points": [1], "net_points": [0.9], "commission_points": [0.1],
         })
         prior = current.copy()
         prior[["gross_pnl", "net_pnl"]] = [[50, 40]]
+        prior[["gross_points", "net_points"]] = [[0.5, 0.4]]
         summary, _, drift = _paired_divergence(current, prior)
         self.assertEqual(summary["performance_delta_current_minus_prior"]["net_pnl"], 50)
         self.assertEqual(summary["current_performance"]["net_pnl"], 90)
@@ -296,7 +298,7 @@ class EmpiricalRuleAnalysisTests(unittest.TestCase):
             "total_qty": [130], "entry_rule_id": ["R1"], "exit_count": [1],
             "exit_family": ["TP2"], "exit_reasons": ["TP2"],
             "gross_pnl": [800], "commission": [20], "net_pnl": [780],
-            "gross_points": [6.15], "net_points": [6.0],
+            "gross_points": [6.15], "net_points": [6.0], "commission_points": [0.15],
         })
         prior = current.copy()
         prior[["total_qty", "gross_pnl", "commission", "net_pnl"]] = [[390, 2400, 60, 2340]]
@@ -315,7 +317,7 @@ class EmpiricalRuleAnalysisTests(unittest.TestCase):
             "file": ["a.xlsx", "a.xlsx"],
             "entry_dt": pd.to_datetime(["2025-07-01 10:00", "2025-07-01 10:00"]),
             "gross_pnl": [100, 50], "commission": [10, 5], "net_pnl": [90, 45],
-            "gross_points": [1, 1], "net_points": [0.9, 0.9],
+            "gross_points": [1, 1], "net_points": [0.9, 0.9], "commission_points": [0.1, 0.1],
         })
         prior = current.iloc[[0]].copy()
         summary, _, _ = _paired_divergence(current, prior)

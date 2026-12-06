@@ -33,6 +33,7 @@ from myQuant.live.runtime_composition import (
     build_runtime_components,
 )
 from myQuant.live.serial_results_exporter import export_serial_results
+from myQuant.live.position_points import calculate_position_points
 from myQuant.live.rules_sheet import capture_enabled_rules
 from myQuant.utils.config_helper import (
     RunProfile,
@@ -314,6 +315,8 @@ class SerialSimulator:
                 components,
                 dialog_text=self.dialog_text or "",
             )
+            # Serial runs already capture and attach their own per-file log.
+            trader.capture_workbook_logs = False
             trader.start(run_once=False)
             if trader.last_processed_time is not None:
                 self.last_event_time = trader.last_processed_time
@@ -344,6 +347,7 @@ class SerialSimulator:
         # --- 6. COLLECT METRICS (Standard logic) ---
         pm = trader.position_manager
         trades = pm.completed_trades
+        gross_points, net_points = calculate_position_points(trades, getattr(pm, "positions", None))
         
         total_trades = len(trades)
         if total_trades > 0:
@@ -388,6 +392,8 @@ class SerialSimulator:
             'error': '',
             'total_trades': total_trades,
             'total_pnl': round(total_pnl, 2),
+            'gross_points': gross_points,
+            'net_points': net_points,
             'win_rate': round(win_rate, 2),
             'winning_trades': len(winning_trades),
             'losing_trades': len(losing_trades),

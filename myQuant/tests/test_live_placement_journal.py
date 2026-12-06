@@ -437,7 +437,7 @@ class LostBuyAcknowledgementEngineTests(EngineUpdateFixture, unittest.TestCase):
                 self.assertEqual((evidence['order_id'], evidence['unique_order_id'], evidence['phase']),
                                  ('entry-order', 'entry-unique', 'ACKNOWLEDGED'))
                 self.assertIn('Broker reports open exposure', self.trader._completion_blockers(self.at))
-            self.assertIsNone(self.trader._broker_execution_blocker)
+            self.assertIsNone(self.trader.broker_account_status(self.at).blocker)
             self.assertEqual(len(account_reads), 3)
         finally:
             self.service._stop.set()

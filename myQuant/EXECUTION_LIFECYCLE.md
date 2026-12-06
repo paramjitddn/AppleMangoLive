@@ -4,6 +4,53 @@ The Gate 2 operating policy below is the reference for the Angel One migration.
 Later sections record the implementation and test evidence from individual
 changes.
 
+## Fundamental architecture
+
+**The frozen run configuration is the authority for trading policy.**
+Build the selected profile from `config/defaults.py`, apply the explicit GUI
+or headless launch inputs, then validate and freeze the effective config.
+All runtime components use that snapshot for the session. A user edit applies
+to a subsequent run. Each supported setting must reach its execution consumer
+under one canonical key. The startup review must show the effective policy and
+any feature the selected mode cannot exercise.
+
+**Angel One is the authority for live orders, fills, and positions.**
+Every live feature uses the same engine-published broker status. Use
+`broker_account_status()` for status and `broker_account_view(at)` for
+execution decisions. Route refresh requests through the shared account worker.
+Broker notifications can invalidate an observation and prompt a refresh.
+The engine reconciles broker-confirmed orders, fills and net exposure in that
+shared view before drawing conclusions about a trade.
+
+**The engine applies policy to broker facts and owns action coordination.**
+Strategy rules express intent. The journal records requests, dispatch attempts,
+reservations and unresolved actions. The position manager projects confirmed
+fills. A stale, missing or contradictory broker view keeps exposure and
+settlement unverified. A working or uncertain BUY keeps the single-position
+slot occupied. A SELL derives its quantity from the verified long remainder
+and existing reservations. Release the slot only when the broker confirms flat
+exposure and all orders and fills that can affect it are settled.
+
+### Explicit differences and guardrails
+
+| Area | Design rule |
+|---|---|
+| Paper and live | Share the policy and decision rules where supported. Paper uses a simulated account and simulated executions even when market data comes from Angel One. Live advances quantities and settlement using confirmed broker facts. Paper validates strategy behavior. Broker-shaped offline tests and later broker evidence validate the live lifecycle. |
+| Broker and exchange constraints | Contract eligibility, verified quote and account prerequisites, rate limits, and the live write interlock are execution guardrails. These can block an action that the frozen strategy policy permits. A configured feature must have an effective execution path or an explicit startup status explaining the restriction. |
+| Runtime risk and recovery | Confirmed fills, remaining exposure, tighter stop levels and the daily-risk ledger evolve under the frozen policy. A dated operator-approved monetary allowance updates the ledger and preserves the original daily limit and warning. A recovery acknowledgement resolves a separate workflow. |
+| Current development restrictions | The locked offline reference can exercise broker-aware Trailing SL, Cascading CTS and strategy CLOSE. The ordinary GUI rehearsal currently leaves those routes disabled and uses a local order refusal. The rehearsal's one-point stop-limit gap and six-second BUY, TP1 and TP2 working windows are supplied by its factory. These are development settings. Production composition must derive the applicable trading policy from the frozen config and keep live writes gated independently. |
+
+### Conformance checks
+
+For each execution feature, trace its settings from the approved frozen
+snapshot to the component that consumes them, and trace each live action from
+the shared broker view to the final confirmed outcome. Record a necessary
+mode difference where the feature is composed and explain its purpose, affected
+profile, and visible behavior. Fix unintended divergences. Current examples
+include the two names for the post-BSL re-entry switch and the separate reads
+of rule CSVs for execution and reporting. A run should use a single captured
+revision of those rule files.
+
 ## Gate 2 operating policy
 
 | Area | Required behavior | Current implementation and remaining work |
@@ -554,6 +601,13 @@ service. Other consumers of the same account must share those account limits.
 Normal refresh uses the shorter of the existing reconciliation and margin
 refresh intervals. RMS remains separate:
 a failed RMS response blocks capital readiness without hiding account exposure.
+
+If an account read fails or the trade book is unavailable while broker
+exposure or a trade intent needs settlement, the engine queues one expedited
+read through the same account worker. This respects the worker's 1.05-second
+minimum gap. A verified view rearms the retry. Repeated failures remain
+blocked and use regular refresh, broker notifications, or a user-requested
+refresh.
 
 Each notification/disconnect advances a revision. Reads crossing that revision
 are discarded. Engine acceptance also checks the service revision, so a result

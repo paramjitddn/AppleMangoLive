@@ -1,0 +1,760 @@
+{
+  "definition": "BSL/CTS1-H/CTS2-H terminal class OR term_signed_points_used <= -5",
+  "baseline": {
+    "n": 11884,
+    "bsl_n": 276,
+    "bsl_pct": 2.3224503534163583,
+    "bsl_upper95_pct": 2.6090441583639126,
+    "large_adverse_n": 2858,
+    "large_adverse_pct": 24.049141703130257,
+    "loss_le_5_n": 1341,
+    "loss_le_5_pct": 11.284079434533826,
+    "loss_le_7_5_n": 607,
+    "loss_le_7_5_pct": 5.10770784247728,
+    "loss_le_10_n": 330,
+    "loss_le_10_pct": 2.776842813867385,
+    "hard_adverse_pct": 16.778862335913832,
+    "worst_points": -17.5,
+    "average_losing_trade": -3.3927283161173962,
+    "month": {
+      "9": {
+        "n": 5595,
+        "bsl_pct": 1.644325290437891,
+        "large_pct": 22.198391420911527
+      },
+      "10": {
+        "n": 3341,
+        "bsl_pct": 2.1251122418437594,
+        "large_pct": 24.723136785393596
+      },
+      "11": {
+        "n": 2948,
+        "bsl_pct": 3.8331071913161465,
+        "large_pct": 26.797829036635008
+      }
+    },
+    "side": {
+      "C": {
+        "n": 5733,
+        "bsl_pct": 2.4071166928309786,
+        "large_pct": 23.896738182452467
+      },
+      "MISSING": {
+        "n": 377,
+        "bsl_pct": 4.509283819628647,
+        "large_pct": 30.238726790450926
+      },
+      "P": {
+        "n": 5774,
+        "bsl_pct": 2.0956009698649116,
+        "large_pct": 23.796328368548668
+      }
+    }
+  },
+  "parents": {
+    "P1 Recent velocity": {
+      "n": 361,
+      "bsl_n": 9,
+      "bsl_pct": 2.4930747922437675,
+      "bsl_upper95_pct": 4.669512027043085,
+      "large_adverse_n": 69,
+      "large_adverse_pct": 19.113573407202217,
+      "loss_le_5_n": 31,
+      "loss_le_5_pct": 8.587257617728532,
+      "loss_le_7_5_n": 14,
+      "loss_le_7_5_pct": 3.8781163434903045,
+      "loss_le_10_n": 9,
+      "loss_le_10_pct": 2.4930747922437675,
+      "hard_adverse_pct": 12.18836565096953,
+      "worst_points": -12.94999999999999,
+      "average_losing_trade": -3.0840361445783113,
+      "month": {
+        "9": {
+          "n": 185,
+          "bsl_pct": 2.7027027027027026,
+          "large_pct": 18.37837837837838
+        },
+        "10": {
+          "n": 83,
+          "bsl_pct": 0.0,
+          "large_pct": 16.867469879518072
+        },
+        "11": {
+          "n": 93,
+          "bsl_pct": 4.301075268817205,
+          "large_pct": 22.58064516129032
+        }
+      },
+      "side": {
+        "C": {
+          "n": 164,
+          "bsl_pct": 3.6585365853658534,
+          "large_pct": 17.682926829268293
+        },
+        "MISSING": {
+          "n": 16,
+          "bsl_pct": 6.25,
+          "large_pct": 25.0
+        },
+        "P": {
+          "n": 181,
+          "bsl_pct": 1.1049723756906076,
+          "large_pct": 19.88950276243094
+        }
+      },
+      "bsl_ratio_to_base": 1.0734674214139468,
+      "large_ratio_to_base": 0.794771540836918,
+      "downside_ratio": 0.9341194811254324,
+      "risk_rank": 5
+    },
+    "P2 Fast EMA slope": {
+      "n": 311,
+      "bsl_n": 6,
+      "bsl_pct": 1.929260450160772,
+      "bsl_upper95_pct": 4.144443740090814,
+      "large_adverse_n": 80,
+      "large_adverse_pct": 25.723472668810288,
+      "loss_le_5_n": 39,
+      "loss_le_5_pct": 12.540192926045016,
+      "loss_le_7_5_n": 18,
+      "loss_le_7_5_pct": 5.787781350482315,
+      "loss_le_10_n": 7,
+      "loss_le_10_pct": 2.2508038585209005,
+      "hard_adverse_pct": 15.112540192926044,
+      "worst_points": -13.40000000000003,
+      "average_losing_trade": -3.856474820143886,
+      "month": {
+        "9": {
+          "n": 130,
+          "bsl_pct": 1.5384615384615385,
+          "large_pct": 25.384615384615383
+        },
+        "10": {
+          "n": 89,
+          "bsl_pct": 1.1235955056179776,
+          "large_pct": 24.719101123595504
+        },
+        "11": {
+          "n": 92,
+          "bsl_pct": 3.260869565217391,
+          "large_pct": 27.173913043478258
+        }
+      },
+      "side": {
+        "C": {
+          "n": 139,
+          "bsl_pct": 2.877697841726619,
+          "large_pct": 25.899280575539567
+        },
+        "MISSING": {
+          "n": 23,
+          "bsl_pct": 0.0,
+          "large_pct": 34.78260869565217
+        },
+        "P": {
+          "n": 149,
+          "bsl_pct": 1.342281879194631,
+          "large_pct": 24.161073825503358
+        }
+      },
+      "bsl_ratio_to_base": 0.8307004054242976,
+      "large_ratio_to_base": 1.0696212358157504,
+      "downside_ratio": 0.950160820620024,
+      "risk_rank": 6
+    },
+    "P3 Entry spacing": {
+      "n": 251,
+      "bsl_n": 5,
+      "bsl_pct": 1.9920318725099602,
+      "bsl_upper95_pct": 4.5775945661958755,
+      "large_adverse_n": 63,
+      "large_adverse_pct": 25.099601593625497,
+      "loss_le_5_n": 31,
+      "loss_le_5_pct": 12.350597609561753,
+      "loss_le_7_5_n": 11,
+      "loss_le_7_5_pct": 4.382470119521913,
+      "loss_le_10_n": 6,
+      "loss_le_10_pct": 2.3904382470119523,
+      "hard_adverse_pct": 17.928286852589643,
+      "worst_points": -13.40000000000003,
+      "average_losing_trade": -3.9232456140350913,
+      "month": {
+        "9": {
+          "n": 105,
+          "bsl_pct": 2.857142857142857,
+          "large_pct": 25.71428571428571
+        },
+        "10": {
+          "n": 71,
+          "bsl_pct": 1.4084507042253522,
+          "large_pct": 26.76056338028169
+        },
+        "11": {
+          "n": 75,
+          "bsl_pct": 1.3333333333333335,
+          "large_pct": 22.666666666666664
+        }
+      },
+      "side": {
+        "C": {
+          "n": 109,
+          "bsl_pct": 0.9174311926605505,
+          "large_pct": 19.26605504587156
+        },
+        "MISSING": {
+          "n": 8,
+          "bsl_pct": 0.0,
+          "large_pct": 37.5
+        },
+        "P": {
+          "n": 134,
+          "bsl_pct": 2.9850746268656714,
+          "large_pct": 29.1044776119403
+        }
+      },
+      "bsl_ratio_to_base": 0.8577285062647958,
+      "large_ratio_to_base": 1.0436797247678287,
+      "downside_ratio": 0.9507041155163123,
+      "risk_rank": 7
+    },
+    "P4 EMA gap acceleration": {
+      "n": 169,
+      "bsl_n": 1,
+      "bsl_pct": 0.591715976331361,
+      "bsl_upper95_pct": 3.2751341165608236,
+      "large_adverse_n": 38,
+      "large_adverse_pct": 22.485207100591715,
+      "loss_le_5_n": 16,
+      "loss_le_5_pct": 9.467455621301776,
+      "loss_le_7_5_n": 6,
+      "loss_le_7_5_pct": 3.5502958579881656,
+      "loss_le_10_n": 3,
+      "loss_le_10_pct": 1.7751479289940828,
+      "hard_adverse_pct": 12.42603550295858,
+      "worst_points": -12.04999999999998,
+      "average_losing_trade": -3.1250000000000013,
+      "month": {
+        "9": {
+          "n": 82,
+          "bsl_pct": 1.2195121951219512,
+          "large_pct": 24.390243902439025
+        },
+        "10": {
+          "n": 48,
+          "bsl_pct": 0.0,
+          "large_pct": 16.666666666666664
+        },
+        "11": {
+          "n": 39,
+          "bsl_pct": 0.0,
+          "large_pct": 25.64102564102564
+        }
+      },
+      "side": {
+        "C": {
+          "n": 87,
+          "bsl_pct": 1.1494252873563218,
+          "large_pct": 24.137931034482758
+        },
+        "MISSING": {
+          "n": 9,
+          "bsl_pct": 0.0,
+          "large_pct": 22.22222222222222
+        },
+        "P": {
+          "n": 73,
+          "bsl_pct": 0.0,
+          "large_pct": 20.54794520547945
+        }
+      },
+      "bsl_ratio_to_base": 0.25478089357688016,
+      "large_ratio_to_base": 0.9349692133779985,
+      "downside_ratio": 0.5948750534774394,
+      "risk_rank": 2
+    },
+    "P5 ATR level": {
+      "n": 118,
+      "bsl_n": 2,
+      "bsl_pct": 1.694915254237288,
+      "bsl_upper95_pct": 5.969744434803983,
+      "large_adverse_n": 25,
+      "large_adverse_pct": 21.1864406779661,
+      "loss_le_5_n": 13,
+      "loss_le_5_pct": 11.016949152542372,
+      "loss_le_7_5_n": 9,
+      "loss_le_7_5_pct": 7.627118644067797,
+      "loss_le_10_n": 3,
+      "loss_le_10_pct": 2.5423728813559325,
+      "hard_adverse_pct": 17.796610169491526,
+      "worst_points": -12.75,
+      "average_losing_trade": -3.8163461538461543,
+      "month": {
+        "9": {
+          "n": 54,
+          "bsl_pct": 1.8518518518518516,
+          "large_pct": 12.962962962962962
+        },
+        "10": {
+          "n": 36,
+          "bsl_pct": 2.7777777777777777,
+          "large_pct": 25.0
+        },
+        "11": {
+          "n": 28,
+          "bsl_pct": 0.0,
+          "large_pct": 32.142857142857146
+        }
+      },
+      "side": {
+        "C": {
+          "n": 58,
+          "bsl_pct": 0.0,
+          "large_pct": 22.413793103448278
+        },
+        "MISSING": {
+          "n": 4,
+          "bsl_pct": 0.0,
+          "large_pct": 25.0
+        },
+        "P": {
+          "n": 56,
+          "bsl_pct": 3.571428571428571,
+          "large_pct": 19.642857142857142
+        }
+      },
+      "bsl_ratio_to_base": 0.7297961188897076,
+      "large_ratio_to_base": 0.8809645242020614,
+      "downside_ratio": 0.8053803215458846,
+      "risk_rank": 4
+    },
+    "P6 Session adverse high": {
+      "n": 140,
+      "bsl_n": 4,
+      "bsl_pct": 2.857142857142857,
+      "bsl_upper95_pct": 7.115721207839866,
+      "large_adverse_n": 37,
+      "large_adverse_pct": 26.42857142857143,
+      "loss_le_5_n": 18,
+      "loss_le_5_pct": 12.857142857142856,
+      "loss_le_7_5_n": 12,
+      "loss_le_7_5_pct": 8.571428571428571,
+      "loss_le_10_n": 5,
+      "loss_le_10_pct": 3.571428571428571,
+      "hard_adverse_pct": 20.714285714285715,
+      "worst_points": -12.45000000000002,
+      "average_losing_trade": -3.9816176470588234,
+      "month": {
+        "9": {
+          "n": 66,
+          "bsl_pct": 3.0303030303030303,
+          "large_pct": 22.727272727272727
+        },
+        "10": {
+          "n": 39,
+          "bsl_pct": 2.564102564102564,
+          "large_pct": 23.076923076923077
+        },
+        "11": {
+          "n": 35,
+          "bsl_pct": 2.857142857142857,
+          "large_pct": 37.142857142857146
+        }
+      },
+      "side": {
+        "C": {
+          "n": 61,
+          "bsl_pct": 0.0,
+          "large_pct": 31.147540983606557
+        },
+        "MISSING": {
+          "n": 12,
+          "bsl_pct": 16.666666666666664,
+          "large_pct": 33.33333333333333
+        },
+        "P": {
+          "n": 67,
+          "bsl_pct": 2.9850746268656714,
+          "large_pct": 20.8955223880597
+        }
+      },
+      "bsl_ratio_to_base": 1.2302277432712214,
+      "large_ratio_to_base": 1.0989403179046289,
+      "downside_ratio": 1.1645840305879251,
+      "risk_rank": 9
+    },
+    "P7 ATR contraction": {
+      "n": 179,
+      "bsl_n": 2,
+      "bsl_pct": 1.1173184357541899,
+      "bsl_upper95_pct": 3.9817199258820706,
+      "large_adverse_n": 27,
+      "large_adverse_pct": 15.083798882681565,
+      "loss_le_5_n": 13,
+      "loss_le_5_pct": 7.262569832402235,
+      "loss_le_7_5_n": 3,
+      "loss_le_7_5_pct": 1.675977653631285,
+      "loss_le_10_n": 2,
+      "loss_le_10_pct": 1.1173184357541899,
+      "hard_adverse_pct": 7.82122905027933,
+      "worst_points": -12.94999999999999,
+      "average_losing_trade": -2.6919753086419735,
+      "month": {
+        "9": {
+          "n": 96,
+          "bsl_pct": 0.0,
+          "large_pct": 12.5
+        },
+        "10": {
+          "n": 44,
+          "bsl_pct": 0.0,
+          "large_pct": 18.181818181818183
+        },
+        "11": {
+          "n": 39,
+          "bsl_pct": 5.128205128205128,
+          "large_pct": 17.94871794871795
+        }
+      },
+      "side": {
+        "C": {
+          "n": 90,
+          "bsl_pct": 1.1111111111111112,
+          "large_pct": 12.222222222222221
+        },
+        "MISSING": {
+          "n": 3,
+          "bsl_pct": 0.0,
+          "large_pct": 33.33333333333333
+        },
+        "P": {
+          "n": 86,
+          "bsl_pct": 1.1627906976744187,
+          "large_pct": 17.441860465116278
+        }
+      },
+      "bsl_ratio_to_base": 0.4810946482066229,
+      "large_ratio_to_base": 0.6272073685157024,
+      "downside_ratio": 0.5541510083611626,
+      "risk_rank": 1
+    },
+    "P8 Adverse per minute": {
+      "n": 97,
+      "bsl_n": 1,
+      "bsl_pct": 1.0309278350515463,
+      "bsl_upper95_pct": 5.610499024289903,
+      "large_adverse_n": 27,
+      "large_adverse_pct": 27.835051546391753,
+      "loss_le_5_n": 13,
+      "loss_le_5_pct": 13.402061855670103,
+      "loss_le_7_5_n": 7,
+      "loss_le_7_5_pct": 7.216494845360824,
+      "loss_le_10_n": 1,
+      "loss_le_10_pct": 1.0309278350515463,
+      "hard_adverse_pct": 18.556701030927837,
+      "worst_points": -12.30000000000001,
+      "average_losing_trade": -3.460416666666665,
+      "month": {
+        "9": {
+          "n": 34,
+          "bsl_pct": 0.0,
+          "large_pct": 20.588235294117645
+        },
+        "10": {
+          "n": 32,
+          "bsl_pct": 3.125,
+          "large_pct": 28.125
+        },
+        "11": {
+          "n": 31,
+          "bsl_pct": 0.0,
+          "large_pct": 35.483870967741936
+        }
+      },
+      "side": {
+        "C": {
+          "n": 44,
+          "bsl_pct": 0.0,
+          "large_pct": 29.545454545454547
+        },
+        "MISSING": {
+          "n": 2,
+          "bsl_pct": 50.0,
+          "large_pct": 50.0
+        },
+        "P": {
+          "n": 51,
+          "bsl_pct": 0.0,
+          "large_pct": 25.49019607843137
+        }
+      },
+      "bsl_ratio_to_base": 0.4438966083968324,
+      "large_ratio_to_base": 1.157423906848564,
+      "downside_ratio": 0.8006602576226982,
+      "risk_rank": 3
+    },
+    "P9 Morning clock": {
+      "n": 108,
+      "bsl_n": 3,
+      "bsl_pct": 2.7777777777777777,
+      "bsl_upper95_pct": 7.850338875023636,
+      "large_adverse_n": 28,
+      "large_adverse_pct": 25.925925925925924,
+      "loss_le_5_n": 13,
+      "loss_le_5_pct": 12.037037037037036,
+      "loss_le_7_5_n": 8,
+      "loss_le_7_5_pct": 7.4074074074074066,
+      "loss_le_10_n": 3,
+      "loss_le_10_pct": 2.7777777777777777,
+      "hard_adverse_pct": 15.74074074074074,
+      "worst_points": -15.44999999999999,
+      "average_losing_trade": -4.459302325581393,
+      "month": {
+        "9": {
+          "n": 52,
+          "bsl_pct": 5.769230769230769,
+          "large_pct": 19.230769230769234
+        },
+        "10": {
+          "n": 31,
+          "bsl_pct": 0.0,
+          "large_pct": 38.70967741935484
+        },
+        "11": {
+          "n": 25,
+          "bsl_pct": 0.0,
+          "large_pct": 24.0
+        }
+      },
+      "side": {
+        "C": {
+          "n": 46,
+          "bsl_pct": 2.1739130434782608,
+          "large_pct": 30.434782608695656
+        },
+        "MISSING": {
+          "n": 7,
+          "bsl_pct": 0.0,
+          "large_pct": 14.285714285714285
+        },
+        "P": {
+          "n": 55,
+          "bsl_pct": 3.6363636363636362,
+          "large_pct": 23.636363636363637
+        }
+      },
+      "bsl_ratio_to_base": 1.1960547504025762,
+      "large_ratio_to_base": 1.0780395510976337,
+      "downside_ratio": 1.137047150750105,
+      "risk_rank": 8
+    },
+    "P10 Momentum quality": {
+      "n": 78,
+      "bsl_n": 4,
+      "bsl_pct": 5.128205128205128,
+      "bsl_upper95_pct": 12.456676547294489,
+      "large_adverse_n": 16,
+      "large_adverse_pct": 20.51282051282051,
+      "loss_le_5_n": 8,
+      "loss_le_5_pct": 10.256410256410255,
+      "loss_le_7_5_n": 7,
+      "loss_le_7_5_pct": 8.974358974358974,
+      "loss_le_10_n": 5,
+      "loss_le_10_pct": 6.41025641025641,
+      "hard_adverse_pct": 12.82051282051282,
+      "worst_points": -12.55000000000001,
+      "average_losing_trade": -4.441379310344832,
+      "month": {
+        "9": {
+          "n": 35,
+          "bsl_pct": 2.857142857142857,
+          "large_pct": 22.857142857142858
+        },
+        "10": {
+          "n": 26,
+          "bsl_pct": 7.6923076923076925,
+          "large_pct": 19.230769230769234
+        },
+        "11": {
+          "n": 17,
+          "bsl_pct": 5.88235294117647,
+          "large_pct": 17.647058823529413
+        }
+      },
+      "side": {
+        "C": {
+          "n": 24,
+          "bsl_pct": 4.166666666666666,
+          "large_pct": 25.0
+        },
+        "MISSING": {
+          "n": 4,
+          "bsl_pct": 25.0,
+          "large_pct": 25.0
+        },
+        "P": {
+          "n": 50,
+          "bsl_pct": 4.0,
+          "large_pct": 18.0
+        }
+      },
+      "bsl_ratio_to_base": 2.208101077666295,
+      "large_ratio_to_base": 0.8529543700992267,
+      "downside_ratio": 1.5305277238827608,
+      "risk_rank": 10
+    }
+  },
+  "children": {
+    "C1 P1 + momentum [20,30)": {
+      "n": 60,
+      "bsl_n": 0,
+      "bsl_pct": 0.0,
+      "bsl_upper95_pct": 6.017185214208986,
+      "large_adverse_n": 6,
+      "large_adverse_pct": 10.0,
+      "loss_le_5_n": 1,
+      "loss_le_5_pct": 1.6666666666666667,
+      "loss_le_7_5_n": 0,
+      "loss_le_7_5_pct": 0.0,
+      "loss_le_10_n": 0,
+      "loss_le_10_pct": 0.0,
+      "hard_adverse_pct": 3.3333333333333335,
+      "worst_points": -6.25,
+      "average_losing_trade": -1.341071428571425,
+      "month": {
+        "9": {
+          "n": 35,
+          "bsl_pct": 0.0,
+          "large_pct": 14.285714285714285
+        },
+        "10": {
+          "n": 16,
+          "bsl_pct": 0.0,
+          "large_pct": 6.25
+        },
+        "11": {
+          "n": 9,
+          "bsl_pct": 0.0,
+          "large_pct": 0.0
+        }
+      },
+      "side": {
+        "C": {
+          "n": 27,
+          "bsl_pct": 0.0,
+          "large_pct": 3.7037037037037033
+        },
+        "MISSING": {
+          "n": 2,
+          "bsl_pct": 0.0,
+          "large_pct": 0.0
+        },
+        "P": {
+          "n": 31,
+          "bsl_pct": 0.0,
+          "large_pct": 16.129032258064516
+        }
+      },
+      "bsl_ratio_to_base": 0.0,
+      "large_ratio_to_base": 0.41581525542337305,
+      "downside_ratio": 0.20790762771168653
+    },
+    "C2 P7 + ATR slope [-.010,-.001)": {
+      "n": 47,
+      "bsl_n": 0,
+      "bsl_pct": 0.0,
+      "bsl_upper95_pct": 7.5557604163996315,
+      "large_adverse_n": 3,
+      "large_adverse_pct": 6.382978723404255,
+      "loss_le_5_n": 0,
+      "loss_le_5_pct": 0.0,
+      "loss_le_7_5_n": 0,
+      "loss_le_7_5_pct": 0.0,
+      "loss_le_10_n": 0,
+      "loss_le_10_pct": 0.0,
+      "hard_adverse_pct": 0.0,
+      "worst_points": -3.5,
+      "average_losing_trade": -1.4499999999999953,
+      "month": {
+        "9": {
+          "n": 29,
+          "bsl_pct": 0.0,
+          "large_pct": 6.896551724137931
+        },
+        "10": {
+          "n": 9,
+          "bsl_pct": 0.0,
+          "large_pct": 11.11111111111111
+        },
+        "11": {
+          "n": 9,
+          "bsl_pct": 0.0,
+          "large_pct": 0.0
+        }
+      },
+      "side": {
+        "C": {
+          "n": 24,
+          "bsl_pct": 0.0,
+          "large_pct": 8.333333333333332
+        },
+        "P": {
+          "n": 23,
+          "bsl_pct": 0.0,
+          "large_pct": 4.3478260869565215
+        }
+      },
+      "bsl_ratio_to_base": 0.0,
+      "large_ratio_to_base": 0.2654139928234296,
+      "downside_ratio": 0.1327069964117148
+    },
+    "C3 P4 + green ticks = 6": {
+      "n": 18,
+      "bsl_n": 0,
+      "bsl_pct": 0.0,
+      "bsl_upper95_pct": 17.587922364665765,
+      "large_adverse_n": 2,
+      "large_adverse_pct": 11.11111111111111,
+      "loss_le_5_n": 0,
+      "loss_le_5_pct": 0.0,
+      "loss_le_7_5_n": 0,
+      "loss_le_7_5_pct": 0.0,
+      "loss_le_10_n": 0,
+      "loss_le_10_pct": 0.0,
+      "hard_adverse_pct": 0.0,
+      "worst_points": -2.0,
+      "average_losing_trade": -1.2499999999999918,
+      "month": {
+        "9": {
+          "n": 7,
+          "bsl_pct": 0.0,
+          "large_pct": 14.285714285714285
+        },
+        "10": {
+          "n": 7,
+          "bsl_pct": 0.0,
+          "large_pct": 14.285714285714285
+        },
+        "11": {
+          "n": 4,
+          "bsl_pct": 0.0,
+          "large_pct": 0.0
+        }
+      },
+      "side": {
+        "C": {
+          "n": 7,
+          "bsl_pct": 0.0,
+          "large_pct": 14.285714285714285
+        },
+        "P": {
+          "n": 11,
+          "bsl_pct": 0.0,
+          "large_pct": 9.090909090909092
+        }
+      },
+      "bsl_ratio_to_base": 0.0,
+      "large_ratio_to_base": 0.46201695047041447,
+      "downside_ratio": 0.23100847523520723
+    }
+  }
+}

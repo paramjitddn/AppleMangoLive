@@ -61,8 +61,8 @@ class LiveBslProtectionTests(LiveBslFixture, unittest.TestCase):
         self.publish(net=65, orders=(buy, parent), trades=self.entry_trades)
         self.assertTrue(self.service._pending)
         self.assertEqual(self.journal.state['orders']['bsl-1']['phase'], 'ACKNOWLEDGED')
-        self.assertIs(self.step('185').state, BslState.TRIGGERED)
-        self.assertEqual(self.journal.state['flatten']['reason'], BSL_EXIT)
+        self.assertIs(self.step('185').state, BslState.UNVERIFIED)
+        self.assertIsNone(self.journal.state['flatten'])
         self.assertTrue(self.trader.is_running)
         child = self.sell_row(None, 'stop-child', stop_at, quantity=65)
         child = dict(child, parentorderid='unrelated', price='187')
@@ -71,6 +71,8 @@ class LiveBslProtectionTests(LiveBslFixture, unittest.TestCase):
         child['parentorderid'] = 'stop-parent'
         self.publish(net=65, orders=(buy, parent, child), trades=self.entry_trades)
         self.assertEqual(self.journal.state['orders']['bsl-1']['triggered_order_id'], 'stop-child')
+        self.assertIs(self.step('185').state, BslState.TRIGGERED)
+        self.assertEqual(self.journal.state['flatten']['reason'], BSL_EXIT)
         with self.assertRaisesRegex(JournalError, 'Journal order outcome unresolved'):
             self.sell(65, 'competing-sell')
         self.journal.close()
@@ -105,7 +107,7 @@ class LiveBslProtectionTests(LiveBslFixture, unittest.TestCase):
         stop = self.stop_row(quantity=130)
         for changes in ({'triggerprice': '187'}, {'ordertag': None}):
             self.publish(net=130, orders=(self.entry_order, stop | changes), trades=self.entry_trades)
-            self.assertIs(self.step('193').state, BslState.PENDING)
+            self.assertIs(self.step('193').state, BslState.UNVERIFIED)
             self.assertIsNone(self.journal.state['orders']['bsl-1']['order_id'])
         self.publish(net=130, orders=(self.entry_order, stop), trades=self.entry_trades)
         self.assertIs(self.step('193').state, BslState.ARMED)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from typing import Any, Mapping, Optional
 
 from myQuant.live.angel_limit_placement import parse_angel_order_id
@@ -205,6 +206,11 @@ class BrokerAccountView:
         return cls(account_id, as_of, tuple(positions), tuple(orders), trades)
 
     def trade_reconciliation_blocker(self) -> Optional[str]:
+        return self._trade_reconciliation_blocker
+
+    @cached_property
+    def _trade_reconciliation_blocker(self) -> Optional[str]:
+        """Reconcile the immutable broker books once per account observation."""
         if self.trades is None:
             return "Broker trade book is unavailable or invalid"
         orders = {order.order_id: order for order in self.orders}

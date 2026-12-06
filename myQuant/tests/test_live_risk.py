@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -72,8 +73,15 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.assertGreater(recovered['remaining'], 0)
         self.assertTrue(recovered['warning'] and recovered['paused'])
         self.assertTrue(json.loads(self.journal.path.read_text())['daily_risk']['warning'])
+        self.sdk.return_value = {'status': True, 'data': {'orderid': 'protective-exit'}}
+        self.assertIs(self.sell(65, 'protective-exit').outcome, PlacementOutcome.ACKNOWLEDGED)
+        payload = self.sdk.call_args.args[0]
+        self.assertEqual((payload['transactiontype'], payload['quantity']), ('SELL', '65'))
+        self.assertTrue(self.trader.position_manager.daily_risk_status['paused'])
 
-    def test_partial_exit_restart_exact_budget_and_estimate_once_per_order(self):
+    def test_gui_allowance_partial_exit_and_restart_preserve_warning_and_exact_budget(self):
+        from myQuant.gui.noCamel1 import UnifiedTradingGUI
+
         self.risk.refresh(at=self.at, capital=self.cash())
         self.place_entry()
         self.sdk.return_value = {'status': True, 'data': {'orderid': 'sell-1'}}
@@ -93,13 +101,55 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.assertTrue(status['warning'] and status['paused'])
         self.assertTrue(self.trader.position_manager.confirmed_accounting_pending)
 
-        day = status['trading_date']
-        extended = self.risk.authorize_allowance(1_000, 'operator-1', day, at=self.at, mark=self.mark())
+        trader = self.trader
+        trader._live_risk = self.risk
+        trader.source.connection_generation = 1
+        trader._live_bid = Mock()
+        trader._live_bid.current.side_effect = lambda *_: self.mark()
+        trader._live_capital_event = None  # Opening capital was already journaled.
+        gui = SimpleNamespace(active_trader=trader, system_mode=Mock(),
+                              _cloud_daily_risk={'initialized': True, 'warning': False},
+                              _send_risk_command=Mock(), daily_risk_label=Mock(), live_daily_risk_label=Mock(),
+                              after=Mock(), _refresh_daily_risk_display=Mock())
+        gui.system_mode.get.return_value = 'CLOUD'
+        gui._daily_risk_target = lambda: UnifiedTradingGUI._daily_risk_target(gui)
+        gui._current_daily_risk = lambda: UnifiedTradingGUI._current_daily_risk(gui)
+
+        trader._recovery_needs_operator = True
+        reads = self.read.call_count
+        with patch('myQuant.gui.noCamel1.messagebox.askyesno', return_value=True):
+            UnifiedTradingGUI._acknowledge_daily_recovery(gui)
+            self.drain()
+            self.assertFalse(trader._recovery_needs_operator)
+            self.assertEqual(gui._current_daily_risk()['authorized_limit'], 5_000)
+            self.assertTrue(gui._current_daily_risk()['paused'])
+
+            with patch('myQuant.gui.noCamel1.simpledialog.askfloat', return_value=1_000):
+                UnifiedTradingGUI._authorize_daily_risk(gui)
+            self.assertEqual(self.journal.state['daily_risk']['extensions'], [])
+            self.drain()
+        gui._send_risk_command.assert_not_called()
+        self.assertEqual(self.read.call_count, reads)
+        self.assertEqual(self.sdk.call_count, 1)  # Only the earlier simulated SELL.
+        extended = gui._current_daily_risk()
         self.assertEqual((extended['authorized_limit'], extended['remaining']), (6_000, 800))
         self.assertTrue(extended['warning'])
         self.assertFalse(extended['paused'])
-        repeated = self.risk.authorize_allowance(1_000, 'operator-1', day, at=self.at, mark=self.mark())
-        self.assertEqual(len(repeated['extensions']), 1)
+        UnifiedTradingGUI._refresh_daily_risk_display(gui)
+        label = gui.live_daily_risk_label.configure.call_args.kwargs['text']
+        for expected in ('WARNING RETAINED', 'Original 5,000.00', 'Authorized 6,000.00', 'Left 800.00'):
+            self.assertIn(expected, label)
+
+        day = status['trading_date']
+        request_id = extended['extensions'][0]['request_id']
+        trader.request_daily_allowance(1_000, request_id, day)
+        self.drain()
+        self.assertEqual(len(self.journal.state['daily_risk']['extensions']), 1)
+        with self.assertLogs('myQuant.live.trader', 'WARNING') as logs:
+            trader.request_daily_allowance(2_000, request_id, day)
+            self.drain()
+        self.assertIn('used with a different amount', '\n'.join(logs.output))
+        self.assertEqual(gui._current_daily_risk()['authorized_limit'], 6_000)
 
         final_fill = dict(self.fill('sell-1', 'fill-c', 'SELL', 65, self.at), fillprice='188.00')
         trades = (*self.entry_trades, *partial_fills, final_fill)
@@ -116,10 +166,23 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
             validate_and_freeze_config(self.trader.config), self.trader.capital, contract_lot_size=65)
         self.trader.position_manager._save_checkpoint = Mock()
         self.risk = LiveRisk(self.trader, self.contract)
+        trader._live_risk = self.risk
         self.publish(net=0, orders=(), trades=())
-        missing = self.risk.refresh(at=self.at, capital=self.cash(95_000))
+        with self.assertLogs('myQuant.live.trader', 'WARNING') as logs:
+            trader.request_daily_allowance(2_000, 'conflicting-broker-state', day)
+            self.drain()
+        self.assertIn('Daily allowance rejected', '\n'.join(logs.output))
+        self.assertEqual(len(self.journal.state['daily_risk']['extensions']), 1)
+        with self.assertRaises(JournalError):
+            self.risk.entry_budget(at=self.at, capital=self.cash(95_000), entry_price='200',
+                                   adverse_exit_price='188')
+        missing = gui._current_daily_risk()
         self.assertFalse(missing['valuation_trusted'])
         self.assertTrue(missing['warning'])
+        UnifiedTradingGUI._refresh_daily_risk_display(gui)
+        label = gui.live_daily_risk_label.configure.call_args.kwargs['text']
+        for expected in ('WARNING RETAINED', 'ENTRIES PAUSED', 'Left unavailable', missing['blocker']):
+            self.assertIn(expected, label)
         self.publish(net=0, orders=orders, trades=(*trades, final_fill))
         recovered = self.risk.refresh(at=self.at, capital=self.cash(95_000))
         self.assertEqual((recovered['starting_capital'], recovered['remaining']), (100_000, 800))
@@ -135,6 +198,21 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         fits = self.risk.entry_budget(at=self.at, capital=self.cash(95_000), entry_price='200',
                                       adverse_exit_price='188.65')
         self.assertEqual(fits.max_quantity, 65)
+
+        self.at += timedelta(seconds=float(trader.config['feed_health']['max_reconciliation_staleness_sec']) + 1)
+        self.assertIsNone(trader.broker_account_view(self.at))
+        reads = self.read.call_count
+        self.sdk.reset_mock()
+        with self.assertLogs('myQuant.live.trader', 'WARNING') as logs:
+            trader.request_daily_allowance(2_000, 'stale-broker-state', day)
+            self.drain()
+        self.assertIn('Daily allowance rejected', '\n'.join(logs.output))
+        self.assertEqual(self.read.call_count, reads)
+        self.assertEqual(len(self.journal.state['daily_risk']['extensions']), 1)
+        with self.assertRaises(JournalError):
+            self.risk.entry_budget(at=self.at, capital=self.cash(95_000), entry_price='200',
+                                   adverse_exit_price='188.65')
+        self.sdk.assert_not_called()
 
     def test_stale_or_insufficient_bid_preserves_warning_and_blocks_valuation(self):
         self.risk.refresh(at=self.at, capital=self.cash())

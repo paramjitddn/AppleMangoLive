@@ -191,7 +191,12 @@ class DashboardTableBuilder:
         self.layout.ws.row_dimensions[self.layout.current_row].height = 35
         self.layout.advance_row(1, add_section_spacing=True)
     
-    def create_metrics_table(self, metrics_data: List[Tuple[str, Any]], title: str = "PERFORMANCE SUMMARY"):
+    def create_metrics_table(
+        self,
+        metrics_data: List[Tuple[str, Any]],
+        title: str = "PERFORMANCE SUMMARY",
+        columns: Tuple[int, int, int, int] = (3, 4, 8, 9),
+    ):
         """Create performance metrics table."""
         start_col, end_col = self.layout.get_usable_range()
         
@@ -213,15 +218,11 @@ class DashboardTableBuilder:
             row_metrics = metrics_data[i:i + metrics_per_row]
             
             for j, (label, value) in enumerate(row_metrics):
-                # Fixed column positions for better visibility (per user requirements)
-                # Left side: Label in C(3), Value in D(4)  
-                # Right side: Label in H(8), Value in I(9)
+                # Defaults use C/D and H/I; a footer can choose other columns.
                 if j == 0:  # Left side metrics
-                    label_col = 3  # Column C
-                    value_col = 4  # Column D
+                    label_col, value_col = columns[:2]
                 else:  # Right side metrics  
-                    label_col = 8  # Column H (moved from I)
-                    value_col = 9  # Column I (moved from L)
+                    label_col, value_col = columns[2:]
                 
                 # Metric label
                 label_cell = self.layout.ws.cell(row=self.layout.current_row, column=label_col, value=label)

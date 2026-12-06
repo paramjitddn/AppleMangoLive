@@ -1,0 +1,96 @@
+{
+  "coverage": {
+    "base_keys": 57,
+    "parent_keys": 61,
+    "shared_keys": 56,
+    "base_only": [
+      "ft-0509p2"
+    ],
+    "parent_only": [
+      "ft-1711c",
+      "ft-2011c",
+      "ft-2011p",
+      "ft-2111c",
+      "ft-2111p"
+    ]
+  },
+  "counts": {
+    "base_all_positions": 11884,
+    "base_all_projected": 1287,
+    "base_shared_positions": 11752,
+    "base_shared_projected": 1275,
+    "parent_all_positions": 4809,
+    "parent_shared_positions": 4528,
+    "shared_ratio": 3.5513725490196077
+  },
+  "durations": {
+    "base_all": {
+      "n": 11884,
+      "median_seconds": 75.0,
+      "mean_seconds": 73.5711040053854,
+      "p90_seconds": 106.0
+    },
+    "base_projected": {
+      "n": 1287,
+      "median_seconds": 75.0,
+      "mean_seconds": 73.58974358974359,
+      "p90_seconds": 108.0
+    },
+    "parent_all": {
+      "n": 4809,
+      "median_seconds": 75.0,
+      "mean_seconds": 63.77999584113121,
+      "p90_seconds": 88.0
+    },
+    "parent_shared": {
+      "n": 4528,
+      "median_seconds": 75.0,
+      "mean_seconds": 64.05631625441696,
+      "p90_seconds": 89.0
+    }
+  },
+  "parent_entry_classification": {
+    "counts": {
+      "censored_inside_base_position": 3553,
+      "exact_base_projected": 813,
+      "exact_base_unmatched": 160,
+      "base_flat_no_entry": 2
+    },
+    "pct": {
+      "censored_inside_base_position": 78.47,
+      "exact_base_projected": 17.95,
+      "exact_base_unmatched": 3.53,
+      "base_flat_no_entry": 0.04
+    }
+  },
+  "base_projected_entry_classification": {
+    "counts": {
+      "exact_parent_entry": 813,
+      "censored_inside_parent_position": 395,
+      "parent_flat_no_entry": 67
+    },
+    "pct": {
+      "exact_parent_entry": 63.76,
+      "censored_inside_parent_position": 30.98,
+      "parent_flat_no_entry": 5.25
+    }
+  },
+  "parent_reentry_idle": {
+    "repeat_n": 4472,
+    "median_seconds": 86.0,
+    "p25_seconds": 28.0,
+    "p75_seconds": 203.0,
+    "within_1s": 129,
+    "within_5s": 288,
+    "within_20s": 860,
+    "within_70s": 1994
+  },
+  "exact_metric_differences": {
+    "n": 973,
+    "ema_abs_median": 0.0,
+    "ema_abs_p90": 0.09867455027555823,
+    "recent_abs_median": 0.0,
+    "recent_abs_p90": 0.09999999999999432,
+    "atr_slope_abs_median": 6.245004513516506e-17
+  }
+}

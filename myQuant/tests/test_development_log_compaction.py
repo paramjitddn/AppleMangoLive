@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from myQuant.core.events import EntryDecision
 from myQuant.core.liveStrategy import ModularIntradayStrategy, analysis_logger
+from myQuant.core.preentry_market_window import PreentryMarketWindow
 from myQuant.live.serial_simulator import SerialSimulator
 from myQuant.utils.config_helper import RunProfile
 
@@ -53,6 +54,7 @@ class DevelopmentLogCompactionTests(unittest.TestCase):
         )
 
         strategy = object.__new__(ModularIntradayStrategy)
+        strategy._preentry_market_window = PreentryMarketWindow()
         with self.assertLogs(analysis_logger.name, level="INFO") as captured:
             strategy._log_avoid_rule_block_analysis(
                 timestamp=timestamp,
@@ -107,6 +109,7 @@ class DevelopmentLogCompactionTests(unittest.TestCase):
             "matched_entry_rule_id": "ENTRY_TEST_RULE",
         }
         strategy = object.__new__(ModularIntradayStrategy)
+        strategy._preentry_market_window = PreentryMarketWindow()
         first = EntryDecision(
             allowed=False,
             lots=0,

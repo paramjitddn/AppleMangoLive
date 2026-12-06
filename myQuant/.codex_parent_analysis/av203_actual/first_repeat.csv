@@ -1,0 +1,3 @@
+is_first_entry,positions,exit_legs,gross_pnl,commission,net_pnl,gross_points_sum,gross_winner_points,gross_loss_points,point_pf,gross_profit_currency,gross_loss_currency,currency_pf,win_rate_gross,large_loss_n,large_loss_pct,standalone_bsl_n,standalone_bsl_pct,mean_gross_points,median_gross_points
+False,134,217,47771.75,7562.32,40209.43,132.19666666666666,201.64666666666668,-69.44999999999999,2.9034797216222707,73960.25,-26188.5,2.824149913129809,0.7089552238805971,0,0.0,0,0.0,0.9865422885572138,0.9875
+True,64,106,9623.25,1514.27,8108.980000000001,74.025,104.32499999999999,-30.3,3.443069306930693,13562.25,-3939.0,3.4430693069306932,0.75,0,0.0,0,0.0,1.156640625,0.9875

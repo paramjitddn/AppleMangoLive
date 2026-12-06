@@ -137,6 +137,16 @@ def compute_number_of_lots(
         logger.exception("compute_number_of_lots failed")
         return 0
 
+
+def take_profit_quantity(position, available_quantity, fraction, *, final):
+    """Apply the existing whole-lot allocation to a take-profit leg."""
+    if final:
+        return available_quantity
+    total_lots = position.initial_quantity // position.lot_size
+    lots_to_exit = max(1, int(total_lots * fraction))
+    return min(lots_to_exit, available_quantity // position.lot_size) * position.lot_size
+
+
 class PositionType(Enum):
     LONG = "LONG"  # Only long supported
 
@@ -1021,6 +1031,10 @@ class PositionManager:
         self._execution_bindings[order.order_id] = binding
         self._confirmed_account_id = order.request.account_id
 
+    def confirmed_position(self, position_id: str) -> Optional[Position]:
+        """Return the confirmed-fill projection, including completed positions."""
+        return self._confirmed_positions.get(position_id)
+
     def apply_confirmed_execution(
         self, order: OrderObservation, execution: Fill, *,
         paper_charge: Optional[Decimal] = None, stop_distance: Optional[float] = None,
@@ -1892,15 +1906,9 @@ class PositionManager:
                     break
 
                 # --- Lot-Aligned TP Exit Calculation ---
-                if i < len(position.tp_levels) - 1:
-                    total_lots = position.initial_quantity // position.lot_size
-                    lots_to_exit = max(1, int(total_lots * tp_percentage))
-                    remaining_lots = available_quantity // position.lot_size
-                    if lots_to_exit > remaining_lots:
-                        lots_to_exit = remaining_lots
-                    exit_quantity = lots_to_exit * position.lot_size
-                else:
-                    exit_quantity = available_quantity  # Last TP: exit all truly remaining
+                exit_quantity = take_profit_quantity(
+                    position, available_quantity, tp_percentage, final=i == len(position.tp_levels) - 1,
+                )
                 
                 # Logging for verification
                 exit_lots = exit_quantity // position.lot_size if position.lot_size > 0 else exit_quantity

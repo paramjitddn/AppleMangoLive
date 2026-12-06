@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from myQuant.live.angel_buy_cancellation import AngelOrderCancellation
 from myQuant.live.angel_limit_placement import PlacementOutcome
 from myQuant.live.bsl_protection import BSL_EXIT
-from myQuant.live.stop_replacement import ReplaceStatus, advance_stop_replacement
+from myQuant.live.stop_replacement import ReplaceStatus, advance_protective_replacement
 from myQuant.tests.test_live_stop_repricing import LiveStopRepricingFixture
 
 
@@ -29,8 +29,8 @@ class LiveStopReplacementTests(LiveStopRepricingFixture, unittest.TestCase):
         self.assertEqual(self.pending()['phase'], 'REJECTED')
 
     def fallback(self, quote=None, *, refused=False, intent_id='bsl-replacement'):
-        return advance_stop_replacement(
-            self.trader, self.adapter, self.cancellation, stop_intent_id='bsl-1', replacement_intent_id=intent_id,
+        return advance_protective_replacement(
+            self.trader, self.adapter, self.cancellation, intent_id='bsl-1', replacement_intent_id=intent_id,
             contract=self.contract, at=self.at, quote=quote, max_quote_age_seconds=2, modification_unavailable=refused,
         )
 
@@ -61,7 +61,7 @@ class LiveStopReplacementTests(LiveStopRepricingFixture, unittest.TestCase):
             self.assertIs(waiting.status, ReplaceStatus.WAIT_CANCEL)
             self.assertEqual(waiting.quantity, 65)
             self.publish_released(net=65, status='cancelled', filledshares='65')
-            self.assertIs(self.fallback(self.quote('182')).status, ReplaceStatus.WAIT_CANCEL)
+            self.assertIs(self.fallback(self.quote('182')).status, ReplaceStatus.BLOCKED)
             self.assertIsNone(self.saved_plan()['settled_at'])
             old_quote = self.quote('183')
             self.publish_released(net=65, trades=fills, status='cancelled', filledshares='65')

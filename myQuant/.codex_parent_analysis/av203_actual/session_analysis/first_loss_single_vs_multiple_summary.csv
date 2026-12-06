@@ -1,0 +1,3 @@
+multiple_loss_session,first_loss_minute,gross_points,d_entry_atr,d_entry_atr_slope,d_entry_ema_gap_signed,d_adverse_points_recent_high,d_adverse_points_session_high,d_green_ticks,d_momentum_delta_last3,d_adverse_recent_velocity
+False,661.5,-1.425,0.24090870621428023,-0.00215474095176835,0.19366040239386706,6.825000000000003,10.375,7.0,10.0,-16.500003750001788
+True,698.0,-1.7,0.1941455463364787,0.0082186689387443,0.1818264193698837,5.899999999999999,9.15,6.0,10.0,-15.000007500003749

@@ -5,11 +5,16 @@ from enum import Enum
 import logging
 
 from myQuant.live.angel_limit_placement import PlacementOutcome, PlacementResult
-from myQuant.live.execution_contract import OrderKind, OrderRequest, Side, decimal_value, integer
+from myQuant.live.execution_contract import (
+    OrderKind, OrderRequest, Side, decimal_value, direct_tp1_target_intent, integer,
+)
+
+from myQuant.live.execution_journal import active_trade_orders, order_entry_intent
 
 logger = logging.getLogger(__name__)
 BSL_EXIT = 'BSL threshold breached'
 INITIAL_BSL = 'Base stop protection'
+INITIAL_BSL_REJECTED = 'Initial BSL rejected'
 TP1_RATCHET = 'TP1 ratchet protection'
 
 
@@ -62,14 +67,28 @@ def round_stop_trigger(price, tick):
     return (price / tick).to_integral_value(rounding=ROUND_CEILING) * tick
 
 
-def tp1_handoff_order_ids(state):
-    orders = state['orders']
-    targets = (orders.get(f"{action['tp1_handoff']['id']}/target")
-               for action in orders.values() if 'tp1_handoff' in action)
+def tp1_handoff_order_ids(state, entry_id=None):
+    entry_id = state['entry_claim'] if entry_id is None else entry_id
+    orders = {intent: action for intent, action in state['orders'].items()
+              if order_entry_intent(state, intent, action) == entry_id}
+    targets = {f"{action['tp1_handoff']['id']}/target" for action in orders.values() if 'tp1_handoff' in action}
+    direct = orders.get(entry_id, {}).get('direct_tp1')
+    if direct is not None:
+        targets.update(direct_tp1_target_intent(entry_id, attempt) for attempt in range(1, direct['attempt'] + 1))
     return {
-        action['order_id'] for action in targets
-        if action is not None and action['request']['reason'] == 'Take Profit 1'
-    } - {None}
+        action['order_id'] for intent, action in orders.items()
+        if intent in targets and action['request']['reason'] == 'Take Profit 1' and action['order_id'] is not None
+    }
+
+
+def tp1_executions(state, executions):
+    order_ids = tp1_handoff_order_ids(state)
+    return tuple(fill for fill in executions if fill.side is Side.SELL and fill.order_id in order_ids)
+
+
+def tp1_complete(state, entry, view):
+    allocation = entry.get('tp1_quantity')
+    return bool(allocation and sum(fill.quantity for fill in tp1_executions(state, view.trades)) == allocation)
 
 
 def broker_stop_progress(action, orders, quantity):
@@ -97,8 +116,9 @@ def broker_stop_progress(action, orders, quantity):
 
 
 def advance_bsl(
-    trader, placement, *, contract, at, intent_id, observed_price, effective_bsl_points, adaptive_bsl,
+    trader, placement, *, contract, at, intent_id, observed_price, effective_bsl_points, adaptive_bsl=False,
     tp1_quantity=0, current_stop=None, stop_limit_price=None, exit_limit_price=None, cancellation=None,
+    submit_initial_stop=None, arming_policy=None, stop_limit_gap=None,
 ):
     """Advance one protection decision with a trusted premium and supplied limit prices.
 
@@ -121,18 +141,15 @@ def advance_bsl(
         == (contract.symbol, contract.token, contract.exchange, 'INTRADAY')
     ), 0)
     orders = {order.order_id: order for order in view.orders}
-    pending = [action for action in state['orders'].values() if action['phase'] != 'TERMINAL']
+    trade_actions = active_trade_orders(state).values()
+    pending = [action for action in trade_actions if action['phase'] != 'TERMINAL']
     stop = next((action for action in pending if action['request']['kind'] == OrderKind.STOP_LIMIT.value), None)
     if stop is not None:
         progress = broker_stop_progress(stop, orders, exposure)
-        if progress.state is BslState.ARMED and view.trade_reconciliation_blocker():
-            return BslProgress(BslState.UNVERIFIED, exposure, progress.trigger)
         if progress.state is BslState.TRIGGERED and exposure > 0 and state['flatten'] is None:
-            trader._begin_flatten(BSL_EXIT)
+            trader._begin_flatten(BSL_EXIT, at=at)
             logger.warning('BSL triggered with %d units still long', exposure)
         return progress
-    if view.trade_reconciliation_blocker():
-        return BslProgress(BslState.UNVERIFIED, exposure)
     buy_pending = entry['phase'] != 'TERMINAL'
     if exposure == 0:
         settled = not pending and not view.completion_blockers()
@@ -157,7 +174,7 @@ def advance_bsl(
         tp1_orders = tp1_handoff_order_ids(state)
     else:
         tp1_orders = {
-            action['order_id'] for action in state['orders'].values()
+            action['order_id'] for action in trade_actions
             if action['request']['side'] == 'SELL' and action['request']['reason'] == 'Take Profit 1'
         }
     tp1_filled = sum(fill.quantity for fill in trader.position_manager.confirmed_executions
@@ -180,7 +197,7 @@ def advance_bsl(
     flatten = state['flatten']
     exit_due = premium <= trigger or (flatten is not None and flatten['reason'] == BSL_EXIT)
     if exit_due and flatten is None:
-        trader._begin_flatten(BSL_EXIT)
+        trader._begin_flatten(BSL_EXIT, at=at)
         logger.warning('BSL exit due with %d units still long', exposure)
     if buy_pending:
         return BslProgress(BslState.EXIT_DUE if exit_due else BslState.UNPROTECTED, exposure, trigger)
@@ -188,13 +205,16 @@ def advance_bsl(
         return BslProgress(BslState.EXIT_DUE if exit_due else BslState.PENDING, exposure, trigger)
     if flatten is not None and not exit_due:
         return BslProgress(BslState.UNPROTECTED, exposure, trigger)
-    arming_level = BslPolicy.from_risk(risk).arming_level(
+    policy = arming_policy if arming_policy is not None else BslPolicy.from_risk(risk)
+    arming_level = policy.arming_level(
         average, trigger, adaptive=adaptive_bsl, tp1_complete=tp1_complete, tick=contract.tick_size,
     )
     if not exit_due and arming_level is not None and premium > arming_level:
         return BslProgress(BslState.UNARMED, exposure, trigger)
 
     limit = exit_limit_price if exit_due else stop_limit_price
+    if not exit_due and limit is None and stop_limit_gap is not None and trigger > stop_limit_gap:
+        limit = trigger - stop_limit_gap
     if limit is None:
         return BslProgress(BslState.EXIT_DUE if exit_due else BslState.UNPROTECTED, exposure, trigger)
     if intent_id in state['orders']:
@@ -206,6 +226,9 @@ def advance_bsl(
         trigger_price=None if exit_due else trigger,
         reason=BSL_EXIT if exit_due else (TP1_RATCHET if tp1_complete else INITIAL_BSL),
     )
+    if request.reason == INITIAL_BSL and submit_initial_stop is not None:
+        submit_initial_stop(request, at)
+        return BslProgress(BslState.PENDING, exposure, trigger)
     submit = journal.submit_live_exit if exit_due else journal.submit_live_protection
     result = submit(placement, request, at=at, account_view=trader.broker_account_view,
                     request_refresh=lambda: trader.source.request_account_refresh(force=True))
