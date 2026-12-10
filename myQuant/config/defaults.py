@@ -1192,6 +1192,7 @@ PROFILE_CONFIG: Dict[str, Dict[str, Any]] = {
     },
     "STREAM_PAPER": {
         "run_profile": "STREAM_PAPER",
+        "paper_one_hour_limit": False,  # Optional limit from engine startup.
         "data_source": {
             "kind": "BROKER_STREAM",
             "exchange_type": "NFO",

@@ -25,7 +25,9 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Mapping, Optional
 
 import requests
-from websocket import ABNF, WebSocket, WebSocketException, WebSocketTimeoutException
+from websocket import (
+    ABNF, WebSocket, WebSocketBadStatusException, WebSocketException, WebSocketTimeoutException,
+)
 
 try:
     from SmartApi.smartWebSocketV2 import SmartWebSocketV2  # Capital 'A' - correct package name
@@ -41,6 +43,10 @@ logger = logging.getLogger(__name__)
 
 _MARKET_DATA_URL = "wss://smartapisocket.angelone.in/smart-stream"
 _MARKET_TLS_FAILURE = "Angel One market-data TLS certificate verification failed"
+_MARKET_CONNECTION_LIMIT = (
+    "Angel One refused the market-data WebSocket (HTTP 429). "
+    "Check the account's concurrent stream limit and close an unused stream before retrying."
+)
 
 _FEED_TYPE_MODES = {
     "LTP": 1,
@@ -129,7 +135,7 @@ class WebSocketTickStreamer:
         # Validate before starting a background WebSocket thread so an invalid
         # configuration cannot trigger an endless library reconnect loop.
         self.feed_mode = _resolve_feed_mode(self.feed_type)
-        self._verify_market_tls = run_profile == "STREAM_LIVE"
+        self._verify_market_tls = run_profile in ("STREAM_PAPER", "STREAM_LIVE")
         if on_tick is None:
             raise ValueError(
                 "WebSocketTickStreamer requires an engine-queue tick callback"
@@ -210,7 +216,11 @@ class WebSocketTickStreamer:
                 return str(subscription["symbol"])
         return ""
 
-    def _on_data(self, ws: Any, message: Any) -> None:
+    def _on_data(
+        self, ws: Any, message: Any, *, callback_ns: Optional[int] = None,
+    ) -> None:
+        if callback_ns is None:
+            callback_ns = time.perf_counter_ns()
         # Robustness priority: Process all ticks, always allow reconnection
         # Stop only when user explicitly confirms via GUI dialog
         if self._stop_requested:
@@ -253,6 +263,7 @@ class WebSocketTickStreamer:
                 "symbol": self._resolve_symbol(data),
                 "exchange": data.get("exchange", ""),
                 "raw": data,
+                "websocket_callback_ns": callback_ns,
             }
 
             if _pre_convergence_instrumentor:
@@ -279,6 +290,7 @@ class WebSocketTickStreamer:
 
     def _on_snap_quote_frame(self, ws, frame, data_type, _continue_flag):
         """Contain an isolated malformed binary frame before the SDK error handler."""
+        callback_ns = time.perf_counter_ns()
         sdk = self.ws
         if self._stop_requested or sdk is None or ws is not sdk.wsapp or data_type != 2:
             return
@@ -287,7 +299,7 @@ class WebSocketTickStreamer:
             if self.status_callback is not None:
                 self.status_callback("invalid_snap_quote_frame", {})
             return
-        self._on_data(ws, sdk._parse_binary_data(frame))
+        self._on_data(ws, sdk._parse_binary_data(frame), callback_ns=callback_ns)
 
     def _on_error(self, ws, error):
         if self._stop_requested:
@@ -346,9 +358,9 @@ class WebSocketTickStreamer:
             logger.info(f"WebSocket connection closed (code: {close_status_code})")
 
     def _run_verified_market_socket(self, sdk) -> None:
-        """Open live market data without delegating TLS or reconnect to the SDK."""
+        """Open broker market data with one owner for TLS and reconnects."""
         socket = None
-        certificate_failed = False
+        terminal_failure = None
         try:
             if self._stop_requested or sdk is not self.ws:
                 return
@@ -372,7 +384,12 @@ class WebSocketTickStreamer:
             self._on_open(socket)
             self._receive_verified_frames(sdk, socket)
         except ssl.SSLCertVerificationError:
-            certificate_failed = True
+            terminal_failure = _MARKET_TLS_FAILURE
+        except WebSocketBadStatusException as error:
+            if error.status_code == 429:
+                terminal_failure = _MARKET_CONNECTION_LIMIT
+            elif not self._stop_requested and sdk is self.ws:
+                logger.warning("[LIVE MARKET DATA] upgrade rejected status=%s", error.status_code)
         except Exception as error:
             if not self._stop_requested and sdk is self.ws:
                 logger.warning("[LIVE MARKET DATA] transport error=%s", type(error).__name__)
@@ -383,14 +400,14 @@ class WebSocketTickStreamer:
                 except OSError:
                     logger.warning("[LIVE MARKET DATA] socket cleanup failed")
             if sdk is self.ws and not self._stop_requested:
-                if certificate_failed:
+                if terminal_failure is not None:
                     self.running = False
                     self._stop_requested = True
-                    logger.error("[LIVE MARKET DATA] %s", _MARKET_TLS_FAILURE)
+                    logger.error("[LIVE MARKET DATA] %s", terminal_failure)
                     if self.error_callback is not None:
-                        self.error_callback(_MARKET_TLS_FAILURE)
+                        self.error_callback(terminal_failure)
                     elif self.status_callback is not None:
-                        self.status_callback("connection_failed", {"message": _MARKET_TLS_FAILURE})
+                        self.status_callback("connection_failed", {"message": terminal_failure})
                 else:
                     self._on_close(socket)
 

@@ -61,7 +61,7 @@ def _smooth_threshold(value: float, threshold: float, smoothness: float = 0.05) 
         # Linear interpolation in transition zone
         return (value - (threshold - smoothness)) / (2 * smoothness)
 
-from myQuant.utils.time_utils import is_within_session, apply_buffer_to_time
+from myQuant.utils.time_utils import is_within_session, apply_buffer_to_time, session_exit_cutoff
 from types import MappingProxyType
 from myQuant.utils.logger import HighPerfLogger, increment_tick_counter, get_tick_counter, format_tick_message, LoggingProfiler
 from myQuant.utils.config_helper import ConfigAccessor
@@ -874,6 +874,7 @@ class ModularIntradayStrategy:
         self.session_end = time(end_hour, end_min)
         self.start_buffer_minutes = self.config_accessor.get_session_param('start_buffer_minutes')
         self.end_buffer_minutes = self.config_accessor.get_session_param('end_buffer_minutes')
+        self._effective_session_end = session_exit_cutoff(config['session'])
         
         # L1 CACHE: Session times (bound-clock timezone safe)
         self.use_l1_session_cache = bool(
@@ -1507,7 +1508,7 @@ class ModularIntradayStrategy:
         telemetry = dict(getattr(decision, "telemetry", {}) or {})
         if bool(telemetry.get("entry_rule_matched")):
             self.entry_rule_match_count += 1
-        if "rule_match_funnel" in telemetry:
+        if "rule_match_funnel" in telemetry or telemetry.get("entry_rules_evaluated"):
             self.entry_funnel["entry_rule_evaluations"] += 1
             if bool(telemetry.get("entry_rule_matched")):
                 self.entry_funnel["entry_rule_matches"] += 1
@@ -1773,9 +1774,7 @@ class ModularIntradayStrategy:
         """
         effective_start = apply_buffer_to_time(
             self.session_start, self.start_buffer_minutes, is_start=True)
-        effective_end = apply_buffer_to_time(
-            self.session_end, self.end_buffer_minutes, is_start=False)
-        return effective_start, effective_end
+        return effective_start, self._effective_session_end
 
     def get_current_atr(self) -> Optional[float]:
         return self.signal_generator.get_current_atr()
@@ -1794,7 +1793,10 @@ class ModularIntradayStrategy:
         _, buffer_end = self.get_effective_session_times()
         
         if now.time() >= buffer_end:
-            return True, f"Session end buffer reached (current: {now.time().strftime('%H:%M:%S')}, buffer end: {buffer_end.strftime('%H:%M')}, market close: {self.session_end.strftime('%H:%M')}, buffer: {self.end_buffer_minutes}min)"
+            return True, (
+                f"Session exit cutoff reached at {buffer_end:%H:%M} "
+                f"({self.session_end:%H:%M} less {self.end_buffer_minutes} min)"
+            )
         
         return False, ""
 
@@ -6083,6 +6085,9 @@ class ModularIntradayStrategy:
             "decision_telemetry": dict(decision.telemetry or {}),
             "analysis_telemetry": analysis_telemetry,
         }
+        rule_audit = getattr(getattr(self, "entry_permission_engine", None), "pending_rule_audit", None)
+        if rule_audit is not None and rule_audit.entry_decision_id == decision_telemetry.get("entry_decision_id"):
+            self._pending_entry_analysis_event["_rule_audit"] = rule_audit
 
     def pop_pending_entry_analysis_event(
         self,
@@ -6236,6 +6241,60 @@ class ModularIntradayStrategy:
             label, reason, snap,
         )
 
+    def _avoid_rule_block_is_new(
+        self, timestamp, avoid_rule_ids, entry_classification, matched_entry_rule_id,
+        canonical_features, cache,
+    ) -> bool:
+        # The decision ID changes on every tick, so it cannot identify a
+        # repeated block.  Use rule identity plus a rounded canonical snapshot
+        # instead, allowing a new log when the market state materially changes.
+        def _dedupe_value(value: Any) -> Any:
+            if isinstance(value, (float, np.floating)):
+                return round(float(value), 3)
+            return value
+
+        dedupe_payload = {
+            "avoid_rule_ids": avoid_rule_ids,
+            "entry_classification": entry_classification,
+            "matched_entry_rule_id": matched_entry_rule_id,
+            "canonical_features": {
+                key: _dedupe_value(value)
+                for key, value in canonical_features.items()
+            },
+        }
+        dedupe_key = json.dumps(
+            dedupe_payload,
+            default=str,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cooldown = max(
+            0.0,
+            float(getattr(self, "avoid_rule_block_log_dedupe_seconds", 30.0)),
+        )
+        if cooldown > 0.0:
+            prune_after = max(cooldown * 4.0, 300.0)
+            stale_keys = []
+            for key, previous_timestamp in cache.items():
+                try:
+                    if (timestamp - previous_timestamp).total_seconds() > prune_after:
+                        stale_keys.append(key)
+                except Exception:
+                    stale_keys.append(key)
+            for key in stale_keys:
+                cache.pop(key, None)
+
+            previous_timestamp = cache.get(dedupe_key)
+            if previous_timestamp is not None:
+                try:
+                    elapsed = (timestamp - previous_timestamp).total_seconds()
+                except Exception:
+                    elapsed = cooldown
+                if 0.0 <= elapsed < cooldown:
+                    return False
+            cache[dedupe_key] = timestamp
+        return True
+
     def _log_avoid_rule_block_analysis(
         self,
         *,
@@ -6280,58 +6339,15 @@ class ModularIntradayStrategy:
             "side": telemetry.get("side"),
         }
 
-        # The decision ID changes on every tick, so it cannot identify a
-        # repeated block.  Use rule identity plus a rounded canonical snapshot
-        # instead, allowing a new log when the market state materially changes.
-        def _dedupe_value(value: Any) -> Any:
-            if isinstance(value, (float, np.floating)):
-                return round(float(value), 3)
-            return value
-
-        dedupe_payload = {
-            "avoid_rule_ids": avoid_rule_ids,
-            "entry_classification": telemetry.get("entry_classification"),
-            "matched_entry_rule_id": telemetry.get("matched_entry_rule_id"),
-            "canonical_features": {
-                key: _dedupe_value(value)
-                for key, value in canonical_features.items()
-            },
-        }
-        dedupe_key = json.dumps(
-            dedupe_payload,
-            default=str,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
         cache = getattr(self, "_avoid_rule_block_log_cache", None)
         if cache is None:
             cache = {}
             self._avoid_rule_block_log_cache = cache
-        cooldown = max(
-            0.0,
-            float(getattr(self, "avoid_rule_block_log_dedupe_seconds", 30.0)),
-        )
-        if cooldown > 0.0:
-            prune_after = max(cooldown * 4.0, 300.0)
-            stale_keys = []
-            for key, previous_timestamp in cache.items():
-                try:
-                    if (timestamp - previous_timestamp).total_seconds() > prune_after:
-                        stale_keys.append(key)
-                except Exception:
-                    stale_keys.append(key)
-            for key in stale_keys:
-                cache.pop(key, None)
-
-            previous_timestamp = cache.get(dedupe_key)
-            if previous_timestamp is not None:
-                try:
-                    elapsed = (timestamp - previous_timestamp).total_seconds()
-                except Exception:
-                    elapsed = cooldown
-                if 0.0 <= elapsed < cooldown:
-                    return
-            cache[dedupe_key] = timestamp
+        if not self._avoid_rule_block_is_new(
+            timestamp, avoid_rule_ids, telemetry.get("entry_classification"),
+            telemetry.get("matched_entry_rule_id"), canonical_features, cache,
+        ):
+            return
 
         event = {
             "event": "AVOID_RULE_BLOCK",
@@ -6623,20 +6639,13 @@ class ModularIntradayStrategy:
                     if block_telemetry.get("permission_source") == "AVOID_RULE"
                     else "EPE_BLOCK"
                 )
-                if block_label == "AVOID_RULE_BLOCK":
-                    self._log_avoid_rule_block_analysis(
-                        timestamp=timestamp,
-                        decision=decision,
+                if getattr(self.entry_permission_engine, "pending_rule_audit", None) is None:
+                    if block_label == "AVOID_RULE_BLOCK":
+                        self._log_avoid_rule_block_analysis(timestamp=timestamp, decision=decision)
+                    self._log_entry_dev_event(
+                        label=block_label, timestamp=timestamp, price=float(price_float),
+                        updated_tick=tick_dict, reason=str(decision.reason), decision=decision,
                     )
-                self._log_entry_dev_event(
-                    label=block_label,
-                    timestamp=timestamp,
-                    price=float(price_float),
-                    updated_tick=tick_dict,
-                    reason=str(decision.reason),
-                    decision=decision,
-                    every_n=1,
-                )
                 return TradingSignal(
                     action="HOLD",
                     timestamp=timestamp,
@@ -6666,15 +6675,16 @@ class ModularIntradayStrategy:
                 else "BUY_APPROVED_BASELINE_UNCLASSIFIED"
             )
 
-            self._log_entry_dev_event(
-                label=approval_label,
-                timestamp=timestamp,
-                price=float(price_float),
-                updated_tick=tick_dict,
-                reason=entry_decision_reason,
-                decision=self._pending_decision,
-                every_n=1,
-            )
+            if getattr(self.entry_permission_engine, "pending_rule_audit", None) is None:
+                self._log_entry_dev_event(
+                    label=approval_label,
+                    timestamp=timestamp,
+                    price=float(price_float),
+                    updated_tick=tick_dict,
+                    reason=entry_decision_reason,
+                    decision=self._pending_decision,
+                    every_n=1,
+                )
 
             return TradingSignal(
                 action="BUY",

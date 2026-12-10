@@ -87,14 +87,51 @@ separately approved market-hours comparison against Angel One FULL market
 data is still needed to verify the selected contract's real stream depth
 and the provisional age limit.
 
+### Entry permission diagnostics
+
+The engine owns EntryRules, AvoidRules, working BUY permission, and order
+actions. It hands the diagnostic writer the decision and frozen inputs after
+advancing order actions. The existing bounded telemetry worker builds the
+analysis records and writes a separate buffered section of the workbook
+SessionLog. Those records carry original event times and decision IDs.
+The executed-entry record is joined to the same entry decision. Completed
+workbook exports report whether the diagnostic drain succeeded.
+
+A saturated queue drops diagnostic records and counts the omissions. A
+write failure is recorded without changing trading decisions. The bounded
+diagnostic drain follows execution settlement and disconnect. The latency
+summary uses monotonic timings and records a tick ID for the peak of each
+stage. Permission evaluation, engine workflow and handoff, and writer wait
+and formatting/write have separate measurements.
+
+### One-hour Live Paper verification
+
+The GUI's **Stop Live Paper after 1 hour** setting is frozen at launch.
+The engine requests its normal orderly stop at one hour from startup or
+at the configured market cutoff, whichever comes first. Startup includes
+recovery and connection setup. Changing this run limit preserves paper
+checkpoint compatibility. Flattening still uses the existing completion
+checks, so an unresolved position can extend shutdown beyond the deadline.
+
+The existing exit-evidence JSONL records the frozen risk and feed settings,
+daily risk snapshots at start, policy transitions and finish, and feed
+health changes observed by the engine clock. The final records contain
+the stop reason, completion blockers and local transport latency. Percentiles
+and stage maxima use up to the latest 20,000 timed ticks. The longest observed
+callback gap uses all timed ticks. Per-tick exchange and engine timestamps
+remain available for measuring quote age. These observations use the existing
+market stream and simulated orders. Angel One order acknowledgements, fills
+and protective repricing require separate broker verification.
+
 ### Read-only quote diagnostic
 
 `python -m myQuant.tools.verify_market_quotes --help` shows the options.
 For an approved market-hours run, supply `--capture`, the exact
 `--symbol` and `--token` from the local Scrip Master, and the Windows
 connection's `--local-ip`, `--public-ip`, and `--mac-address` for the
-SmartAPI REST headers. The diagnostic uses the configured SmartAPI identity
-and its cached session. It does not issue or renew a session.
+SmartAPI REST headers. Set `--exit-quantity` to the number of units to check
+against the best bid. The default is one lot. Use a configured SmartAPI identity
+with a valid cached session.
 
 The diagnostic opens one verified market-data stream at a time, captures
 for 90 seconds, and makes at most 15 HTTPS FULL reads spaced at least six
@@ -103,9 +140,12 @@ FULL exchange second, receive-age statistics, skipped samples and the
 outcome of one controlled reconnect. A comparable sample needs a stable
 two-sided stream book across the full exchange second. A run needs five
 exact comparable samples and a successful reconnect to mark its depth
-comparison comparable. Age statistics describe the local capture sample.
-The report excludes credential headers, session tokens and client IP/MAC
-details.
+comparison comparable. The report records the selected contract, bid age,
+number of fresh bids covering the nominated exit quantity, and elapsed time
+from starting the controlled reconnect to the first fresh bid. These figures
+describe the local capture. `STREAM_HTTP_429_CONNECTION_LIMIT` means the
+market-data connection was refused and the capture stopped. The report
+excludes credential headers, session tokens and client IP/MAC details.
 
 Depth transitions are logged as `[LIVE BID]`, risk transitions as
 `[LIVE RISK]`, approved amounts as `[LIVE DAILY ALLOWANCE]`, and rejected

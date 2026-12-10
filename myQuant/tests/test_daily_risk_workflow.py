@@ -13,7 +13,7 @@ from myQuant.core.daily_risk import DailyRisk
 from myQuant.core.position_manager import PositionManager
 from myQuant.live.profiles.file_paper import DummyCapital
 from myQuant.live.trader import LiveTrader, OperatorEngineEvent
-from myQuant.utils.config_helper import RunProfile, create_config_from_defaults, validate_and_freeze_config
+from myQuant.utils.config_helper import RunProfile, create_config_from_defaults, freeze_config, validate_and_freeze_config
 from myQuant.utils.clock import configure_market_timezone, trading_date
 
 
@@ -26,9 +26,30 @@ def manager() -> PositionManager:
     return PositionManager(frozen, DummyCapital(frozen))
 
 
+def stream_paper_manager(path: Path, **risk_settings) -> PositionManager:
+    config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+    config['risk'].update(risk_settings)
+    frozen = freeze_config(config)
+    pm = PositionManager(frozen, DummyCapital(frozen), contract_lot_size=65)
+    pm._get_checkpoint_path = lambda: path
+    return pm
+
+
 class DailyRiskWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         configure_market_timezone('Asia/Kolkata')
+
+    def test_paper_runtime_limit_keeps_existing_position_checkpoint_compatible(self) -> None:
+        config = create_config_from_defaults(RunProfile.STREAM_PAPER)
+        config.pop("paper_one_hour_limit")
+        original = freeze_config(config)
+        pm = PositionManager(original, DummyCapital(original), contract_lot_size=65)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config["paper_one_hour_limit"] = enabled
+                frozen = freeze_config(config)
+                current = PositionManager(frozen, DummyCapital(frozen), contract_lot_size=65)
+                self.assertEqual(current.config_hash, pm.config_hash)
 
     def test_percentage_validation_rejects_missing_zero_nan_and_bool(self) -> None:
         for value in (0, -1, float('nan'), float('inf'), True, 101):
@@ -133,6 +154,51 @@ class DailyRiskWorkflowTests(unittest.TestCase):
             self.assertEqual(len(reader.daily_risk.state['extensions']), 1)
             with self.assertRaises(ValueError):
                 reader.authorize_daily_allowance(3001, 'same-request', trading_date(AT).isoformat(), AT)
+
+    def test_flat_paper_restart_with_trailing_off_preserves_same_day_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'checkpoint.json'
+            writer = stream_paper_manager(path, use_trail_stop=True)
+            position_id = writer.open_position('NIFTY', 200., AT, AT)
+            self.assertIsNotNone(position_id)
+            writer.close_position_full(position_id, 150., AT, 'loss', AT)
+            writer.authorize_daily_allowance(3000, 'morning-allowance', trading_date(AT).isoformat(), AT)
+            saved = path.read_bytes()
+
+            reader = stream_paper_manager(
+                path, use_trail_stop=False, trail_activation_points=0., trail_distance_points=0.,
+            )
+            self.assertNotEqual(reader.config_hash, writer.config_hash)
+            outcome = reader.initialize_recovery(AT + timedelta(hours=3))
+            self.assertFalse(outcome.needs_operator)
+            self.assertFalse(reader.use_trailing_stop)
+            self.assertFalse(reader.positions)
+            self.assertEqual(reader.completed_trades[0].trade_id, writer.completed_trades[0].trade_id)
+            self.assertEqual(reader.daily_realized_pnl(AT), writer.daily_realized_pnl(AT))
+            reader.refresh_daily_risk(AT + timedelta(hours=3))
+            self.assertEqual(reader.daily_risk_status, writer.daily_risk_status)
+            self.assertTrue(reader.daily_risk_status['warning'])
+            self.assertEqual(path.read_bytes(), saved)
+
+            changed_limit = stream_paper_manager(path, use_trail_stop=False, daily_loss_limit_percent=4.)
+            self.assertTrue(changed_limit.initialize_recovery(AT).needs_operator)
+            self.assertTrue(changed_limit.risk_recovery_blocked)
+            self.assertIsNone(changed_limit.daily_risk.state)
+            self.assertEqual(path.read_bytes(), saved)
+
+    def test_open_paper_checkpoint_still_requires_original_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'checkpoint.json'
+            writer = stream_paper_manager(path, use_trail_stop=True)
+            self.assertIsNotNone(writer.open_position('NIFTY', 200., AT, AT))
+            saved = path.read_bytes()
+
+            reader = stream_paper_manager(path, use_trail_stop=False)
+            outcome = reader.initialize_recovery(AT)
+            self.assertEqual(outcome.reason, 'CHECKPOINT_CONFIG_HASH_MISMATCH')
+            self.assertTrue(reader.risk_recovery_blocked)
+            self.assertFalse(reader.positions)
+            self.assertEqual(path.read_bytes(), saved)
 
     def test_untrusted_price_retains_last_loss_and_reports_uncertainty(self) -> None:
         pm = manager()

@@ -109,6 +109,7 @@ class ForwardTestResults:
         self.customfilename = customfilename  # Store custom filename
         self.gui_instance: Optional['UnifiedTradingGUI'] = None  # To hold a reference to the GUI application instance for log retrieval
         self.session_log_capture = None
+        self.file_output_directory = None
         # 🔍 DEBUG: Log what dialog_text we received
         logger.info(f"🔍 ForwardTestResults.__init__ - dialog_text type: {type(dialog_text)}, length: {len(dialog_text) if dialog_text else 0}")
 
@@ -151,11 +152,8 @@ class ForwardTestResults:
             detected_mode = "data"
 
             results_dir = str(
-                RUNTIME_DATA_DIR
-                / "results"
-                / "Forward Test"
-                / "data"
-                / "Analysis"
+                getattr(self, "file_output_directory", None)
+                or RUNTIME_DATA_DIR / "results" / "Forward Test" / "data" / "Analysis"
             )
 
             logger.info("Path detection: Using data simulation mode")
@@ -430,6 +428,11 @@ class ForwardTestResults:
                         if cell.value == "session_log_source":
                             metadata_sheet.cell(2, cell.column, "complete_capture_v1")
                             break
+                    diagnostics_complete = getattr(self.session_log_capture, "entry_diagnostics_complete", None)
+                    if isinstance(diagnostics_complete, bool):
+                        column = metadata_sheet.max_column + 1
+                        metadata_sheet.cell(1, column, "entry_diagnostics_complete")
+                        metadata_sheet.cell(2, column, diagnostics_complete)
                 
                 # ----------------------------------------------------------
                 # State-vs-Outcome Scorecard

@@ -60,4 +60,4 @@ def validate_order(request: OrderRequest):
     if not time(9, 15) <= local.time() < nifty_close(local, contract.expiry):
         raise ValueError('Order outside the normal NFO session; AMO is disabled')
     if request.side == Side.BUY and local.time() >= time(15, 20):
-        raise ValueError('New intraday entries blocked at the published broker cutoff')
+        raise ValueError('Angel One adapter BUY cutoff is 15:20 IST')

@@ -14,6 +14,7 @@ from openpyxl import Workbook, load_workbook
 from myQuant.live.forward_test_results import ForwardTestResults
 from myQuant.live.runtime_composition import PRODUCTION_FACTORIES, build_runtime_components
 from myQuant.live.session_log_capture import SessionLogCapture
+from myQuant.live.serial_simulator import SerialSimulator
 from myQuant.live.trader import LiveTrader
 from myQuant.tools.empirical_rule_analysis.analyzer import (
     _read_entry_evidence, _read_trades, _workbook_schema_errors,
@@ -63,6 +64,38 @@ class ForwardResultsHygieneTests(unittest.TestCase):
              patch("myQuant.live.forward_test_results.append_rules_worksheet"):
             filename = exporter.export_to_excel()
         return exporter, load_workbook(filename, data_only=True)
+
+    def test_isolated_diagnostics_merge_with_workbook_and_flag_incomplete(self):
+        with TemporaryDirectory() as directory:
+            capture = SessionLogCapture()
+            try:
+                capture._handler.handle(logging.LogRecord(
+                    "hygiene", logging.INFO, __file__, 1, "engine log", (), None
+                ))
+                capture.append_entry_diagnostic(
+                    '2026-12-04T10:00:00+05:30 [INFO] strategy: [EPE_RULE_FUNNEL] '
+                    '{"entry_decision_id":"D1","selected_rule_id":"R1"}'
+                )
+                capture.append_entry_diagnostic(
+                    '2026-12-04T10:00:01+05:30 [INFO] trader: [ENTRY_ANALYSIS] '
+                    '{"decision_telemetry":{"entry_decision_id":"D1","matched_entry_rule_id":"R1",'
+                    '"entry_atr":0.3},"analysis_telemetry":{}}'
+                )
+                capture.entry_diagnostics_complete = False
+                with capture._diagnostics_lock:
+                    self.assertIn("engine log", capture.read_text())
+                    self.assertIn("ENTRY_DIAGNOSTICS_SNAPSHOT_INCOMPLETE", capture.read_text())
+                _, book = self._export(capture, directory)
+                try:
+                    metadata = list(book["Run Metadata"].values)
+                    self.assertIs(dict(zip(*metadata))["entry_diagnostics_complete"], False)
+                    evidence, counts = _read_entry_evidence(book)
+                    self.assertEqual(counts["json_errors"], 0)
+                    self.assertEqual(evidence["D1"]["entry_atr"], 0.3)
+                finally:
+                    book.close()
+            finally:
+                capture.close()
 
     def test_log_snapshot_survives_preview_limits_and_excel_cell_limit(self):
         capture = SessionLogCapture()
@@ -218,6 +251,63 @@ class ForwardResultsHygieneTests(unittest.TestCase):
                         capture.close()
         finally:
             logger.setLevel(old_level)
+
+    def test_serial_file_paper_exports_worker_evidence_and_long_records(self):
+        root = logging.getLogger()
+        old_level = root.level
+        self.addCleanup(root.setLevel, old_level)
+        root.setLevel(logging.INFO)
+        with TemporaryDirectory() as directory:
+            input_path = Path(directory) / "source.csv"
+            input_path.write_text(
+                "timestamp,price,volume\n"
+                "2026-08-07T09:16:00+05:30,200,0\n"
+                "2026-08-07T09:16:01+05:30,201,0\n",
+                encoding="utf-8",
+            )
+            config = create_config_from_defaults(RunProfile.FILE_PAPER)
+            config["performance"]["instrumentation_enabled"] = False
+            config["data_source"]["filepath"] = str(input_path)
+            output_path = Path(directory) / "per-file"
+            simulator = SerialSimulator(
+                folder_path=directory, frozen_config=validate_and_freeze_config(config),
+                dialog_text="serial logging test", output_dir=directory,
+                trader_output_dir=str(output_path),
+            )
+            long_summary = {"payload": "x" * 70000}
+            run_loop = LiveTrader._run_engine_loop
+
+            def loop(trader):
+                logging.getLogger("myQuant.serial_test").warning(
+                    "[SERIAL_LONG_RECORD] %s", json.dumps(long_summary),
+                )
+                trader.enqueue_entry_telemetry({
+                    "timestamp": "2026-08-07T09:16:00+05:30",
+                    "decision_telemetry": {"entry_decision_id": "D-SERIAL", "entry_atr": 0.3},
+                    "analysis_telemetry": {},
+                })
+                return run_loop(trader)
+
+            with patch.object(LiveTrader, "_run_engine_loop", loop), \
+                    patch("socket.socket.connect", side_effect=AssertionError("serial test must stay offline")):
+                result = simulator._run_single_file(input_path, 1)
+            self.assertTrue(result["success"])
+            artifact, = output_path.glob("*.xlsx")
+            workbook = load_workbook(artifact, read_only=True, data_only=True)
+            try:
+                metadata = list(workbook["Run Metadata"].values)
+                status = dict(zip(metadata[0], metadata[1]))
+                self.assertEqual(status["session_log_source"], "complete_capture_v1")
+                self.assertIs(status["entry_diagnostics_complete"], True)
+                records = ["".join(str(value) for value in row if value is not None)
+                           for row in workbook["SessionLog"].values]
+                line, = [r for r in records if "[SERIAL_LONG_RECORD] " in r]
+                self.assertEqual(json.loads(line.split("[SERIAL_LONG_RECORD] ", 1)[1]), long_summary)
+                evidence, counts = _read_entry_evidence(workbook)
+                self.assertEqual(counts["json_errors"], 0)
+                self.assertEqual(evidence["D-SERIAL"]["entry_atr"], 0.3)
+            finally:
+                workbook.close()
 
     def test_file_paper_engine_exports_its_full_session_log(self):
         root_logger = logging.getLogger()

@@ -43,6 +43,7 @@ class LiveBidTests(LiveSellFixture, unittest.TestCase):
         self.stream.ws = object.__new__(SmartWebSocketV2)
         self.market_socket = self.stream.ws.wsapp = Mock()
         self.broker_adapter = BrokerAdapter.__new__(BrokerAdapter)
+        self.broker_adapter.params = trader.config
         self.broker_adapter.connection_event_callback = trader._enqueue_connection_event
         self.stream.status_callback = self.broker_adapter._on_websocket_status
         self.connection('SUBSCRIBED', 1)
@@ -115,6 +116,42 @@ class LiveBidTests(LiveSellFixture, unittest.TestCase):
         self.assertTrue(self.journal.state['daily_risk']['warning'])
         self.assertEqual(self.health_reason, 'LIVE_BID_READY')
         self.assertEqual((self.read.call_count, self.funds.call_count), reads)
+        self.sdk.assert_not_called()
+
+    def test_late_tick_reports_transport_hops_once_per_burst(self):
+        adapter = self.broker_adapter
+        adapter._connection_subscribed = True
+        adapter._broker_tick_count = 0
+        adapter.tick_logging_enabled = True
+        adapter.tick_writer = Mock()
+        adapter.on_tick_callback = self.trader._enqueue_raw_tick_event
+        self.stream.on_tick = adapter._handle_websocket_tick
+
+        def send(sequence, age):
+            exchange_at = self.at - timedelta(seconds=age)
+            start_ns = sequence * 1_000_000_000
+            with patch('time.perf_counter_ns',
+                       side_effect=(start_ns, start_ns + 200_000_000, start_ns + 500_000_000)):
+                self.tick(sequence=sequence, timestamp=int(exchange_at.timestamp() * 1000))
+
+        with patch('myQuant.live.trader.logger.warning') as warn:
+            send(1, 26)
+            send(2, 25)
+            send(3, 0)
+            self.at += timedelta(seconds=27)
+            send(4, 26)
+
+        reports = [call.args[0] % call.args[1:] for call in warn.call_args_list
+                   if call.args[0].startswith('[LATE MARKET TICK]')]
+        self.assertEqual(len(reports), 2)
+        self.assertIn('sequence=1 ', reports[0])
+        self.assertIn('sequence=4 ', reports[1])
+        self.assertIn('exchange_to_callback_ms=25500.000', reports[0])
+        self.assertIn('callback_to_queue_ms=200.000', reports[0])
+        self.assertIn('queue_to_engine_ms=300.000', reports[0])
+        self.assertIn('exchange_to_engine_ms=26000.000', reports[0])
+        self.assertEqual(adapter.tick_writer.writerow.call_count, 4)
+        self.assertEqual(self.health_reason, 'LIVE_BID_STALE')
         self.sdk.assert_not_called()
 
     def test_malformed_or_wrong_contract_tick_leaves_last_good_bid_within_age_budget(self):

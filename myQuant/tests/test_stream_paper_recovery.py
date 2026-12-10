@@ -218,9 +218,13 @@ class StreamPaperRecoveryTests(unittest.TestCase):
         trader._run_engine_loop = Mock()
         trader._finalize_session = Mock()
 
-        with patch("myQuant.live.trader.runtime_now", return_value=aware_at(9, 1)):
+        trader.config["paper_one_hour_limit"] = True
+        with patch("myQuant.live.trader.runtime_now", return_value=aware_at(9, 1)), patch(
+            "myQuant.live.trader.time.monotonic", return_value=10.0,
+        ):
             trader.start()
 
+        self.assertEqual(trader._paper_run_deadline, 3610.0)
         trader.position_manager.initialize_recovery.assert_called_once_with(aware_at(9, 1))
         trader._reconcile_recovery.assert_called_once_with(recovery)
         trader.capital.bind_connection.assert_not_called()

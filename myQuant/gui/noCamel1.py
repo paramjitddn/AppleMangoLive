@@ -92,7 +92,7 @@ from myQuant.live.runtime_composition import (
 )
 from myQuant.live.forward_test_results import ForwardTestResults
 
-from myQuant.config.defaults import DEFAULT_CONFIG, RUNTIME_DATA_DIR
+from myQuant.config.defaults import DEFAULT_CONFIG, PROFILE_CONFIG, RUNTIME_DATA_DIR
 from myQuant.utils.cloud_artifacts import download_and_acknowledge_manifest
 from myQuant.utils.logger import (
     MarketTimeFormatter,
@@ -100,6 +100,7 @@ from myQuant.utils.logger import (
     setup_from_config,
 )
 from myQuant.utils.clock import now
+from myQuant.utils.time_utils import session_exit_cutoff
 
 # Build, validate and freeze the canonical config (FAIL-FAST if defaults are invalid).
 # This ensures setup_from_config receives a proper MappingProxyType.
@@ -790,6 +791,9 @@ class UnifiedTradingGUI(tk.Tk):
         self.ft_session_start_min = tk.StringVar(value=str(session_config['start_min']))
         self.ft_session_end_hour = tk.StringVar(value=str(session_config['end_hour']))
         self.ft_session_end_min = tk.StringVar(value=str(session_config['end_min']))
+        self.ft_one_hour_paper = tk.BooleanVar(
+            value=PROFILE_CONFIG[RunProfile.STREAM_PAPER.value]["paper_one_hour_limit"],
+        )
         self.ft_auto_stop_enabled = tk.BooleanVar(value=True)  # Default safety feature
         self.ft_max_trades_per_day = tk.StringVar(value=str(risk_config['max_positions_per_day']))
         self.ft_max_loss_per_day = tk.StringVar(value="500")  # UI-specific default
@@ -3343,6 +3347,9 @@ class UnifiedTradingGUI(tk.Tk):
         warmup_frame.pack(fill='x', padx=10, pady=5)
         ttk.Label(warmup_frame, text="Startup Warmup (minutes):").pack(side='left')
         ttk.Entry(warmup_frame, textvariable=self.ft_startup_warmup_minutes, width=8).pack(side='left', padx=5)
+        ttk.Checkbutton(
+            session_frame, text="Stop Live Paper after 1 hour", variable=self.ft_one_hour_paper,
+        ).pack(anchor="w", padx=10, pady=5)
 
         # Trade Blocks Section
         trade_blocks_widget = self._build_trade_blocks_section(session_frame)
@@ -5803,6 +5810,8 @@ class UnifiedTradingGUI(tk.Tk):
             )
 
         config_dict = create_config_from_defaults(selected_profile)
+        if selected_profile is RunProfile.STREAM_PAPER:
+            config_dict["paper_one_hour_limit"] = self.ft_one_hour_paper.get()
         
         # 1. INSTRUMENT SELECTION (Primary - determines lot_size from SSOT)
         selected_instrument = self.ft_instrument_type.get()
@@ -7796,24 +7805,24 @@ class UnifiedTradingGUI(tk.Tk):
                 details = ("Broker account verified flat and settled."
                            if trader.wait_until_stopped(timeout=0) else "Startup did not complete.")
             self._update_ft_result_box(f"Live rehearsal stopped. {details}\n", "live")
-        elif trader.last_export_path:
-            self._update_ft_result_box(
-                "Workbook exported:\n"
-                f"  {trader.last_export_path}\n",
-                "live",
-            )
-        elif trader.finalization_errors:
-            self._update_ft_result_box(
-                "Session ended with finalization errors:\n"
-                + "\n".join(f"  {error}" for error in trader.finalization_errors)
-                + "\n",
-                "live",
-            )
         else:
-            self._update_ft_result_box(
-                "Session ended before a workbook could be created.\n",
-                "live",
-            )
+            if trader.last_export_path:
+                self._update_ft_result_box(
+                    f"Workbook exported:\n  {trader.last_export_path}\n",
+                    "live",
+                )
+            if trader.finalization_errors:
+                self._update_ft_result_box(
+                    "Session ended with finalization errors:\n"
+                    + "\n".join(f"  {error}" for error in trader.finalization_errors)
+                    + "\n",
+                    "live",
+                )
+            elif not trader.last_export_path:
+                self._update_ft_result_box(
+                    "Session ended before a workbook could be created.\n",
+                    "live",
+                )
 
         self._update_ft_status(
             connection="Disconnected",
@@ -7956,7 +7965,16 @@ class UnifiedTradingGUI(tk.Tk):
 
         # 1. SESSION & INSTRUMENT
         add_item("SESSION & INSTRUMENT", f"{instr['symbol']} ({instr['exchange']})")
-        add_item("Session Timing", f"{session['start_hour']:02d}:{session['start_min']:02d} to {session['end_hour']:02d}:{session['end_min']:02d}", False)
+        add_item("Session start", f"{session['start_hour']:02d}:{session['start_min']:02d}", False)
+        add_item(
+            "Session exit cutoff",
+            f"{session_exit_cutoff(session):%H:%M} ({session['end_hour']:02d}:{session['end_min']:02d} "
+            f"less {session['end_buffer_minutes']} min, {session['timezone']})",
+            False,
+        )
+        if config["run_profile"] == "STREAM_PAPER":
+            paper_limit = "1 hour from engine startup" if config.get("paper_one_hour_limit") else "Off"
+            add_item("Live Paper run limit", paper_limit, False)
         add_item("Startup Warmup", f"{session['startup_warmup_minutes']} minutes", False)
         if session['trade_block_enabled']:
             blocks = [f"{b['start_hour']:02d}:{b['start_min']:02d}-{b['end_hour']:02d}:{b['end_min']:02d}" for b in session['trade_blocks']]
@@ -7976,6 +7994,7 @@ class UnifiedTradingGUI(tk.Tk):
             )
         per_trade_cap = risk['risk_per_trade_percent']
         add_item("Per-trade sizing cap", "Off" if float(per_trade_cap) == 0 else f"{per_trade_cap}%", False)
+        add_item("Daily loss cap", f"{risk['daily_loss_limit_percent']}% of starting capital", False)
         add_item("Daily Limits", f"Max {risk['max_positions_per_day']} trades", False)
         
         # SL and TP

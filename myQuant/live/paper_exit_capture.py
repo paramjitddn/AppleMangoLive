@@ -1,4 +1,5 @@
 """Buffered, observational companion to the Live Paper replay CSV."""
+from collections import deque
 from decimal import Decimal
 import json
 import logging
@@ -8,10 +9,12 @@ from pathlib import Path
 from myQuant.live.bsl_protection import round_stop_trigger
 from myQuant.live.live_bid import decode_snap_quote_depth
 from myQuant.utils.cloud_artifacts import pending_path, unique_final_path
+from myQuant.utils.time_utils import session_exit_cutoff
 
 
 logger = logging.getLogger(__name__)
 REFERENCE_LIMIT_GAP = Decimal("1")
+MAX_LATENCY_SAMPLES = 20_000
 
 
 class PaperExitCapture:
@@ -28,6 +31,15 @@ class PaperExitCapture:
         self.exit_count = 0
         self.trades_seen = len(position_manager.completed_trades)
         self.position_state = None
+        self._risk_key = None
+        self._minimum_remaining = None
+        self._feed_key = None
+        self._transport_samples = deque(maxlen=MAX_LATENCY_SAMPLES)
+        self._transport_total = 0
+        self._last_callback = None
+        self._max_callback_gap_ns = None
+        self._late_ticks = 0
+        self._future_ticks = 0
         self._write(
             "session", schema=1, profile="STREAM_PAPER", symbol=contract.symbol, token=contract.token,
             feed=config["data_source"]["feed_type"], price_unit="INR",
@@ -35,6 +47,15 @@ class PaperExitCapture:
             reference_stop_limit_gap=float(REFERENCE_LIMIT_GAP), executions="simulated",
             daily_loss_limit_percent=config["risk"]["daily_loss_limit_percent"],
             risk_per_trade_percent=config["risk"]["risk_per_trade_percent"],
+            market_cutoff=session_exit_cutoff(config["session"]).isoformat(timespec="minutes"),
+            market_timezone=config["session"]["timezone"],
+            paper_one_hour_limit=config.get("paper_one_hour_limit", False),
+            warmup_minutes=config["session"]["startup_warmup_minutes"],
+            cascading_cts_enabled=config["risk"]["cascading_cts_enabled"],
+            trailing_stop_enabled=config["risk"]["use_trail_stop"],
+            max_clock_delta_sec=config["feed_health"]["max_clock_delta_sec"],
+            max_entry_price_age_sec=config["feed_health"]["max_price_staleness_sec_entry"],
+            max_exit_price_age_sec=config["feed_health"]["max_price_staleness_sec_monitor"],
         )
         if self.stream is not None:
             logger.info("[PAPER EXIT CAPTURE] Recording path=%s", self.path)
@@ -52,8 +73,24 @@ class PaperExitCapture:
                 logger.exception("[PAPER EXIT CAPTURE] Could not close incomplete evidence")
             self.stream = None
 
-    def record_tick(self, tick, health, position_id):
+    def record_tick(self, tick, health, position_id, market_timing_ns=None):
+        if self.stream is None:
+            return
         self.tick_count += 1
+        if tick.identity_valid and tick.exchange_ts is not None and not tick.clock_valid:
+            if tick.ingest_ts >= tick.exchange_ts:
+                self._late_ticks += 1
+            else:
+                self._future_ticks += 1
+        if market_timing_ns is not None:
+            callback, queued, engine = market_timing_ns
+            if callback <= queued <= engine:
+                self._transport_samples.append((queued - callback, engine - queued))
+                self._transport_total += 1
+                if self._last_callback is not None and callback >= self._last_callback:
+                    gap = callback - self._last_callback
+                    self._max_callback_gap_ns = max(self._max_callback_gap_ns or 0, gap)
+                self._last_callback = max(self._last_callback or callback, callback)
         raw = tick.raw
         mode = raw.get("subscription_mode")
         bid_price = bid_quantity = None
@@ -91,6 +128,44 @@ class PaperExitCapture:
             bid_status=status, best_bid=bid_price, best_bid_quantity=bid_quantity, **circuit_prices,
         )
 
+    def record_feed_health(self, health, position_id):
+        if self.stream is None:
+            return
+        key = (health.connection_generation, health.entry_allowed, health.entry_reason,
+               health.price_exit_allowed, health.operator_critical, position_id)
+        if key == self._feed_key:
+            return
+        self._feed_key = key
+        self._write(
+            "feed_health", observed_at=health.as_of.isoformat(), position_id=position_id,
+            connection_generation=health.connection_generation, entry_allowed=health.entry_allowed,
+            entry_reason=health.entry_reason, price_exit_allowed=health.price_exit_allowed,
+            operator_critical=health.operator_critical, critical_reason=health.critical_reason,
+        )
+
+    def record_risk(self, at, *, stage="change"):
+        if self.stream is None:
+            return
+        status = self.manager.daily_risk_status
+        remaining = status.get("remaining")
+        if status.get("valuation_trusted") and remaining is not None:
+            if self._minimum_remaining is None or remaining < self._minimum_remaining:
+                self._minimum_remaining = remaining
+        open_positions = len(self.manager.positions)
+        key = (status.get("trading_date"), status.get("initialized"), status.get("warning"),
+               status.get("paused"), status.get("valuation_trusted"),
+               status.get("authorized_limit"), status.get("reason"), open_positions)
+        if stage == "change" and key == self._risk_key:
+            return
+        self._risk_key = key
+        realized = self.manager.daily_realized_pnl(at) if at is not None and status.get("initialized") else None
+        self._write(
+            "daily_risk", stage=stage, risk_at=at.isoformat() if at is not None else None,
+            open_positions=open_positions, realized_net_pnl=realized,
+            open_loss_pnl=status["assessed_pnl"] - realized if realized is not None else None,
+            minimum_trusted_remaining_observed=self._minimum_remaining, **status,
+        )
+
     def record_position(self, position_id, at, *, tick=None):
         observed_at = at.isoformat() if at is not None else None
         for trade in self.manager.completed_trades[self.trades_seen:]:
@@ -98,7 +173,8 @@ class PaperExitCapture:
             self._write("paper_exit", tick=tick, observed_at=observed_at,
                         position_id=trade.position_id, trade_id=trade.trade_id,
                         reason=trade.exit_reason, quantity=trade.quantity,
-                        simulated_price=trade.exit_price, exit_at=trade.exit_time.isoformat())
+                        simulated_price=trade.exit_price, exit_at=trade.exit_time.isoformat(),
+                        net_pnl=trade.net_pnl)
         self.trades_seen = len(self.manager.completed_trades)
         position = self.manager.positions.get(position_id)
         state = None
@@ -121,8 +197,33 @@ class PaperExitCapture:
             self.position_state = state
             self._write("position", tick=tick, observed_at=observed_at, state=state)
 
-    def close(self):
-        self._write("session_end", ticks=self.tick_count, simulated_exits=self.exit_count)
+    @staticmethod
+    def _latency_ms(samples):
+        ordered = sorted(samples)
+        if not ordered:
+            return None
+        return {
+            name: round(ordered[math.ceil(len(ordered) * fraction) - 1] / 1_000_000, 3)
+            for name, fraction in (("p50", 0.50), ("p95", 0.95), ("max", 1.0))
+        }
+
+    def close(self, *, at, reason, requested_at, blockers):
+        if self.stream is None:
+            return
+        self._write(
+            "latency_summary", timed_ticks=self._transport_total, sampled_ticks=len(self._transport_samples),
+            late_ticks=self._late_ticks, future_dated_ticks=self._future_ticks,
+            callback_to_queue_ms=self._latency_ms(row[0] for row in self._transport_samples),
+            queue_to_engine_ms=self._latency_ms(row[1] for row in self._transport_samples),
+            longest_callback_gap_ms=round(self._max_callback_gap_ns / 1_000_000, 3)
+            if self._max_callback_gap_ns is not None else None,
+        )
+        self._write(
+            "session_end", ticks=self.tick_count, simulated_exits=self.exit_count,
+            reason=reason, observed_at=at.isoformat() if at is not None else None,
+            stop_requested_at=requested_at.isoformat() if requested_at is not None else None,
+            open_positions=len(self.manager.positions), completion_blockers=blockers,
+        )
         if self.stream is None:
             return
         try:

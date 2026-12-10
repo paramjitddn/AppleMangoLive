@@ -63,6 +63,7 @@ import json
 import logging
 import math
 import re
+from time import perf_counter_ns
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -681,6 +682,8 @@ class CsvEmpiricalRuleSet:
         self,
         row: EmpiricalRuleRow,
         features: EmpiricalEntryFeatures,
+        *,
+        detailed: bool = True,
     ) -> Dict[str, Any]:
         """Evaluate one rule without changing matching semantics.
 
@@ -845,6 +848,9 @@ class CsvEmpiricalRuleSet:
             ),
         )
 
+        if not detailed:
+            return {"matched": all(result for _, _, result, _ in stage_specs)}
+
         cumulative_passed = True
         first_failed_stage: Optional[str] = None
         stages: List[Dict[str, Any]] = []
@@ -897,8 +903,11 @@ class CsvEmpiricalRuleSet:
         }
 
     def match(self, features: EmpiricalEntryFeatures) -> Optional[EmpiricalRuleRow]:
-        matched, _funnel = self.match_with_funnel(features)
-        return matched
+        return next(
+            (row for row in self.active_rows
+             if self._row_funnel_result(row, features, detailed=False)["matched"]),
+            None,
+        )
 
 
 @dataclass(frozen=True)
@@ -1316,6 +1325,8 @@ class CsvAvoidRuleSet:
         row: AvoidRuleRow,
         features: EmpiricalEntryFeatures,
         matched_entry_rule_id: str,
+        *,
+        detailed: bool = True,
     ) -> Tuple[bool, bool, str, Dict[str, Any]]:
         """Evaluate one Avoid row and expose every condition result.
 
@@ -1324,6 +1335,14 @@ class CsvAvoidRuleSet:
         maximums exclusive. A missing populated input is UNRESOLVED and is
         handled later through the row's unresolved_policy.
         """
+        # These are the first two conditions. A scope mismatch is a known
+        # failure even when later market features are missing.
+        if not detailed and (
+            not self._entry_rule_matches(row, matched_entry_rule_id)
+            or not self._side_matches(row, features.side)
+        ):
+            return False, False, "", {}
+
         stage_specs = [
             (
                 "applies_to_entry_rule",
@@ -1416,6 +1435,13 @@ class CsvAvoidRuleSet:
                 "RANGE" if applied else "WILDCARD",
             ))
 
+        if not detailed:
+            for stage_name, _, result, _ in stage_specs:
+                if not result:
+                    unresolved = result is None
+                    return False, unresolved, stage_name if unresolved else "", {}
+            return True, False, "", {}
+
         cumulative_passed = True
         first_failed_stage = ""
         unresolved_field = ""
@@ -1487,7 +1513,10 @@ class CsvAvoidRuleSet:
             "rules": rule_results,
         }
 
-    def evaluate(self, features: EmpiricalEntryFeatures, *, matched_entry_rule_id: str, base_lots: int) -> AvoidRuleDecision:
+    def evaluate(
+        self, features: EmpiricalEntryFeatures, *, matched_entry_rule_id: str,
+        base_lots: int, detailed: bool = True,
+    ) -> AvoidRuleDecision:
         unresolved_items: List[Tuple[str, str]] = []
         warning_rule_ids: List[str] = []
         warning_reasons: List[str] = []
@@ -1502,14 +1531,24 @@ class CsvAvoidRuleSet:
                 row,
                 features,
                 matched_entry_rule_id,
+                detailed=detailed,
             )
             evaluated_rows.append((row, matches, unresolved, unresolved_field))
-            rule_results.append(funnel)
+            if detailed:
+                rule_results.append(funnel)
 
-        avoid_rule_funnel = self._build_funnel_telemetry(
-            matched_entry_rule_id=matched_entry_rule_id,
-            rule_results=rule_results,
-        )
+        if detailed:
+            avoid_rule_funnel = self._build_funnel_telemetry(
+                matched_entry_rule_id=matched_entry_rule_id,
+                rule_results=rule_results,
+            )
+        else:
+            # The strategy counters need these facts, including matched rows
+            # that follow the winning veto in priority order.
+            avoid_rule_funnel = {
+                "active_rule_count": len(self.active_rows),
+                "matched_rule_ids": [row.avoid_rule_id for row, matched, _, _ in evaluated_rows if matched],
+            }
 
         if not self.active_rows:
             telemetry = self._telemetry(
@@ -1689,6 +1728,31 @@ class CsvAvoidRuleSet:
             "avoid_size_scalar": size_scalar,
             "avoid_rule_funnel": avoid_rule_funnel,
         }
+
+
+@dataclass(frozen=True)
+class EntryRuleAudit:
+    """Exact inputs and the run's rule sets for deferred, observational work."""
+
+    features: EmpiricalEntryFeatures
+    entry_rules: CsvEmpiricalRuleSet
+    avoid_rules: Optional[CsvAvoidRuleSet]
+    matched_entry_rule_id: Optional[str]
+    entry_decision_id: Optional[str]
+    timestamp: Optional[datetime]
+    base_lots: int
+    # The writer owns updates to this per-session aggregate. A rollover
+    # replaces the engine's reference while already queued records keep theirs.
+    summary: Dict[str, Any]
+
+    def avoid_funnel(self) -> Optional[Dict[str, Any]]:
+        if self.avoid_rules is None:
+            return None
+        return self.avoid_rules.evaluate(
+            self.features,
+            matched_entry_rule_id=self.matched_entry_rule_id or "BASELINE_UNCLASSIFIED",
+            base_lots=self.base_lots,
+        ).telemetry["avoid_rule_funnel"]
 
 
 class EmpiricalEntryPermission:
@@ -1995,12 +2059,19 @@ class EmpiricalEntryPermission:
         if not self.enabled or self.rule_set is None:
             return
 
+        timestamp = self.last_context.timestamp if self.last_context is not None else None
+        payload = self.record_rule_funnel(self._rule_match_funnel, funnel, entry_decision_id, timestamp)
+        logger.info("[EPE_RULE_FUNNEL] %s", json.dumps(payload, separators=(",", ":"), sort_keys=True))
+
+    @staticmethod
+    def record_rule_funnel(summary, funnel, entry_decision_id, timestamp):
+        """Accumulate per-rule evidence and return the compact analyzer record."""
         segment_names = ["ALL", "FIRST" if funnel.get("is_first_entry") else "LATER"]
         selected_rule_id = funnel.get("selected_rule_id")
         has_match = bool(funnel.get("matched_rule_ids"))
 
         for segment_name in segment_names:
-            segment = self._rule_match_funnel["segments"][segment_name]
+            segment = summary["segments"][segment_name]
             segment["candidate_count"] += 1
             if has_match:
                 segment["any_rule_match_count"] += 1
@@ -2037,28 +2108,16 @@ class EmpiricalEntryPermission:
             }
             for result in funnel.get("rules", [])
         ]
-        logger.info(
-            "[EPE_RULE_FUNNEL] %s",
-            json.dumps(
-                {
-                    "schema_version": CsvEmpiricalRuleSet.FUNNEL_SCHEMA_VERSION,
-                    "entry_decision_id": entry_decision_id,
-                    "timestamp": (
-                        self.last_context.timestamp.isoformat()
-                        if self.last_context is not None
-                        and isinstance(self.last_context.timestamp, datetime)
-                        else None
-                    ),
-                    "is_first_entry": funnel.get("is_first_entry"),
-                    "seconds_since_last_entry": funnel.get("seconds_since_last_entry"),
-                    "matched_rule_ids": funnel.get("matched_rule_ids", []),
-                    "selected_rule_id": selected_rule_id,
-                    "rules": compact_rules,
-                },
-                separators=(",", ":"),
-                sort_keys=True,
-            ),
-        )
+        return {
+            "schema_version": CsvEmpiricalRuleSet.FUNNEL_SCHEMA_VERSION,
+            "entry_decision_id": entry_decision_id,
+            "timestamp": timestamp.isoformat() if isinstance(timestamp, datetime) else None,
+            "is_first_entry": funnel.get("is_first_entry"),
+            "seconds_since_last_entry": funnel.get("seconds_since_last_entry"),
+            "matched_rule_ids": funnel.get("matched_rule_ids", []),
+            "selected_rule_id": selected_rule_id,
+            "rules": compact_rules,
+        }
 
     def get_rule_match_funnel_summary(self) -> Dict[str, Any]:
         """Return an analyzer-friendly copy of the current session funnel."""
@@ -2086,6 +2145,11 @@ class EmpiricalEntryPermission:
         self._reset_rule_match_funnel()
 
     def on_session_end(self) -> None:
+        if not self.defer_rule_audit:
+            self.log_rule_funnel_summary()
+        self.clear_last_entry_reference()
+
+    def log_rule_funnel_summary(self) -> None:
         if self.enabled and self.rule_set is not None:
             logger.warning(
                 "[EPE_RULE_FUNNEL_SUMMARY] %s",
@@ -2095,7 +2159,6 @@ class EmpiricalEntryPermission:
                     sort_keys=True,
                 ),
             )
-        self.clear_last_entry_reference()
 
     def on_exit(self, **kwargs: Any) -> None:
         return None
@@ -2527,10 +2590,28 @@ class EmpiricalEntryPermission:
         self.last_decision = decision
         return decision
 
+    defer_rule_audit = False
+    pending_rule_audit: Optional[EntryRuleAudit] = None
+    last_permission_duration_ns: Optional[int] = None
+
     def evaluate_entry(
         self, base_lots: int, base_bsl_points: Optional[float] = None,
         entry_decision_id: Optional[str] = None, *,
         working_entry: Optional[WorkingEntryCheck] = None,
+    ) -> EntryDecision:
+        self.pending_rule_audit = None
+        self.last_permission_duration_ns = None
+        if not self.defer_rule_audit:
+            return self._evaluate_entry(base_lots, base_bsl_points, entry_decision_id, working_entry)
+        started = perf_counter_ns()
+        try:
+            return self._evaluate_entry(base_lots, base_bsl_points, entry_decision_id, working_entry)
+        finally:
+            self.last_permission_duration_ns = perf_counter_ns() - started
+
+    def _evaluate_entry(
+        self, base_lots: int, base_bsl_points: Optional[float],
+        entry_decision_id: Optional[str], working_entry: Optional[WorkingEntryCheck],
     ) -> EntryDecision:
         base_lots_int = int(base_lots or 0)
         previous_entry_time = (
@@ -2708,11 +2789,20 @@ class EmpiricalEntryPermission:
             previous_entry_time=previous_entry_time,
             allow_missing=self.entry_rules_mode == "CLASSIFY_ONLY",
         )
-        matched, rule_match_funnel = self.rule_set.match_with_funnel(features)
-        self._record_rule_match_funnel(
-            rule_match_funnel,
-            entry_decision_id=entry_decision_id,
-        )
+        if self.defer_rule_audit:
+            matched = self.rule_set.match(features)
+            rule_match_funnel = None
+            self.pending_rule_audit = EntryRuleAudit(
+                features, self.rule_set,
+                self.avoid_rule_set if self.avoid_rules_enabled else None,
+                matched.rule_id if matched is not None else None,
+                entry_decision_id, self.last_context.timestamp if self.last_context is not None else None,
+                base_lots_int,
+                self._rule_match_funnel,
+            )
+        else:
+            matched, rule_match_funnel = self.rule_set.match_with_funnel(features)
+            self._record_rule_match_funnel(rule_match_funnel, entry_decision_id=entry_decision_id)
 
         base_telemetry = {
             "schema_version": self.DECISION_SCHEMA_VERSION,
@@ -2755,7 +2845,8 @@ class EmpiricalEntryPermission:
             "avoid_rules_enabled": bool(self.avoid_rules_enabled),
             "is_expiry_day": features.is_expiry_day,
             "base_lots": base_lots_int,
-            "rule_match_funnel": rule_match_funnel,
+            **({"rule_match_funnel": rule_match_funnel} if rule_match_funnel is not None
+               else {"entry_rules_evaluated": True}),
             "classification_unresolved": bool(strict_failure),
             "telemetry_warnings": [] if strict_failure is None else [strict_failure],
             **self._shadow_filter_telemetry(features),
@@ -2775,6 +2866,7 @@ class EmpiricalEntryPermission:
                 features,
                 matched_entry_rule_id=avoid_match_target,
                 base_lots=base_lots_int,
+                detailed=not self.defer_rule_audit,
             )
             p1_rows = [row for row in self.avoid_rule_set.active_rows
                        if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP"]

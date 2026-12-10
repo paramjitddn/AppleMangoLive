@@ -562,11 +562,8 @@ class BrokerAdapter:
                 raise ValueError(f"Instrument token missing for {self.instrument.get('symbol')} - WebSocket requires valid token")
             
             # Initialize WebSocket streaming (MANDATORY path)
+            self.stream_status = "connecting"
             self._initialize_websocket_streaming(self.session_info)
-            
-            self.stream_status = "connected"
-            self.feed_active = True  # Mark feed as active after successful connection
-            logger.info("🟢 SmartAPI connection established successfully with WebSocket streaming")
             
         except Exception as e:
             logger.error(f"❌ SmartAPI connection failed: {e}")
@@ -616,9 +613,9 @@ class BrokerAdapter:
             self.ws_streamer.status_callback = self._on_websocket_status
             
             # Start WebSocket in background thread
-            self.ws_streamer.start_stream()
-            logger.info("📡 WebSocket streaming started successfully")
             self.streaming_mode = True
+            logger.info("[BROKER] Starting market-data WebSocket; awaiting subscription")
+            self.ws_streamer.start_stream()
             
         except Exception as e:
             logger.error(f"WebSocket initialization failed: {e}")
@@ -812,6 +809,7 @@ class BrokerAdapter:
         self.feed_active = False
         self._connection_subscribed = False
         self.connection_generation += 1
+        self.stream_status = "error"
         self._emit_connection_event(
             "FAILED",
             {"message": message},
@@ -827,7 +825,9 @@ class BrokerAdapter:
             except Exception as e:
                 logger.warning(f"GUI notification callback failed on fatal error: {e}")
         
-        self.stop_session(message)
+        # STREAM_PAPER finalizes data capture and recovery on the engine thread.
+        if self.params['run_profile'] != 'STREAM_PAPER':
+            self.stop_session(message)
     
     def _emit_connection_event(
         self,
@@ -896,6 +896,7 @@ class BrokerAdapter:
                     logger.warning(f"GUI notification callback failed on reconnecting: {e}")
         
         elif status == "connection_restored":
+            self.stream_status = "connected"
             self.feed_active = True # Mark feed active again
             self._connection_subscribed = True
             self.last_tick_time = None

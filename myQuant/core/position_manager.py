@@ -11,10 +11,11 @@ Handles:
 - Risk management and capital tracking
 """
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
+import re
 from typing import Callable, Dict, List, Mapping, Optional, Tuple, Any, TypeVar, cast, Union
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -38,7 +39,7 @@ class PantherJSONEncoder(json.JSONEncoder):
 from myQuant.utils.config_helper import ConfigAccessor, calculate_config_hash
 from myQuant.utils.clock import trading_date
 from myQuant.core.daily_risk import DailyRisk
-from myQuant.utils.time_utils import apply_buffer_to_time
+from myQuant.utils.time_utils import session_exit_cutoff
 from myQuant.live.bsl_protection import tp1_stop_level
 from myQuant.live.execution_contract import Fill, FundsObservation, OrderObservation, OrderRequest, OrderStatus, Side, identifier
 from myQuant.live.execution_updates import ExecutionReconciliationRequired
@@ -372,7 +373,12 @@ class PositionManager:
         if paper_funds is not None and frozen_cfg['run_profile'] != 'FILE_PAPER':
             raise ValueError("Provider paper accounting requires FILE_PAPER")
         self._paper_funds = paper_funds
-        self.config_hash = calculate_config_hash(frozen_cfg)
+        checkpoint_config = dict(frozen_cfg)
+        if frozen_cfg["run_profile"] == "STREAM_PAPER":
+            # A paper run limit requests the same Stop as the GUI. It does
+            # not change whether the saved position or risk ledger can recover.
+            checkpoint_config.pop("paper_one_hour_limit", None)
+        self.config_hash = calculate_config_hash(checkpoint_config)
         self.strategy_callback = strategy_callback
         self.shadow_mode = shadow_mode
         self.contract_lot_size = kwargs.get("contract_lot_size")
@@ -509,6 +515,7 @@ class PositionManager:
         self.daily_risk_status = self.daily_risk.snapshot()
         self.risk_recovery_blocked = False
         self.session_config = frozen_cfg['session']
+        self._session_exit_cutoff = session_exit_cutoff(self.session_config)
         self.tick_count = 0 # Add tick counter for interval checks
         self.recovery_outcome = RecoveryOutcome()
         if self.config["capital"]["kind"] == "DUMMY":
@@ -789,12 +796,26 @@ class PositionManager:
                     needs_operator=True,
                     reason="CHECKPOINT_RUN_PROFILE_MISMATCH",
                 )
-            if state.get('config_hash') != self.config_hash:
-                logger.critical("Checkpoint config_hash mismatch; refusing recovery")
-                return RecoveryOutcome(
-                    needs_operator=True,
-                    reason="CHECKPOINT_CONFIG_HASH_MISMATCH",
-                )
+            saved_hash = state.get('config_hash')
+            config_changed = saved_hash != self.config_hash
+            if config_changed:
+                # An open position retains its original stop/target state and
+                # requires the original config. A flat paper checkpoint can
+                # carry forward financial history under a new run config.
+                reserved = state.get('reserved_capital')
+                if (
+                    self.config["run_profile"] != "STREAM_PAPER"
+                    or state.get('positions') != {}
+                    or type(reserved) not in (float, int)
+                    or not math.isclose(reserved, 0.0, abs_tol=1e-6)
+                    or not isinstance(saved_hash, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", saved_hash) is None
+                ):
+                    logger.critical("Checkpoint config_hash mismatch; refusing recovery")
+                    return RecoveryOutcome(
+                        needs_operator=True,
+                        reason="CHECKPOINT_CONFIG_HASH_MISMATCH",
+                    )
 
             saved_time = self._deserialize_datetime(
                 state.get('timestamp'),
@@ -846,7 +867,7 @@ class PositionManager:
                 restored['status'] = PositionStatus(restored['status'])
                 restored_positions[position_id] = Position(**restored)
 
-            self.daily_pnl = float(state['pnl'])
+            saved_pnl = float(state['pnl'])
             completed_trades_data = state.get('completed_trades')
             if not isinstance(completed_trades_data, list):
                 raise ValueError("checkpoint.completed_trades must be a list")
@@ -865,14 +886,32 @@ class PositionManager:
 
             if len(restored_positions) > 1:
                 raise ValueError("Checkpoint violates the single-open-position rule")
-            if hasattr(self, 'daily_risk'):
-                self.daily_risk.restore(state.get('daily_risk'), trading_date(now))
+            day = trading_date(now)
+            reserved_capital = float(state['reserved_capital'])
+            if config_changed:
+                realized = sum(
+                    float(trade.net_pnl) for trade in restored_trades
+                    if trading_date(trade.exit_time) == day
+                )
+                if not math.isfinite(realized) or not math.isclose(saved_pnl, realized, abs_tol=1e-6):
+                    raise ValueError("Flat paper checkpoint P&L does not match its completed trades")
+                reserved_capital = 0.0
+
+            if config_changed or hasattr(self, 'daily_risk'):
+                self.daily_risk.restore(state.get('daily_risk'), day)
                 self.daily_risk_status = self.daily_risk.snapshot()
-            self.reserved_capital = float(state['reserved_capital'])
+            self.daily_pnl = saved_pnl
+            self.reserved_capital = reserved_capital
             self.positions = restored_positions
             self.completed_trades = restored_trades
             self.rollover_to_trading_date(now)
             if not restored_positions:
+                if config_changed:
+                    logger.info(
+                        "[PAPER RECOVERY] Restored same-day risk and trades from a flat checkpoint "
+                        "under the current frozen config | date=%s | realized_pnl=%.2f",
+                        day, self.daily_pnl,
+                    )
                 return RecoveryOutcome(checkpoint_time=saved_time)
             logger.critical(
                 "ACTIVE RECOVERY: restored %s open position(s); entries paused",
@@ -2394,31 +2433,7 @@ class PositionManager:
             raise
 
     def should_exit_for_session_end(self, current_time: datetime) -> bool:
-        """
-        Check if position should exit based on user-defined session end and buffer
-        """
-        # Get session configuration if not already cached
-        if not hasattr(self, '_cached_session_end') or not hasattr(self, '_cached_end_buffer'):
-            # Use session_config which is already initialized in the constructor
-            self.session_end = time(
-                self.session_config['end_hour'],
-                self.session_config['end_min']
-            )
-            self.end_buffer = self.session_config['end_buffer_minutes']
-            
-            # Cache these values to avoid recalculation
-            self._cached_session_end = self.session_end
-            self._cached_end_buffer = self.end_buffer
-        else:
-            # Use cached values
-            self.session_end = self._cached_session_end
-            self.end_buffer = self._cached_end_buffer
-        
-        # Calculate effective end time with buffer
-        effective_end = apply_buffer_to_time(
-            self.session_end, self.end_buffer, is_start=False)
-        
-        # Simple comparison
-        return current_time.time() >= effective_end
+        """Check the cutoff derived from the frozen session settings."""
+        return current_time.time() >= self._session_exit_cutoff
 
 # Configuration conventions should live in the module docstring at the top or in README.

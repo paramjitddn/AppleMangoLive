@@ -168,6 +168,29 @@ class EntryRuleEvidenceTests(unittest.TestCase):
             side="CE",
         )
 
+    def test_deferred_permission_preserves_decision_and_rule_evidence(self) -> None:
+        for inputs in ({}, {"green_ticks": 9}, {"momentum_delta_last3": 5.0},
+                       {"momentum_delta_last3": None}, {"hour": 14, "minute": 10}):
+            with self.subTest(inputs=inputs):
+                normal = self._engine()
+                deferred = self._engine()
+                deferred.defer_rule_audit = True
+                for engine in (normal, deferred):
+                    self._set_features(engine, **inputs)
+                expected = normal.evaluate_entry(base_lots=2, entry_decision_id="same")
+                actual = deferred.evaluate_entry(base_lots=2, entry_decision_id="same")
+                self.assertEqual(
+                    (expected.allowed, expected.lots, expected.reason, expected.size_scalar, expected.bsl_points),
+                    (actual.allowed, actual.lots, actual.reason, actual.size_scalar, actual.bsl_points),
+                )
+                for key in ("avoid_rule_ids", "avoid_reasons", "avoid_warning_rule_ids",
+                            "avoid_unresolved", "matched_entry_rule_id"):
+                    self.assertEqual(expected.telemetry.get(key), actual.telemetry.get(key))
+                self.assertNotIn("rule_match_funnel", actual.telemetry)
+                audit = deferred.pending_rule_audit
+                self.assertEqual(audit.avoid_funnel(), expected.telemetry["avoid_rule_funnel"])
+                self.assertIsNotNone(deferred.last_permission_duration_ns)
+
     def test_entry_decision_records_the_green_parent(self) -> None:
         engine = self._engine()
         self._set_features(engine)

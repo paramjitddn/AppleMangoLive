@@ -13,6 +13,7 @@ import requests
 
 from myQuant.live.angel_policy import IST
 from myQuant.live.live_bid import TopOfBook
+from myQuant.live.websocket_stream import _resolve_feed_mode
 from myQuant.tests.test_execution_contract import contract
 from myQuant.tools.verify_market_quotes import (
     FULL_URL, MAX_FULL_READS, MIN_READ_SPACING, FullBook, ProbeError, QuoteCapture,
@@ -93,7 +94,8 @@ class QuoteProbeTests(unittest.TestCase):
                                     contract_snapshot={'symbol': self.contract.symbol, 'token': self.contract.token})
         elapsed = 0.0
         receipt = lambda: AT + timedelta(seconds=elapsed)
-        capture = QuoteCapture(config, self.contract, clock=receipt)
+        capture = QuoteCapture(config, self.contract, clock=receipt, exit_quantity=195,
+                               monotonic=lambda: elapsed)
         streams = []
         reads = []
         sequence = 0
@@ -144,6 +146,11 @@ class QuoteProbeTests(unittest.TestCase):
         self.assertGreaterEqual(report['counts']['COMPARABLE'], 5)
         self.assertEqual(report['stream']['older_than_limit'], 0)
         self.assertEqual(report['stream']['max_receipt_gap_ms'], 250.0)
+        self.assertEqual(report['stream']['exit_quantity'], 195)
+        self.assertEqual(report['stream']['fresh_bid_samples'], report['stream']['samples'])
+        self.assertEqual(report['stream']['fresh_bid_covering_exit_samples'], 0)
+        self.assertEqual(report['reconnect_to_first_fresh_bid_ms'], 250.0)
+        self.assertEqual(report['contract']['lot_size'], 65)
         self.assertEqual(len(report['comparisons'][0]['stream_evidence']), 2)
         self.assertNotIn('Authorization', json.dumps(report))
 
@@ -166,7 +173,7 @@ class QuoteProbeTests(unittest.TestCase):
                 config, snapshot = _selected_contract(self.contract.symbol, self.contract.token, master)
                 self.assertEqual((snapshot.symbol, snapshot.token, snapshot.tick_size),
                                  (self.contract.symbol, self.contract.token, 0.05))
-                self.assertEqual(config['data_source']['feed_type'], 'SNAP_QUOTE')
+                self.assertEqual(_resolve_feed_mode(config['data_source']['feed_type']), 3)
                 with self.assertRaisesRegex(ValueError, 'not present'):
                     _selected_contract(self.contract.symbol, '99999', master)
             after = AT + timedelta(days=7)
@@ -174,6 +181,30 @@ class QuoteProbeTests(unittest.TestCase):
             with patch('myQuant.tools.verify_market_quotes.utc_now', return_value=after):
                 with self.assertRaisesRegex(ProbeError, 'SELECT_AN_UNEXPIRED_NFO_NIFTY_OPTION'):
                     _selected_contract(self.contract.symbol, self.contract.token, master)
+
+    def test_429_is_reported_without_requesting_full_or_reconnecting(self):
+        config = create_config_from_defaults(RunProfile.STREAM_LIVE)
+        capture = QuoteCapture(config, self.contract, clock=lambda: AT)
+        self.assertEqual(capture.exit_quantity, self.contract.lot_size)
+        with self.assertRaisesRegex(ProbeError, '^EXIT_QUANTITY_MUST_BE_WHOLE_LOTS$'):
+            QuoteCapture(config, self.contract, exit_quantity=66)
+        stream = Mock(thread=None)
+        get_full = Mock()
+
+        def factory(**callbacks):
+            stream.start_stream.side_effect = lambda: callbacks['error_callback'](
+                'Market-data HTTP 429. Broker example body may be private.'
+            )
+            return stream
+
+        report = run_probe(capture, factory, get_full, monotonic=lambda: 0, sleep=Mock())
+        self.assertEqual((report['result'], report['failure'], report['full_requests']),
+                         ('BLOCKED', 'STREAM_HTTP_429_CONNECTION_LIMIT', 0))
+        self.assertNotIn('private', json.dumps(report))
+        self.assertIsNone(report['controlled_reconnect'])
+        get_full.assert_not_called()
+        stream.start_stream.assert_called_once()
+        stream.stop_stream.assert_called_once()
 
     def test_full_failure_stops_without_retries(self):
         config = create_config_from_defaults(RunProfile.STREAM_LIVE)

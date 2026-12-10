@@ -2,30 +2,17 @@
 serial_simulator.py
 
 Serial Data Simulation Runner - Processes multiple CSV files sequentially.
-UPDATED:
-- Captures execution logs for each specific file.
-- Appends logs to the INDIVIDUAL result file in 'Worksheet 3' (named Logs).
-- Targets specific output directory C:\\Users\\user\\Desktop\\BotResults\\results\\Forward Test\\data
+Each Excel replay uses LiveTrader's per-session workbook and diagnostic capture.
 """
 
 import logging
 import time
-import io
 import os
 import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import pandas as pd
-
-# Try importing openpyxl for Excel manipulation
-try:
-    from openpyxl import load_workbook
-    from openpyxl.styles import Font, PatternFill
-    OPENPYXL_AVAILABLE = True
-except ImportError:
-    OPENPYXL_AVAILABLE = False
-
 
 from myQuant.live.trader import LiveTrader
 from myQuant.live.runtime_composition import (
@@ -80,7 +67,7 @@ class SuppressAllFilter(logging.Filter):
 class SerialSimulator:
     """
     Runs data simulation serially on multiple CSV files.
-    Wraps LiveTrader to capture logs and append them to the individual result files.
+    Uses the shared workbook exporter for each replay.
     """
     
     def __init__(
@@ -135,8 +122,7 @@ class SerialSimulator:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.custom_filename = custom_filename
         
-        # Path where we look for the individual file LiveTrader just created
-        self.trader_output_dir = Path(trader_output_dir) 
+        self.trader_output_dir = Path(trader_output_dir)
         
         self.csv_files = self._discover_csv_files()
         if not self.csv_files:
@@ -152,7 +138,7 @@ class SerialSimulator:
         
         logger.info(f"SerialSimulator initialized")
         logger.info(f"Input Folder: {self.folder_path}")
-        logger.info(f"Individual Results Watch Folder: {self.trader_output_dir}")
+        logger.info("Individual workbook folder: %s", self.trader_output_dir)
         logger.info(f"Attach per-file logs: {self.attach_logs}")
     
     def _discover_csv_files(self) -> List[Path]:
@@ -262,27 +248,7 @@ class SerialSimulator:
             return str(output_path)
     
     def _run_single_file(self, csv_file: Path, file_number: int) -> Dict[str, Any]:
-        """
-        Run simulation on a single CSV file, capture logs, and append them to result file.
-        """
-        
-        # --- 1. SETUP LOG CAPTURE ---
-        # Create a string buffer to hold logs for THIS file only
-        log_capture_string = io.StringIO()
-        ch = logging.StreamHandler(log_capture_string)
-        ch.setLevel(logging.INFO)
-
-        # Custom formatter for the Excel logs
-        formatter = logging.Formatter('%(asctime)s  %(levelname)s  %(message)s', datefmt='%H%M%S')
-        ch.setFormatter(formatter)
-
-        # Attach to the app-level namespace logger only, NOT the root logger.
-        # This captures all myQuant.* loggers (LiveTrader, indicators, etc.)
-        # without causing double-handling on the root logger's existing handlers.
-        app_logger = logging.getLogger('myQuant')
-        app_logger.addHandler(ch)
-
-        # --- 2. CONFIGURE TRADER ---
+        """Run one file and return its metrics after the shared export."""
         def mutable(value: Any) -> Any:
             if isinstance(value, dict) or hasattr(value, "items"):
                 return {
@@ -303,48 +269,25 @@ class SerialSimulator:
         config["data_source"]["filepath"] = str(csv_file)
         frozen_config = validate_and_freeze_config(config)
         
-        trader = None
+        components = build_runtime_components(frozen_config, PRODUCTION_FACTORIES)
+        trader = LiveTrader(
+            frozen_config,
+            components,
+            dialog_text=self.dialog_text or "",
+            results_output_dir=self.trader_output_dir,
+        )
+        trader.capture_workbook_logs = self.attach_logs
         try:
-            # --- 3. RUN TRADER ---
-            components = build_runtime_components(
-                frozen_config,
-                PRODUCTION_FACTORIES,
-            )
-            trader = LiveTrader(
-                frozen_config,
-                components,
-                dialog_text=self.dialog_text or "",
-            )
-            # Serial runs already capture and attach their own per-file log.
-            trader.capture_workbook_logs = False
             trader.start(run_once=False)
-            if trader.last_processed_time is not None:
-                self.last_event_time = trader.last_processed_time
-            
-            # Allow file system a split second to finalize the write
-            time.sleep(0.5)
-            
-            # --- 4. ATTACH LOGS TO INDIVIDUAL FILE ---
-            # Get the captured logs as a string
-            log_contents = log_capture_string.getvalue()
-            
-            # Developmental Excel runs always attach the compacted evidence log.
-            if self.attach_logs:
-                self._attach_logs_to_last_file(
-                    log_contents,
-                    csv_file.name,
-                    trader.last_processed_time,
-                )
-            else:
-                logger.info(f"Per-file log attachment skipped (disabled for performance). {len(log_contents)} chars captured but not written.")
-            
         finally:
-            # --- 5. CLEANUP ---
-            # Remove the handler so logs from this file don't bleed into the next one
-            app_logger.removeHandler(ch)
-            log_capture_string.close()
-        
-        # --- 6. COLLECT METRICS (Standard logic) ---
+            capture = getattr(trader, "_session_log_capture", None)
+            if capture is not None:
+                capture.close()
+        if trader.last_processed_time is not None:
+            self.last_event_time = trader.last_processed_time
+        if self.attach_logs and trader.last_export_path is None:
+            raise RuntimeError("Replay did not publish its individual workbook")
+
         pm = trader.position_manager
         trades = pm.completed_trades
         gross_points, net_points = calculate_position_points(trades, getattr(pm, "positions", None))
@@ -424,81 +367,6 @@ class SerialSimulator:
                 }
                 self.all_trades.append(trade_dict)
         return result
-
-    def _attach_logs_to_last_file(
-        self,
-        log_text: str,
-        source_csv_name: str,
-        event_time: datetime,
-    ):
-        """
-        Finds the most recently created Excel file in the TRADER output directory
-        and appends the logs to a new sheet named 'Logs'.
-        """
-        if not OPENPYXL_AVAILABLE:
-            logger.warning("OpenPyXL not available, skipping log attachment.")
-            return
-        if not isinstance(event_time, datetime) or event_time.tzinfo is None:
-            raise ValueError("Log attachment requires aware FILE event_time")
-
-        try:
-            # 1. Find the latest .xlsx file in the specific directory user provided
-            if not self.trader_output_dir.exists():
-                logger.warning(f"Trader output dir not found: {self.trader_output_dir}")
-                return
-
-            files = list(self.trader_output_dir.glob("*.xlsx"))
-            if not files:
-                logger.warning(f"No individual result files found in {self.trader_output_dir}")
-                return
-
-            # Get the most recently modified file (the one LiveTrader just wrote)
-            latest_file = max(files, key=os.path.getmtime)
-            
-            # Safety Check: If the file is older than 2 minutes, it's probably not from this run.
-            if time.time() - os.path.getmtime(latest_file) > 120:
-                logger.warning(f"Latest file {latest_file.name} is too old (>2m). Skipping log attachment.")
-                return
-
-            logger.info(f"    - Attaching logs to individual file: {latest_file.name}")
-
-            # 2. Open Workbook
-            wb = load_workbook(latest_file)
-            
-            # 3. Create 'Logs' Sheet
-            # If it exists, delete and recreate (clean slate)
-            if "Logs" in wb.sheetnames:
-                del wb["Logs"]
-            
-            ws = wb.create_sheet("Logs")
-            
-            # 4. Write Header
-            ws["A1"] = f"Execution Logs for {source_csv_name}"
-            ws["A1"].font = Font(bold=True, size=12)
-            
-            ws["A2"] = f"Generated: {event_time.strftime('%Y-%m-%d %H:%M:%S')}"
-            
-            # 5. Write Log Lines
-            log_lines = log_text.split('\n')
-            
-            for idx, line in enumerate(log_lines, 4):
-                cell = ws.cell(row=idx, column=1, value=line)
-                cell.font = Font(name='Consolas', size=10)
-                
-                # Visual Highlight for Errors and Warnings
-                if "ERROR" in line:
-                    cell.font = Font(name='Consolas', size=10, color="FF0000", bold=True)
-                elif "WARNING" in line:
-                    cell.font = Font(name='Consolas', size=10, color="FF8C00") # Dark Orange
-
-            # Auto-width
-            ws.column_dimensions['A'].width = 130
-            
-            # 6. Save
-            wb.save(latest_file)
-            
-        except Exception as e:
-            logger.error(f"Failed to attach logs to individual Excel file: {e}")
 
 # Convenience function wrapper
 def run_serial_simulation(

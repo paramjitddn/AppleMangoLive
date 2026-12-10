@@ -1,14 +1,16 @@
 """Real trader/PM/provider cases for shared completion and persistent intent."""
 from dataclasses import replace
 from datetime import timedelta
+from queue import SimpleQueue
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from myQuant.core.events import TradingSignal
+from myQuant.live.broker_adapter import BrokerAdapter
 from myQuant.live.execution_contract import Fill, OrderStatus, Side
 from myQuant.live.execution_updates import ExecutionReconciliationRequired
-from myQuant.live.trader import OperatorEngineEvent
+from myQuant.live.trader import ConnectionEngineEvent, OperatorEngineEvent
 from myQuant.tests import test_decision_lifecycle as baseline
 from myQuant.tests.test_execution_contract import ENTRY_CASH_HOLD, request
 
@@ -289,6 +291,139 @@ class FlattenCompletionTests(unittest.TestCase):
         self.assertTrue(any(value.startswith('execution_unresolved:') for value in self.trader.finalization_errors))
         self.assertTrue(any('STOPPED_UNRESOLVED' in value for value in logs.output))
         self.trader.source.disconnect.assert_called_once()
+
+    def test_stream_paper_duration_can_stop_without_another_tick(self) -> None:
+        self.trader.config = {**self.trader.config, "run_profile": "STREAM_PAPER", "paper_one_hour_limit": True}
+        self.trader._paper_run_deadline = 3700.0
+        self.trader._last_engine_heartbeat_log_at = self.now
+        with patch("myQuant.live.trader.time.monotonic", return_value=3699.99):
+            self.clock(0)
+        self.assertFalse(self.trader._shutdown_requested)
+        with patch("myQuant.live.trader.time.monotonic", return_value=3700.0):
+            self.clock(1)
+        self.assertFalse(self.trader.is_running)
+        self.assertEqual(self.trader._shutdown_reason, "Paper Run Duration Reached")
+        self.assertFalse(self.trader.completion_blockers)
+
+    def test_stream_paper_duration_waits_for_trusted_price_to_flatten(self) -> None:
+        self.trader.config = {**self.trader.config, "run_profile": "STREAM_PAPER", "paper_one_hour_limit": True}
+        self.trader._paper_run_deadline = 3700.0
+        position_id = self.fixture.open()
+        self.fixture.health.price_exit_allowed = False
+        with patch("myQuant.live.trader.time.monotonic", return_value=3700.0):
+            self.clock(1)
+        self.assertTrue(self.trader._shutdown_requested)
+        self.assertTrue(self.trader.is_running)
+        self.assertIn(position_id, self.trader.position_manager.positions)
+        self.assertTrue(self.trader.completion_blockers)
+
+        self.fixture.health.price_exit_allowed = True
+        self.fixture.tick.exchange_ts = self.now + timedelta(seconds=2)
+        self.trader._last_classified_tick = self.fixture.tick
+        with patch("myQuant.live.trader.time.monotonic", return_value=3701.0):
+            self.clock(2)
+        self.assertFalse(self.trader.is_running)
+        self.assertFalse(self.trader.position_manager.positions)
+        self.assertFalse(self.trader.completion_blockers)
+
+    def test_session_cutoff_precedes_due_paper_duration_even_on_backlogged_tick(self) -> None:
+        self.trader.config = {
+            **self.trader.config, "run_profile": "STREAM_PAPER",
+            "data_source": {"kind": "BROKER_STREAM"}, "paper_one_hour_limit": True,
+        }
+        self.trader._paper_run_deadline = 3700.0
+        cutoff = self.now.replace(hour=9, minute=40, second=0)
+        self.fixture.tick.exchange_ts = cutoff - timedelta(seconds=1)
+        self.fixture.tick.ingest_ts = cutoff
+        with patch("myQuant.live.trader.time.monotonic", return_value=3700.0):
+            self.trader._process_raw_tick({"connection_generation": 1}, "NIFTY", observed_at=cutoff)
+        self.assertEqual(self.trader._shutdown_reason, "Session End")
+        self.assertFalse(self.trader.is_running)
+        self.assertNotIn("evaluated", self.fixture.events)
+
+    def test_stream_paper_stop_flushes_capture_with_recovery_unresolved(self) -> None:
+        self.finalization_fixture()
+        self.trader.config = {**self.trader.config, 'run_profile': 'STREAM_PAPER'}
+        self.trader.position_manager.risk_recovery_blocked = True
+        capture = Mock()
+        self.trader._paper_exit_capture = capture
+
+        with self.assertLogs('myQuant.live.trader', level='INFO') as logs:
+            self.stop()
+            self.assertFalse(self.trader.is_running)
+            self.trader._finalize_session()
+
+        capture.close.assert_called_once_with(
+            at=self.now, reason="Operator Stop", requested_at=self.now,
+            blockers=("Paper position ownership is unresolved",),
+        )
+        self.trader.source.disconnect.assert_called_once_with()
+        self.assertTrue(self.trader.wait_until_stopped(timeout=0))
+        self.assertTrue(self.trader.position_manager.risk_recovery_blocked)
+        self.assertEqual(
+            self.trader.finalization_errors,
+            ['execution_unresolved: Paper position ownership is unresolved'],
+        )
+        self.assertTrue(any('STOPPED_UNRESOLVED' in line for line in logs.output))
+        self.assertFalse(any('flat and settled' in line for line in logs.output))
+
+    def test_terminal_market_failure_finalizes_paper_on_engine_thread(self) -> None:
+        self.finalization_fixture()
+        self.trader.config = {**self.trader.config, 'run_profile': 'STREAM_PAPER'}
+        self.trader._engine_events = SimpleQueue()
+        self.trader.feed_health_monitor.record_connection_event = Mock()
+        capture = self.trader._paper_exit_capture = Mock()
+        broker = BrokerAdapter.__new__(BrokerAdapter)
+        broker.params = self.trader.config
+        broker.connection_generation = 0
+        broker.connection_event_callback = self.trader._enqueue_connection_event
+        broker.gui_notification_callback = Mock()
+        broker.stop_session = Mock()
+        failure = 'Angel One refused the market-data WebSocket (HTTP 429)'
+
+        broker.on_ws_fatal_error(failure)
+        broker.stop_session.assert_not_called()
+        broker.gui_notification_callback.assert_called_once()
+        self.assertTrue(self.trader.is_running)
+        with patch('myQuant.live.trader.runtime_now', return_value=self.now):
+            self.trader._process_engine_event(self.trader._engine_events.get_nowait())
+        self.assertFalse(self.trader.is_running)
+        self.trader._finalize_session()
+        self.assertTrue(self.trader.wait_until_stopped(timeout=0))
+        self.assertEqual(self.trader.finalization_errors, [f'market_data: {failure}'])
+        capture.close.assert_called_once_with(
+            at=self.now, reason="Market Data Connection Failed", requested_at=self.now, blockers=(),
+        )
+        self.trader.source.disconnect.assert_called_once_with()
+
+    def test_terminal_market_failure_preserves_unpriced_paper_exposure(self) -> None:
+        position_id = self.fixture.open()
+        self.finalization_fixture()
+        self.trader.config = {**self.trader.config, 'run_profile': 'STREAM_PAPER'}
+        self.trader.feed_health_monitor.record_connection_event = Mock()
+        self.fixture.health.price_exit_allowed = False
+
+        self.trader._process_connection_event(ConnectionEngineEvent('FAILED', 2), now=self.now)
+        self.assertFalse(self.trader.is_running)
+        self.trader._finalize_session()
+
+        self.assertEqual(self.trader.active_position_id, position_id)
+        self.assertIn(position_id, self.trader.position_manager.positions)
+        self.assertEqual(self.fixture.exits(), [])
+        self.assertTrue(any(error.startswith('execution_unresolved:')
+                            for error in self.trader.finalization_errors))
+        self.trader.source.disconnect.assert_called_once_with()
+
+    def test_stream_paper_recovery_blocker_does_not_bypass_working_order(self) -> None:
+        self.trader.config = {**self.trader.config, 'run_profile': 'STREAM_PAPER'}
+        self.trader.position_manager.risk_recovery_blocked = True
+        self.entry()
+
+        self.stop()
+
+        self.assertTrue(self.trader.is_running)
+        self.assertIn('Paper position ownership is unresolved', self.trader.completion_blockers)
+        self.assertGreater(len(self.trader.completion_blockers), 1)
 
     def test_settled_cleanup_still_finishes_exactly_once(self) -> None:
         self.finalization_fixture()

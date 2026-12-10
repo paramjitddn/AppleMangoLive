@@ -152,8 +152,13 @@ def compare_book(full, stream, invalid_frames=()):
 
 
 class QuoteCapture:
-    def __init__(self, config, contract, clock=utc_now):
+    def __init__(self, config, contract, clock=utc_now, *, exit_quantity=None, monotonic=time.monotonic):
+        self.exit_quantity = contract.lot_size if exit_quantity is None else exit_quantity
+        if (type(self.exit_quantity) is not int or self.exit_quantity <= 0
+                or self.exit_quantity % contract.lot_size):
+            raise ProbeError('EXIT_QUANTITY_MUST_BE_WHOLE_LOTS')
         self.clock = clock
+        self.monotonic = monotonic
         self.classifier = TickClassifier(config)
         self.bid = LiveBid(contract, config['feed_health']['live_bid_max_age_sec'])
         self.lock = Lock()
@@ -164,6 +169,8 @@ class QuoteCapture:
         self.invalid_frames = deque(maxlen=50_000)
         self.rejections = Counter()
         self.reconnect = None
+        self.reconnect_started = None
+        self.reconnect_fresh_bid_ms = None
         self.failure = None
         self.overflow = False
         self.last_receipt = None
@@ -175,6 +182,7 @@ class QuoteCapture:
     def new_stream(self, factory, *, reconnect=False):
         with self.lock:
             if reconnect:
+                self.reconnect_started = self.monotonic()
                 at = self.clock()
                 had_bid = self.bid.current(at, self.generation, self) is not None
                 self.bid.connection_changed('DISCONNECTED', self.generation)
@@ -189,10 +197,10 @@ class QuoteCapture:
         return factory(
             on_tick=lambda raw, _symbol: self.on_tick(owner, raw),
             status_callback=lambda status, _details: self.on_status(owner, status),
-            error_callback=lambda _error: self.on_status(owner, 'connection_failed'),
+            error_callback=lambda error: self.on_status(owner, 'connection_failed', error),
         )
 
-    def on_status(self, owner, status):
+    def on_status(self, owner, status, error=''):
         with self.lock:
             if owner != self.owner:
                 return
@@ -208,7 +216,8 @@ class QuoteCapture:
                 self.bid.connection_changed('DISCONNECTED', self.generation)
                 self.last_receipt = None
                 if status == 'connection_failed':
-                    self.failure = 'STREAM_CONNECTION_FAILED'
+                    self.failure = ('STREAM_HTTP_429_CONNECTION_LIMIT' if 'HTTP 429' in error
+                                    else 'STREAM_CONNECTION_FAILED')
 
     def on_tick(self, owner, raw):
         received_at = self.clock()
@@ -229,8 +238,10 @@ class QuoteCapture:
             self.overflow |= len(self.samples) == self.samples.maxlen
             self.age_ms.append((received_at - tick.exchange_ts).total_seconds() * 1000)
             self.samples.append(StreamBook(tick.exchange_ts, received_at, self.generation, book))
-            if self.reconnect is not None and book is not None and book.bid is not None:
+            if (self.reconnect is not None and not self.reconnect['received_fresh_bid_after']
+                    and book is not None and book.bid is not None):
                 self.reconnect['received_fresh_bid_after'] = True
+                self.reconnect_fresh_bid_ms = round((self.monotonic() - self.reconnect_started) * 1000, 3)
 
 
 def _quoted_levels(book):
@@ -241,6 +252,10 @@ def _quoted_levels(book):
 
 def _report(capture, full_samples, failure, attempts):
     samples = list(capture.samples)
+    # LiveBid supplies a book here only after the live identity, freshness
+    # and sequence checks. Compare the best level with the proposed exit size.
+    fresh_bid_sizes = [row.book.bid[1] for row in samples if row.book is not None and row.book.bid is not None]
+    contract = capture.bid.contract
     comparisons = []
     for full in full_samples:
         outcome, reason, evidence = compare_book(full, samples, capture.invalid_frames)
@@ -268,12 +283,16 @@ def _report(capture, full_samples, failure, attempts):
         result = 'INCONCLUSIVE'
     return {
         'result': result, 'failure': failure,
-        'contract': {'exchange': capture.bid.contract.exchange, 'token': capture.bid.contract.token,
-                     'symbol': capture.bid.contract.symbol},
+        'contract': {'exchange': contract.exchange, 'token': contract.token, 'symbol': contract.symbol,
+                     'lot_size': contract.lot_size, 'tick_size': str(contract.tick_size),
+                     'expiry': str(contract.expiry)},
         'full_requests': attempts, 'counts': dict(totals),
         'comparisons': comparisons, 'controlled_reconnect': capture.reconnect,
+        'reconnect_to_first_fresh_bid_ms': capture.reconnect_fresh_bid_ms,
         'stream': {
             'samples': len(samples), 'capture_overflow': capture.overflow, 'rejections': dict(capture.rejections),
+            'fresh_bid_samples': len(fresh_bid_sizes), 'exit_quantity': capture.exit_quantity,
+            'fresh_bid_covering_exit_samples': sum(size >= capture.exit_quantity for size in fresh_bid_sizes),
             'bid_age_limit_ms': age_limit_ms, 'future_timestamps': len(capture.age_ms) - len(ages),
             'older_than_limit': sum(age > age_limit_ms for age in ages),
             'median_ms': round(ages[ceil(len(ages) * 0.50) - 1], 3) if ages else None,
@@ -383,12 +402,15 @@ def main(argv=None):
     parser.add_argument('--symbol', required=True)
     parser.add_argument('--token', required=True)
     parser.add_argument('--master', type=Path, default=Path(DEFAULT_MASTER_PATH))
+    parser.add_argument('--exit-quantity', type=int,
+                        help='Quantity in units for the best-bid depth check (default: one contract lot)')
     parser.add_argument('--local-ip', required=True)
     parser.add_argument('--public-ip', required=True)
     parser.add_argument('--mac-address', required=True)
     args = parser.parse_args(argv)
     try:
         config, contract = _selected_contract(args.symbol, args.token, args.master)
+        capture = QuoteCapture(config, contract, exit_quantity=args.exit_quantity)
         from myQuant.config.defaults import load_live_trading_credentials
         from myQuant.live.login import SmartAPISessionManager, _rest_access_token
         from myQuant.live.websocket_stream import WebSocketTickStreamer
@@ -414,8 +436,8 @@ def main(argv=None):
             )
 
         with requests.Session() as http:
-            report = run_probe(QuoteCapture(config, contract), stream_factory,
-                               lambda: read_full(http, headers, contract))
+            report = run_probe(capture, stream_factory, lambda: read_full(http, headers, contract))
+        report['contract']['master_as_of'] = contract.master_as_of.isoformat()
     except ProbeError as error:
         report = {'result': 'BLOCKED', 'failure': str(error)}
     except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:

@@ -196,6 +196,35 @@ class LiveMarketTlsTests(unittest.TestCase):
         self.assertFalse(scheduled)
         self.on_error.assert_not_called()
 
+    def test_paper_connection_limit_reports_429_and_stops_without_retry(self):
+        self.stream = market.WebSocketTickStreamer(
+            api_key='fixture-key', client_code='TEST', feed_token='fixture-feed',
+            auth_token='fixture-auth', symbol_tokens=self.stream.symbol_tokens,
+            feed_type='SNAP_QUOTE', on_tick=self.on_tick, error_callback=self.on_error,
+            status_callback=self.on_status, run_profile='STREAM_PAPER',
+        )
+        sdk = self.sdk()
+        transport = Mock()
+        transport.connect.side_effect = market.WebSocketBadStatusException(
+            'Handshake rejected', 429, resp_body=b'Raw broker body is omitted',
+        )
+        with (patch.object(market, 'SmartWebSocketV2', return_value=sdk),
+              patch.object(market, 'WebSocket', return_value=transport) as factory,
+              self.assertLogs(market.logger, 'ERROR') as logs):
+            self.stream.start_stream()
+            self.stream.thread.join(timeout=3)
+            self.stream.start_stream()
+        self.assertFalse(self.stream.thread.is_alive())
+        factory.assert_called_once()
+        transport.connect.assert_called_once()
+        transport.shutdown.assert_called_once()
+        sdk.connect.assert_not_called()
+        self.on_error.assert_called_once_with(market._MARKET_CONNECTION_LIMIT)
+        self.on_status.assert_not_called()
+        self.on_tick.assert_not_called()
+        self.assertIn('HTTP 429', logs.output[0])
+        self.assertNotIn('Raw broker body', logs.output[0])
+
     def test_verified_receiver_preserves_sdk_heartbeat(self):
         sdk = self.stream.ws = self.sdk()
         transport = Mock()

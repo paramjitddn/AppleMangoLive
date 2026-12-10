@@ -15,14 +15,18 @@ import json
 import os
 import queue
 import threading
+from collections import deque
+import math
 import pandas as pd
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Callable, Dict, Mapping, Optional, Union
 from types import MappingProxyType
 from myQuant.core.position_manager import PositionManager, RecoveryOutcome
 from myQuant.core.events import WorkingEntryCheck
+from myQuant.core.empirical_entry_permission import EmpiricalEntryPermission
 from myQuant.core.tick_gate import (
     ClassifiedTick,
     FeedHealthSnapshot,
@@ -57,10 +61,13 @@ from myQuant.utils.cloud_artifacts import (
 )
 from myQuant.utils.logger import format_lifecycle_banner
 from myQuant.utils.performance_metrics import PreConvergenceInstrumentor
+from myQuant.utils.time_utils import session_exit_cutoff
 from myQuant.config.defaults import RUNTIME_DATA_DIR
 
 # Module-level logger
 logger = logging.getLogger(__name__)
+
+PAPER_RECOVERY_BLOCKER = "Paper position ownership is unresolved"
 
 # Phase 1.5: Pre-convergence instrumentation
 _pre_convergence_instrumentor = None
@@ -70,12 +77,14 @@ _pre_convergence_instrumentor = None
 class RawTickEngineEvent:
     raw_tick: Mapping[str, Any]
     symbol: str
+    transport_timing_ns: Optional[tuple[int, int]] = None
 
 
 @dataclass(frozen=True)
 class ConnectionEngineEvent:
     status: str
     connection_generation: int
+    message: str = ""
 
 
 @dataclass(frozen=True)
@@ -211,6 +220,7 @@ class LiveTrader:
         paper_buy_amend_ceiling_points: Optional[Decimal] = None,
         intent_journal=None,
         live_risk_contract: Optional[OptionContract] = None,
+        results_output_dir: Optional[Path] = None,
     ) -> None:
         if not isinstance(frozen_config, MappingProxyType):
             raise TypeError(
@@ -282,6 +292,12 @@ class LiveTrader:
                 trusted=True,
             )
             contract_lot_size = self.contract_snapshot.lot_size
+            session = config['session']
+            logger.info(
+                "[SESSION TIMING] exit_cutoff=%s | session_end=%02d:%02d | buffer_minutes=%d | timezone=%s",
+                session_exit_cutoff(session).strftime('%H:%M'), session['end_hour'], session['end_min'],
+                session['end_buffer_minutes'], session['timezone'],
+            )
             logger.info(
                 "[CONTRACT SNAPSHOT] symbol=%s | token=%s | exchange=%s | "
                 "lot_size=%s | master_as_of=%s | row_sha256=%s",
@@ -299,6 +315,7 @@ class LiveTrader:
         self._engine_tick_count = 0
         self._last_engine_heartbeat_log_at: Optional[datetime] = None
         self._last_classified_tick: Optional[ClassifiedTick] = None
+        self._late_market_tick_generation: Optional[int] = None
         self._critical_health_announced = False
         self._stop_after_flatten = False
         # One persistent objective, shared by manual Flatten and Stop. A local
@@ -353,6 +370,17 @@ class LiveTrader:
         self.entry_telemetry_dropped = 0
         self.entry_telemetry_written = 0
         self._entry_telemetry_flushed = False
+        self._entry_diagnostic_written = 0
+        self._entry_diagnostic_dropped = 0
+        self._entry_diagnostic_failed = 0
+        self._entry_execution_telemetry_failed = 0
+        self._entry_diagnostic_pending = None
+        self._entry_avoid_log_cache = {}
+        self._entry_latency_samples = {}
+        self._entry_latency_peaks = {}
+        permission = getattr(self.strategy, "entry_permission_engine", None)
+        if isinstance(permission, EmpiricalEntryPermission):
+            permission.defer_rule_audit = True
         self._entry_telemetry_stop = threading.Event()
         self._entry_telemetry_thread = threading.Thread(
             target=self._entry_telemetry_writer,
@@ -383,6 +411,7 @@ class LiveTrader:
         
         self._results_dialog_text = dialog_text
         self._results_customfilename = customfilename
+        self._results_output_dir = results_output_dir
         self.results_exporter: Optional[ForwardTestResults] = None
         self._run_start_time: Optional[datetime] = None
         self._last_runtime_now: Optional[datetime] = None
@@ -481,6 +510,7 @@ class LiveTrader:
             raw_tick["connection_generation"] = int(
                 self.source.connection_generation
             )
+        callback_ns = raw_tick.pop("websocket_callback_ns", None)
         frozen_raw_tick = _freeze_event_value(raw_tick)
         if not isinstance(frozen_raw_tick, Mapping):
             raise TypeError("Frozen raw tick must remain a mapping")
@@ -488,6 +518,8 @@ class LiveTrader:
             RawTickEngineEvent(
                 raw_tick=frozen_raw_tick,
                 symbol=str(raw_tick["symbol"]),
+                transport_timing_ns=(callback_ns, time.perf_counter_ns())
+                if type(callback_ns) is int else None,
             )
         )
 
@@ -502,6 +534,7 @@ class LiveTrader:
                 connection_generation=int(
                     details["connection_generation"]
                 ),
+                message=str(details.get("message") or ""),
             )
         )
 
@@ -687,6 +720,15 @@ class LiveTrader:
         if getattr(self, '_live_risk', None) is not None:
             self._live_bid.connection_changed(event.status.strip().upper(), event.connection_generation)
             self._refresh_attached_live_risk(now)
+        if event.status == "FAILED" and self.config["run_profile"] == "STREAM_PAPER":
+            failure = event.message or "Market-data WebSocket failed"
+            self.finalization_errors.append(f"market_data: {failure}")
+            self._begin_graceful_shutdown(
+                reason="Market Data Connection Failed", trigger_time=now, detail=failure,
+            )
+            # The transport has stopped permanently. Finalization reports any
+            # unresolved exposure and keeps its checkpoint for recovery.
+            self.is_running = False
 
     def _refresh_attached_live_risk(self, at: datetime) -> None:
         risk = getattr(self, '_live_risk', None)
@@ -732,6 +774,9 @@ class LiveTrader:
         )
         if journal is not None:
             journal.save_daily_risk(manager.daily_risk.state)
+        capture = getattr(self, "_paper_exit_capture", None)
+        if capture is not None:
+            capture.record_risk(at)
         key = (status.get("trading_date"), status.get("paused"), status.get("authorized_limit"))
         if status.get("paused") and key != self._daily_risk_notification_key:
             logger.warning("[DAILY RISK WARNING] %s", status)
@@ -766,12 +811,15 @@ class LiveTrader:
             now=now,
             has_open_position=bool(self.active_position_id),
         )
-        session_exit_detail = self._get_session_exit_detail(now)
+        capture = getattr(self, "_paper_exit_capture", None)
+        if capture is not None:
+            capture.record_feed_health(health, self.active_position_id)
+        scheduled_exit = self._scheduled_session_exit(now)
         if (
             paper and self.active_position_id
             and health.price_exit_allowed
             and self._last_classified_tick is not None
-            and session_exit_detail is None
+            and scheduled_exit is None
             and not self._shutdown_requested
             and self._flatten_reason is None
         ):
@@ -807,12 +855,9 @@ class LiveTrader:
             self._critical_health_announced = False
 
         self._refresh_daily_risk(now, health.price_exit_allowed)
-        if session_exit_detail is not None:
-            self._begin_graceful_shutdown(
-                reason="Session End",
-                trigger_time=now,
-                detail=session_exit_detail,
-            )
+        if scheduled_exit is not None:
+            reason, detail = scheduled_exit
+            self._begin_graceful_shutdown(reason=reason, trigger_time=now, detail=detail)
             if not paper:
                 self._advance_live_entry_protection(now, settle_targets_only=True)
             return
@@ -1545,6 +1590,10 @@ class LiveTrader:
             return
         trade_ts = tick.exchange_ts if tick.exchange_ts is not None else tick.ingest_ts
         if signal.action == "HOLD":
+            permission = getattr(self.strategy, "entry_permission_engine", None)
+            if (getattr(permission, "pending_rule_audit", None) is not None
+                    and signal.reason.startswith("Final Entry Permission Blocked")):
+                return  # The tick's diagnostic now records this rejection.
             logger.info(
                 "[SIGNAL REJECTED] action=HOLD | ts=%s | price=%.2f | reason=%s",
                 trade_ts.isoformat(),
@@ -1744,12 +1793,48 @@ class LiveTrader:
             )
             self.close_position(signal.reason, timestamp=trade_ts)
 
+    def _log_late_market_tick(
+        self, tick: ClassifiedTick, timing_ns: tuple[int, int, int],
+    ) -> None:
+        """Report the first late tick in a burst using the existing clock-age limit."""
+        if not tick.identity_valid or tick.exchange_ts is None:
+            return
+        if tick.clock_valid:
+            self._late_market_tick_generation = None
+            return
+        if tick.exchange_ts > tick.ingest_ts:
+            return
+        if getattr(self, "_late_market_tick_generation", None) == tick.connection_generation:
+            return
+        callback_ns, queue_ns, engine_ns = timing_ns
+        if not callback_ns <= queue_ns <= engine_ns:
+            return
+        self._late_market_tick_generation = tick.connection_generation
+
+        callback_to_queue_ms = (queue_ns - callback_ns) / 1_000_000
+        queue_to_engine_ms = (engine_ns - queue_ns) / 1_000_000
+        # Derive the earlier wall times from the engine's existing timestamp.
+        # Stage durations use a monotonic clock and survive wall-clock corrections.
+        callback_at = tick.ingest_ts - timedelta(microseconds=(engine_ns - callback_ns) / 1_000)
+        queue_at = tick.ingest_ts - timedelta(microseconds=(engine_ns - queue_ns) / 1_000)
+        logger.warning(
+            "[LATE MARKET TICK] symbol=%s generation=%s sequence=%s exchange_at=%s "
+            "callback_at_estimate=%s queue_handoff_at_estimate=%s engine_at=%s "
+            "exchange_to_callback_ms=%.3f callback_to_queue_ms=%.3f "
+            "queue_to_engine_ms=%.3f exchange_to_engine_ms=%.3f",
+            tick.symbol, tick.connection_generation, tick.raw.get("sequence_number"),
+            tick.exchange_ts.isoformat(), callback_at.isoformat(), queue_at.isoformat(),
+            tick.ingest_ts.isoformat(), (callback_at - tick.exchange_ts).total_seconds() * 1000,
+            callback_to_queue_ms, queue_to_engine_ms, tick.broker_delta_sec * 1000,
+        )
+
     def _process_raw_tick(
         self,
         raw_tick: Dict[str, Any],
         symbol: str,
         *,
         observed_at: Optional[datetime],
+        market_timing_ns: Optional[tuple[int, int, int]] = None,
     ) -> None:
         is_file_source = self.config["data_source"]["kind"] == "FILE"
         if is_file_source:
@@ -1772,6 +1857,8 @@ class LiveTrader:
                 raw_tick["connection_generation"]
             ),
         )
+        if market_timing_ns is not None:
+            self._log_late_market_tick(tick, market_timing_ns)
         if is_file_source and self.feed_health_monitor.connection_generation == 0:
             if tick.exchange_ts is None:
                 return
@@ -1789,7 +1876,7 @@ class LiveTrader:
         health = self.feed_health_monitor.record_tick(tick)
         capture = getattr(self, "_paper_exit_capture", None)
         if capture is not None:
-            capture.record_tick(tick, health, self.active_position_id)
+            capture.record_tick(tick, health, self.active_position_id, market_timing_ns)
         if live_risk_attached:
             self._live_bid.observe(tick)
             self._refresh_attached_live_risk(tick.ingest_ts)
@@ -1806,6 +1893,7 @@ class LiveTrader:
                 customfilename=self._results_customfilename,
                 rules_snapshot=self.rules_snapshot,
             )
+            self.results_exporter.file_output_directory = getattr(self, "_results_output_dir", None)
             self.results_exporter.session_log_capture = getattr(
                 self, "_session_log_capture", None
             )
@@ -1821,13 +1909,12 @@ class LiveTrader:
         if health.price_exit_allowed:
             self._last_classified_tick = tick
 
-        session_exit_detail = self._get_session_exit_detail(event_time)
-        if session_exit_detail is not None:
-            self._begin_graceful_shutdown(
-                reason="Session End",
-                trigger_time=event_time,
-                detail=session_exit_detail,
-            )
+        # In Live Paper, fence even backlogged quotes using the current engine time.
+        exit_at = tick.ingest_ts if self.config.get("run_profile") == "STREAM_PAPER" else event_time
+        scheduled_exit = self._scheduled_session_exit(exit_at)
+        if scheduled_exit is not None:
+            reason, detail = scheduled_exit
+            self._begin_graceful_shutdown(reason=reason, trigger_time=exit_at, detail=detail)
             if live_risk_attached:
                 self._advance_live_entry_protection(tick.ingest_ts, settle_targets_only=True)
             return
@@ -1868,32 +1955,53 @@ class LiveTrader:
         live_entry_check = protection.working_entry_check() if protection is not None else None
         if live_entry_check is not None:
             entry_check = live_entry_check
+        permission = getattr(self.strategy, "entry_permission_engine", None)
+        deferred = isinstance(permission, EmpiricalEntryPermission) and permission.defer_rule_audit
+        if deferred:
+            permission.pending_rule_audit = None
+            permission.last_permission_duration_ns = None
         signal = None
         if tick.timestamp_valid:
             if entry_check is None:
                 signal = self.strategy.evaluate_tick(tick, entry_health=health)
             else:
                 signal = self.strategy.evaluate_tick(tick, entry_health=health, working_entry=entry_check)
-        if entry_check is not None:
+        audit = permission.pending_rule_audit if deferred else None
+        measured = deferred and permission.last_permission_duration_ns is not None
+        decision_ready_ns = time.perf_counter_ns() if measured else None
+        intent_id = None
+        if audit is not None:
+            self._entry_diagnostic_pending = []
             if pending_buy is not None:
-                self._cancel_paper_entry_if_needed(
-                    tick.ingest_ts, health,
-                    (entry_check.reason or "ENTRY_RULE_BLOCKED") if entry_check.allowed is False else None,
-                )
-            if signal is not None and signal.action == "BUY":
-                signal = None  # This tick was evaluating the original order.
+                intent_id = pending_buy.entry_request.intent_id
+            elif live_entry_check is not None and protection._working_entry_reference is not None:
+                intent_id = protection._working_entry_reference[0]
+        try:
+            if entry_check is not None:
+                if pending_buy is not None:
+                    self._cancel_paper_entry_if_needed(
+                        tick.ingest_ts, health,
+                        (entry_check.reason or "ENTRY_RULE_BLOCKED") if entry_check.allowed is False else None,
+                    )
+                if signal is not None and signal.action == "BUY":
+                    signal = None  # This tick was evaluating the original order.
 
-        self._resolve_tick_actions(
-            signal,
-            tick,
-            health,
-            evaluated_position_id=evaluated_position_id,
-            live_entry_check=live_entry_check,
-        )
-        if (pending_buy is not None and entry_check.allowed is True
-                and self._paper_working is pending_buy and pending_buy.entry_cancel_reason is None
-                and health.entry_allowed and tick.price is not None and tick.exchange_ts is not None):
-            self._advance_paper_order(Decimal(str(tick.price)), tick.exchange_ts, entry_tick=tick)
+            self._resolve_tick_actions(
+                signal,
+                tick,
+                health,
+                evaluated_position_id=evaluated_position_id,
+                live_entry_check=live_entry_check,
+            )
+            if (pending_buy is not None and entry_check.allowed is True
+                    and self._paper_working is pending_buy and pending_buy.entry_cancel_reason is None
+                    and health.entry_allowed and tick.price is not None and tick.exchange_ts is not None):
+                self._advance_paper_order(Decimal(str(tick.price)), tick.exchange_ts, entry_tick=tick)
+        finally:
+            if measured:
+                self._publish_permission_diagnostic(
+                    permission, audit, tick, signal, entry_check, intent_id, decision_ready_ns,
+                )
         if not live_risk_attached:
             self._refresh_daily_risk(event_time, health.price_exit_allowed)
 
@@ -1981,6 +2089,15 @@ class LiveTrader:
             f"{effective_end.strftime('%H:%M')}"
         )
 
+    def _scheduled_session_exit(self, at: datetime) -> Optional[tuple[str, str]]:
+        detail = self._get_session_exit_detail(at)
+        if detail is not None:
+            return "Session End", detail
+        deadline = getattr(self, "_paper_run_deadline", None)
+        if deadline is not None and time.monotonic() >= deadline:
+            return "Paper Run Duration Reached", "One-hour Live Paper run limit reached"
+        return None
+
     def _begin_graceful_shutdown(
         self,
         *,
@@ -2051,7 +2168,7 @@ class LiveTrader:
         if self.active_position_id is not None or self.position_manager.positions:
             blockers.append("Paper position is still open or not finalized")
         if self.position_manager.risk_recovery_blocked:
-            blockers.append("Paper position ownership is unresolved")
+            blockers.append(PAPER_RECOVERY_BLOCKER)
         if at is None:
             return tuple(blockers + ["Execution observation time is unavailable"])
         try:
@@ -2157,6 +2274,16 @@ class LiveTrader:
             if blockers:
                 logger.warning("[FLATTEN] waiting | %s", '; '.join(blockers))
         if blockers:
+            if (
+                self.is_running
+                and self.config["run_profile"] == "STREAM_PAPER"
+                and self._shutdown_requested
+                and blockers == (PAPER_RECOVERY_BLOCKER,)
+            ):
+                # No current paper exposure or orders remain. Finalization
+                # records the unresolved recovery and preserves the checkpoint.
+                logger.warning("[SESSION EXIT] stopping paper capture with recovery unresolved")
+                self.is_running = False
             return
         if automatic_flatten:
             protection.finish_flatten()
@@ -2229,8 +2356,16 @@ class LiveTrader:
             return
         if isinstance(event, RawTickEngineEvent):
             observed_at = None
+            market_timing_ns = None
             if self.config["data_source"]["kind"] != "FILE":
                 observed_at = runtime_now()
+                if event.transport_timing_ns is not None:
+                    market_timing_ns = (*event.transport_timing_ns, time.perf_counter_ns())
+                    callback, queued, picked_up = market_timing_ns
+                    if hasattr(self, "_entry_latency_peaks") and callback <= queued <= picked_up:
+                        tick_id = self._engine_tick_count + 1
+                        self._note_entry_latency("callback_to_queue", queued - callback, tick_id)
+                        self._note_entry_latency("queue_to_engine", picked_up - queued, tick_id)
                 self._last_runtime_now = observed_at
                 if hasattr(self.source, "record_engine_tick"):
                     self.source.record_engine_tick(observed_at)
@@ -2243,6 +2378,7 @@ class LiveTrader:
                 dict(event.raw_tick),
                 event.symbol,
                 observed_at=observed_at,
+                market_timing_ns=market_timing_ns,
             )
             if capture is not None:
                 capture.record_position(self.active_position_id, observed_at, tick=capture.tick_count)
@@ -2410,8 +2546,14 @@ class LiveTrader:
         if capture is not None:
             try:
                 capture.record_position(self.active_position_id, check_time)
+                capture.record_risk(check_time, stage="end")
+                capture.close(
+                    at=check_time, reason=final_reason, requested_at=self._shutdown_trigger_time,
+                    blockers=self.completion_blockers,
+                )
+            except Exception as exc:
+                self._record_finalization_error("paper_exit_evidence", exc)
             finally:
-                capture.close()
                 self._paper_exit_capture = None
 
         try:
@@ -2671,17 +2813,67 @@ class LiveTrader:
         if self.results_exporter is not None:
             self.results_exporter.gui_instance = gui_instance
 
-    def enqueue_entry_telemetry(self, event: dict) -> None:
+    def _note_entry_latency(self, stage, duration_ns, tick_id):
+        samples = self._entry_latency_samples.get(stage)
+        if samples is None:
+            samples = self._entry_latency_samples[stage] = deque(maxlen=20_000)
+        samples.append(duration_ns)
+        peak = self._entry_latency_peaks.get(stage)
+        if peak is None or duration_ns > peak[0]:
+            self._entry_latency_peaks[stage] = (duration_ns, tick_id)
+
+    def _publish_permission_diagnostic(self, permission, audit, tick, signal, check, intent_id, ready_ns):
+        finished_ns = time.perf_counter_ns()
+        tick_id = self._engine_tick_count + 1
+        self._note_entry_latency("rule_evaluation", permission.last_permission_duration_ns, tick_id)
+        self._note_entry_latency("decision_to_workflow_return", finished_ns - ready_ns, tick_id)
+        records = self._entry_diagnostic_pending
+        self._entry_diagnostic_pending = None
+        permission.pending_rule_audit = None
+        if audit is None:
+            return
+
         try:
-            self.entry_telemetry_queue.put_nowait(dict(event))
-        except queue.Full:
-            self.entry_telemetry_dropped += 1
-            if self.entry_telemetry_dropped == 1 or self.entry_telemetry_dropped % 100 == 0:
-                logger.warning(
-                    "[ENTRY_ANALYSIS_DROP] reason=queue_full | dropped=%d | maxsize=%d",
-                    self.entry_telemetry_dropped,
-                    self.entry_telemetry_queue.maxsize,
+            decision = permission.last_decision
+            decision_facts = {
+                key: decision.telemetry.get(key)
+                for key in (
+                    "avoid_rule_ids", "avoid_action", "avoid_reasons", "avoid_unresolved",
+                    "avoid_warning_rule_ids", "avoid_warning_reasons", "entry_classification",
+                    "matched_entry_rule_id", "permission_source",
                 )
+            }
+            decision_facts.update(
+                permission_allowed=decision.allowed, permission_lots=decision.lots,
+                permission_bsl_points=decision.bsl_points, permission_size_scalar=decision.size_scalar,
+            )
+            # These fields are scalars or lists of decision-owned values. The
+            # engine never mutates their contents after returning the decision.
+            window = self.strategy._preentry_market_window.snapshot()
+            self._queue_entry_telemetry(
+                "permission", (audit, tick_id, tick.ingest_ts, tick.price, decision.reason,
+                               decision_facts, window, check is not None, intent_id,
+                               signal.reason if signal is not None and signal.action == "HOLD" else None),
+            )
+        except Exception:
+            # Diagnostics are observational, including snapshot construction.
+            self._entry_diagnostic_failed += 1
+        finally:
+            self._note_entry_latency("diagnostic_handoff", time.perf_counter_ns() - finished_ns, tick_id)
+            for event in records or ():
+                self.enqueue_entry_telemetry(event)
+
+    def _queue_entry_telemetry(self, kind, event):
+        try:
+            self.entry_telemetry_queue.put_nowait((kind, time.perf_counter_ns(), event))
+        except queue.Full:
+            if kind == "permission":
+                self._entry_diagnostic_dropped += 1
+            else:
+                self.entry_telemetry_dropped += 1
+
+    def enqueue_entry_telemetry(self, event: dict) -> None:
+        self._queue_entry_telemetry("executed", dict(event))
 
     def enqueue_executed_entry_telemetry(self, position_id: str, executed_qty: int) -> None:
         event = self.strategy.pop_pending_entry_analysis_event(
@@ -2695,24 +2887,114 @@ class LiveTrader:
                 executed_qty,
             )
             return
-        self.enqueue_entry_telemetry(event)
+        pending = getattr(self, "_entry_diagnostic_pending", None)
+        if pending is not None:
+            pending.append(event)
+        else:
+            self.enqueue_entry_telemetry(event)
+
+    def _write_entry_diagnostic(self, timestamp, source, label, payload):
+        capture = getattr(self, "_session_log_capture", None)
+        if capture is not None:
+            message = (payload if isinstance(payload, str)
+                       else json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str))
+            capture.append_entry_diagnostic(
+                f"{timestamp} [INFO] {source}: [{label}] {message}",
+            )
+
+    def _write_permission_diagnostic(self, item):
+        audit, tick_id, at, price, reason, facts, window, working, intent_id, rejected = item
+        _, funnel = audit.entry_rules.match_with_funnel(audit.features)
+        record = EmpiricalEntryPermission.record_rule_funnel(
+            audit.summary, funnel, audit.entry_decision_id, audit.timestamp,
+        )
+        record.update(
+            **{key: facts[key] for key in ("permission_allowed", "permission_lots",
+                                          "permission_bsl_points", "permission_size_scalar")},
+            reason=reason, engine_tick=tick_id, intent_id=intent_id, working_entry=working,
+            config_hash=self.rules_snapshot.get("config_hash"),
+            entry_rules_sha256=self.rules_snapshot.get("entry", {}).get("sha256"),
+            avoid_rules_sha256=self.rules_snapshot.get("avoid", {}).get("sha256"),
+        )
+        source = "myQuant.core.empirical_entry_permission"
+        timestamp = at.isoformat(timespec="milliseconds")
+        decision_at = audit.timestamp or at
+        self._write_entry_diagnostic(timestamp, source, "EPE_RULE_FUNNEL", record)
+        if rejected is not None and facts.get("permission_source") == "AVOID_RULE":
+            # Use the decision facts and the frozen feature inputs, including
+            # fields older block evidence did not retain for replay.
+            snapshot = {**window, **asdict(audit.features)}
+            snapshot.update(atr_relative_delta5=audit.features.atr_relative_delta5,
+                            session_high_drawdown=audit.features.session_high_drawdown,
+                            recent_high_distance_atr=audit.features.recent_high_distance_atr)
+            ids = facts["avoid_rule_ids"] or []
+            if self.strategy._avoid_rule_block_is_new(
+                decision_at, ids, facts.get("entry_classification"), facts.get("matched_entry_rule_id"),
+                snapshot, self._entry_avoid_log_cache,
+            ):
+                self._write_entry_diagnostic(timestamp, "myQuant.core.liveStrategy.analysis",
+                    "AVOID_RULE_BLOCK", {
+                        **facts, "event": "AVOID_RULE_BLOCK", "schema_version": "AVOID_RULE_BLOCK_V2",
+                        "timestamp": decision_at.isoformat(), "entry_decision_id": audit.entry_decision_id,
+                        "avoid_rule_id": ids[0] if ids else None, "reason": reason,
+                        "canonical_features": snapshot, "engine_tick": tick_id,
+                    })
+        if rejected is not None:
+            self._write_entry_diagnostic(timestamp, __name__, "SIGNAL REJECTED",
+                f"action=HOLD | ts={decision_at.isoformat()} | price={price:.2f} | reason={rejected}")
+
+    def _write_entry_shadow_diagnostic(self, event: dict) -> None:
+        decision = event["decision_telemetry"]
+        execution = event["execution_telemetry"]
+        unresolved = decision.get("avoid_unresolved") or []
+        unresolved_ids = {item["rule_id"] for item in unresolved}
+        matched = [
+            rule_id for rule_id in decision.get("avoid_warning_rule_ids") or []
+            if rule_id not in unresolved_ids
+        ]
+        self._write_entry_diagnostic(event["timestamp"], __name__, "ENTRY_SHADOW", {
+            "schema_version": "ENTRY_SHADOW_V1",
+            "timestamp": event["timestamp"],
+            "entry_decision_id": decision.get("entry_decision_id"),
+            "position_id": execution["position_id"],
+            "matched_entry_rule_id": decision.get("matched_entry_rule_id"),
+            "matched_shadow_rule_ids": matched,
+            "avoid_unresolved": unresolved,
+        })
 
     def _entry_telemetry_writer(self) -> None:
         while not self._entry_telemetry_stop.is_set() or not self.entry_telemetry_queue.empty():
             try:
-                event = self.entry_telemetry_queue.get(timeout=0.25)
+                kind, queued_ns, event = self.entry_telemetry_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
+            started_ns = time.perf_counter_ns()
+            tick_id = event[1] if kind == "permission" else None
             try:
-                # ENTRY_ANALYSIS is an exact machine-readable audit record.
-                # Preserve the original runtime float values; display rounding
-                # belongs only in downstream reports or human-readable logs.
-                logger.info(
-                    "[ENTRY_ANALYSIS] %s",
-                    json.dumps(event, sort_keys=True, separators=(",", ":"), default=str),
-                )
-                self.entry_telemetry_written += 1
+                if kind == "permission":
+                    self._write_permission_diagnostic(event)
+                    self._entry_diagnostic_written += 1
+                else:
+                    if "execution_telemetry" in event:
+                        self._write_entry_shadow_diagnostic(event)
+                    audit = event.pop("_rule_audit", None)
+                    if audit is not None and getattr(self, "_session_log_capture", None) is not None:
+                        telemetry = event["decision_telemetry"]
+                        _, telemetry["rule_match_funnel"] = audit.entry_rules.match_with_funnel(audit.features)
+                        avoid_funnel = audit.avoid_funnel()
+                        if avoid_funnel is not None:
+                            telemetry["avoid_rule_funnel"] = avoid_funnel
+                    self._write_entry_diagnostic(event["timestamp"], __name__, "ENTRY_ANALYSIS", event)
+                    self.entry_telemetry_written += 1
+            except Exception:
+                if kind == "permission":
+                    self._entry_diagnostic_failed += 1
+                else:
+                    self._entry_execution_telemetry_failed += 1
             finally:
+                if tick_id is not None:
+                    self._note_entry_latency("writer_queue", started_ns - queued_ns, tick_id)
+                    self._note_entry_latency("writer_format_and_write", time.perf_counter_ns() - started_ns, tick_id)
                 self.entry_telemetry_queue.task_done()
 
     def flush_entry_telemetry(self, timeout_seconds: float = 5.0) -> None:
@@ -2723,19 +3005,40 @@ class LiveTrader:
         self._entry_telemetry_thread.join(timeout=float(timeout_seconds))
         self._entry_telemetry_flushed = True
 
-        if self.entry_telemetry_queue.empty():
-            logger.info(
-                "[ENTRY_ANALYSIS_SUMMARY] written=%d | dropped=%d",
-                self.entry_telemetry_written,
-                self.entry_telemetry_dropped,
-            )
-        else:
-            logger.warning(
-                "[ENTRY_ANALYSIS_FLUSH_INCOMPLETE] remaining=%d | written=%d | dropped=%d",
-                self.entry_telemetry_queue.qsize(),
-                self.entry_telemetry_written,
-                self.entry_telemetry_dropped,
-            )
+        writer_active = self._entry_telemetry_thread.is_alive()
+        missing = (self._entry_diagnostic_dropped + self._entry_diagnostic_failed
+                   + self.entry_telemetry_dropped + self._entry_execution_telemetry_failed)
+        incomplete = writer_active or bool(missing)
+        capture = getattr(self, "_session_log_capture", None)
+        if isinstance(capture, SessionLogCapture):
+            capture.entry_diagnostics_complete = not incomplete
+        logger.log(logging.WARNING if incomplete else logging.INFO,
+            "[ENTRY_DIAGNOSTICS_SUMMARY] complete=%s | candidates=%d | candidate_dropped=%d | "
+            "candidate_failed=%d | entries=%d | entry_dropped=%d | entry_failed=%d | "
+            "pending=%d | worker_active=%s | workbook_capture=%s",
+            capture is not None and not incomplete, self._entry_diagnostic_written, self._entry_diagnostic_dropped,
+            self._entry_diagnostic_failed, self.entry_telemetry_written, self.entry_telemetry_dropped,
+            self._entry_execution_telemetry_failed, self.entry_telemetry_queue.qsize(), writer_active,
+            capture is not None,
+        )
+        logger.info("[ENTRY_ANALYSIS_SUMMARY] written=%d | dropped=%d",
+                    self.entry_telemetry_written if capture is not None else 0, self.entry_telemetry_dropped)
+        permission = getattr(self.strategy, "entry_permission_engine", None)
+        if not writer_active and isinstance(permission, EmpiricalEntryPermission) and permission.defer_rule_audit:
+            permission.log_rule_funnel_summary()
+        stats = {}
+        for stage in list(self._entry_latency_samples):
+            if writer_active and stage.startswith("writer_"):
+                continue
+            ordered = sorted(self._entry_latency_samples[stage])
+            peak, tick_id = self._entry_latency_peaks[stage]
+            stats[stage] = {
+                "samples": len(ordered), "max_tick": tick_id, "max_ms": round(peak / 1e6, 3),
+                "p50_ms": round(ordered[math.ceil(len(ordered) * .50) - 1] / 1e6, 3),
+                "p95_ms": round(ordered[math.ceil(len(ordered) * .95) - 1] / 1e6, 3),
+            }
+        if stats:
+            logger.info("[ENTRY_LATENCY_SUMMARY] %s", json.dumps(stats, separators=(",", ":")))
 
     def _generate_performance_report(self):
         """Generate and display baseline performance report if instrumentation enabled."""
@@ -2917,6 +3220,10 @@ class LiveTrader:
         self.result_box = result_box
         self.run_once = run_once
         self._session_log_capture = None
+        self._paper_run_deadline = None
+        if self.config["run_profile"] == "STREAM_PAPER" and self.config.get("paper_one_hour_limit"):
+            self._paper_run_deadline = time.monotonic() + 3600
+            logger.info("[LIVE PAPER] One-hour run limit enabled from engine startup")
         if not self.skip_excel_export and getattr(self, "capture_workbook_logs", True):
             try:
                 self._session_log_capture = SessionLogCapture()
@@ -2972,6 +3279,7 @@ class LiveTrader:
             if path and self.contract_snapshot is not None:
                 self._paper_exit_capture = PaperExitCapture(
                     path, self.config, self.contract_snapshot, self.position_manager)
+                self._paper_exit_capture.record_risk(self._last_runtime_now, stage="start")
         except (OSError, ValueError, RuntimeError):
             logger.exception("[PAPER EXIT CAPTURE] Could not start optional evidence capture")
 

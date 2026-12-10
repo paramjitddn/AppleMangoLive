@@ -124,6 +124,12 @@ def _validate_run_profile(cfg: Dict[str, Any]) -> list[str]:
         errors.append(f"Invalid run_profile: {raw_profile!r}")
         return errors
 
+    if "paper_one_hour_limit" in cfg:
+        if profile is not RunProfile.STREAM_PAPER:
+            errors.append("paper_one_hour_limit is only supported for STREAM_PAPER")
+        elif not isinstance(cfg["paper_one_hour_limit"], bool):
+            errors.append("paper_one_hour_limit must be boolean")
+
     required_sections = ("data_source", "execution", "capital")
     for section in required_sections:
         if section not in cfg:

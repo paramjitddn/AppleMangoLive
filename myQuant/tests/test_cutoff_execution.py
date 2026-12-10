@@ -19,6 +19,32 @@ CUTOFF = datetime(2026, 11, 3, 9, 40, tzinfo=timezone.utc)
 
 
 class CutoffExecutionTests(unittest.TestCase):
+    def test_frozen_end_buffer_controls_gui_engine_and_position_cutoff(self):
+        from myQuant.gui.noCamel1 import UnifiedTradingGUI
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.csv'
+            path.write_text('timestamp,price,volume\n', encoding='utf-8')
+            for buffer, expected in ((20, CUTOFF), (15, CUTOFF + timedelta(minutes=5))):
+                with self.subTest(buffer=buffer):
+                    config = create_config_from_defaults(RunProfile.FILE_PAPER)
+                    config['instrument'].update(symbol='DataFile', instrument_type='NIFTY')
+                    config['data_source']['filepath'] = str(path)
+                    self.assertEqual((config['session']['end_hour'], config['session']['end_min']), (15, 30))
+                    config['session']['end_buffer_minutes'] = buffer
+                    frozen = validate_and_freeze_config(config)
+                    components = build_runtime_components(frozen, PRODUCTION_FACTORIES)
+                    trader = LiveTrader(frozen, components)
+                    cutoff = expected.astimezone(configure_market_timezone(frozen['session']['timezone']))
+                    summary = UnifiedTradingGUI._build_config_summary(None, frozen, 'DATA', 'CSV', '')
+                    cutoff_line = next(line for line in summary.splitlines() if 'Session exit cutoff' in line)
+                    self.assertIn(f'{cutoff:%H:%M} (15:30 less {buffer} min, Asia/Kolkata)', cutoff_line)
+                    self.assertEqual(trader.strategy.get_effective_session_times()[1], cutoff.time())
+                    self.assertIsNone(trader._get_session_exit_detail(expected - timedelta(seconds=1)))
+                    self.assertIn(f'{cutoff:%H:%M}', trader._get_session_exit_detail(expected))
+                    self.assertFalse(trader.position_manager.should_exit_for_session_end(cutoff - timedelta(seconds=1)))
+                    self.assertTrue(trader.position_manager.should_exit_for_session_end(cutoff))
+
     def run_scenario(self, *, cancellation='immediate', clock=False, partial_exit=False,
                      calendar_clock=False, automatic_delivery=False):
         configure_market_timezone('Asia/Kolkata')

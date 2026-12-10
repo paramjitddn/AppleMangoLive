@@ -15,7 +15,7 @@ This module provides 6 core utilities:
 """
 
 from datetime import datetime, time, timedelta
-from typing import Optional
+from typing import Mapping, Optional
 import logging
 
 import pytz
@@ -135,6 +135,15 @@ def apply_buffer_to_time(base_time: time, buffer_minutes: int, is_start: bool = 
         dt -= timedelta(minutes=buffer_minutes)
     
     return dt.time()
+
+def session_exit_cutoff(session: Mapping[str, int]) -> time:
+    """Derive the engine's exit cutoff from the frozen session end and buffer."""
+    return apply_buffer_to_time(
+        time(session['end_hour'], session['end_min']),
+        session['end_buffer_minutes'],
+        is_start=False,
+    )
+
 
 def format_timestamp(dt: datetime, include_timezone: bool = False) -> str:
     """

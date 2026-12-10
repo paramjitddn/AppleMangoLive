@@ -3,6 +3,7 @@
 import logging
 import sys
 import tempfile
+import threading
 
 from myQuant.utils.logger import MarketTimeFormatter
 
@@ -30,6 +31,18 @@ class SessionLogCapture:
         self._logger = logging.getLogger()
         self._logger.addHandler(self._handler)
         self._attached = True
+        self.entry_diagnostics_complete = None
+        self._diagnostics_lock = threading.Lock()
+        self._diagnostics = None
+
+    def append_entry_diagnostic(self, line: str) -> None:
+        # This destination shares no handler or write lock with trading logs.
+        with self._diagnostics_lock:
+            if self._diagnostics is None:
+                self._diagnostics = tempfile.TemporaryFile(
+                    mode="w+", encoding="utf-8", newline="",
+                )
+            self._diagnostics.write(line + "\n")
 
     def read_text(self):
         # Logging handlers serialize emit() with this same lock.  Manual
@@ -42,9 +55,24 @@ class SessionLogCapture:
             self._stream.seek(0)
             text = self._stream.read()
             self._stream.seek(0, 2)
-            return text
         finally:
             self._handler.release()
+
+        if not self._diagnostics_lock.acquire(blocking=False):
+            self.entry_diagnostics_complete = False
+            return text + "[ENTRY_DIAGNOSTICS_SNAPSHOT_INCOMPLETE] writer is still active\n"
+        try:
+            if self._diagnostics is None:
+                return text
+            self._diagnostics.seek(0)
+            diagnostic_text = self._diagnostics.read()
+            self._diagnostics.seek(0, 2)
+            return text + diagnostic_text
+        except OSError:
+            self.entry_diagnostics_complete = False
+            return text + "[ENTRY_DIAGNOSTICS_SNAPSHOT_INCOMPLETE] could not read diagnostic spool\n"
+        finally:
+            self._diagnostics_lock.release()
 
     def detach(self):
         if self._attached:
@@ -61,3 +89,10 @@ class SessionLogCapture:
             self._stream.close()
         finally:
             self._handler.release()
+        if self._diagnostics_lock.acquire(blocking=False):
+            try:
+                if self._diagnostics is not None:
+                    self._diagnostics.close()
+                    self._diagnostics = None
+            finally:
+                self._diagnostics_lock.release()
