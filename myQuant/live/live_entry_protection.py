@@ -291,7 +291,8 @@ class LiveEntryProtection:
         self._project_position(None)
 
     def submit(self, *, symbol, entry_price, timestamp, checkpoint_time, lots_override,
-               base_sl_points_override, entry_decision_id, early_failure_context, on_first_fill):
+               base_sl_points_override, entry_decision_id, early_failure_context, on_first_fill,
+               sizing_zone="B"):
         """Use the strategy's approved lot count and persist its stop plan with the BUY."""
         at = checkpoint_time
         try:
@@ -328,6 +329,7 @@ class LiveEntryProtection:
                 self.placement, request, at=at, capital=self.trader._current_live_capital(),
                 adverse_exit_price=adverse_exit, request_refresh=self._request_refresh,
                 initial_protection=plan,
+                sizing_zone=sizing_zone,
             )
         except (JournalError, ValueError) as exc:
             logger.warning('[LIVE ENTRY] decision=%s rejected=%s', entry_decision_id, exc)

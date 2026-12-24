@@ -111,7 +111,7 @@ class LiveBidTests(LiveSellFixture, unittest.TestCase):
         self.assertFalse(self.status['paused'])
         self.tick(bid=18800, sequence=2)
         self.assertEqual(self.trader.last_price, 192)
-        self.assertEqual((self.status['open_loss'], self.status['assessed_pnl']), (1560, -1590))
+        self.assertEqual((self.status['open_loss'], self.status['assessed_pnl']), (1560, -1595.32))
         self.assertTrue(self.status['paused'] and self.status['warning'])
         self.assertTrue(self.journal.state['daily_risk']['warning'])
         self.assertEqual(self.health_reason, 'LIVE_BID_READY')

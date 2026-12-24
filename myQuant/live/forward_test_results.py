@@ -30,6 +30,7 @@ from myQuant.live.rules_sheet import (
     capture_enabled_rules,
 )
 from myQuant.live.position_points import calculate_position_points
+from myQuant.core.zone_sizing import zone_policy
 
 logger = logging.getLogger(__name__)
 EXCEL_LOG_MAX_ROWS = 1_048_576
@@ -298,7 +299,20 @@ class ForwardTestResults:
         # Use new dashboard-based export
         self._create_dashboard_export(ws, detected_mode)
         append_rules_worksheet(wb, self.rules_snapshot)
+        paper_metadata = {}
+        if self.artifact_metadata["run_profile"] == "FILE_PAPER" and isinstance(
+            getattr(self.position_manager, "paper_entries", None), dict
+        ):
+            from myQuant.live.paper_calibration import append_paper_calibration
+            paper_metadata = append_paper_calibration(wb, self.config, self.position_manager)
         
+        # F3.2 is produced by the entry writer. Export a compact view for
+        # either paper profile, independent of the bounded GUI log preview.
+        observations = getattr(self, "zone_observations", None)
+        if observations is not None:
+            observations = list(observations)
+            paper_metadata.update(f32_observation=True, f32_rows=len(observations))
+
         # Save main dashboard sheet
         wb.save(working_filename)
 
@@ -311,6 +325,9 @@ class ForwardTestResults:
                     "avoid_rules_sha256": self.artifact_metadata["avoid_rules_sha256"],
                     # Promoted only after the complete sheet has been written.
                     "session_log_source": "unavailable",
+                    **({"paper_session_id": self.artifact_metadata["paper_session_id"]}
+                       if "paper_session_id" in self.artifact_metadata else {}),
+                    **paper_metadata,
                 }
             ]
         )
@@ -320,6 +337,15 @@ class ForwardTestResults:
             mode="a",
             if_sheet_exists="replace",
         ) as writer:
+            if observations is not None:
+                rows = observations or [{"status": "No recorded F3.2 entries"}]
+                pd.DataFrame(rows).to_excel(writer, sheet_name="Zone Observations", index=False)
+                sheet = writer.sheets["Zone Observations"]
+                sheet.freeze_panes = "C2"
+                sheet.auto_filter.ref = sheet.dimensions
+                for column in sheet.columns:
+                    width = max(len(str(c.value)) for c in column)
+                    sheet.column_dimensions[column[0].column_letter].width = min(60, max(12, width + 2))
             metadata_df.to_excel(
                 writer,
                 sheet_name="Run Metadata",
@@ -1091,6 +1117,10 @@ class ForwardTestResults:
                 self.config["capital"]["dummy_capital"]
             )
             capital_label = "Dummy Capital"
+            zones = zone_policy(self.config)
+            if zones and zones["special_reserve"]:
+                configured_dummy_capital += zones["special_reserve"]
+                capital_label = "Funded incl. reserve"
             capital_value = configured_dummy_capital
             return_value = (
                 calculated_net_pnl / configured_dummy_capital * 100
@@ -1312,6 +1342,11 @@ class ForwardTestResults:
     def _add_risk_params(self, config_data: list, risk: dict):
 
         """Add risk management parameters - only if configured"""
+        zones = risk.get("zone_sizing")
+        if zones and zones["enabled"]:
+            config_data.extend([("Zone A special reserve (INR)", zones["special_reserve"]),
+                                ("Zone C fraction", zones["zone_c_fraction"]),
+                                ("Sizing reserve (points)", zones["reserve_points"])])
 
         # Basic risk parameters
 

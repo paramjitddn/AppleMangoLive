@@ -76,6 +76,7 @@ from myQuant.utils.config_helper import (
     RunProfile,
     create_config_from_defaults,
     config_to_json_dict,
+    calculate_config_hash,
     validate_and_freeze_config,
     validate_config,
     freeze_config,
@@ -92,7 +93,10 @@ from myQuant.live.runtime_composition import (
 )
 from myQuant.live.forward_test_results import ForwardTestResults
 
-from myQuant.config.defaults import DEFAULT_CONFIG, PROFILE_CONFIG, RUNTIME_DATA_DIR
+from myQuant.config.defaults import (
+    DEFAULT_CONFIG, F38_B_POLICY, F38_B_SPECIAL_RESERVE, GUI_PAPER_DUMMY_CAPITAL,
+    PROFILE_CONFIG, RUNTIME_DATA_DIR, STANDARD_FILE_POLICY,
+)
 from myQuant.utils.cloud_artifacts import download_and_acknowledge_manifest
 from myQuant.utils.logger import (
     MarketTimeFormatter,
@@ -608,6 +612,8 @@ class UnifiedTradingGUI(tk.Tk):
 
         # Forward Test Risk management (from defaults.py)
         self.ft_base_sl_enabled = tk.BooleanVar(value=risk_config['base_sl_enabled'])
+        self.ft_zone_sizing = tk.BooleanVar(value=risk_config["zone_sizing"]["enabled"])
+        self.ft_observe_f32 = tk.BooleanVar(value=risk_config["zone_sizing"]["f32_observation"]["enabled"])
         self.ft_use_stop_loss = self.ft_base_sl_enabled
         self.ft_base_sl_points = tk.StringVar(value=str(risk_config['base_sl_points']))
         self.ft_use_take_profit = tk.BooleanVar(value=True)  # Always enabled for live trading
@@ -816,6 +822,11 @@ class UnifiedTradingGUI(tk.Tk):
         self.ft_data_sim_filename = tk.StringVar(value="")  # Custom filename for single-file data simulation results
 
         # Serial Simulation variables (multiple CSV files)
+        self.ft_file_policy = tk.StringVar(value=STANDARD_FILE_POLICY)
+        self.ft_f38_reserve = tk.StringVar(value=str(F38_B_SPECIAL_RESERVE))
+        self.ft_file_apple_protection = tk.BooleanVar(
+            value=PROFILE_CONFIG[RunProfile.FILE_PAPER.value]["file_apple_protection"],
+        )
         self.ft_serial_enabled = tk.BooleanVar(value=False)
         self.ft_serial_folder = tk.StringVar(value="")
         self.ft_serial_max_files = tk.StringVar(value="75")
@@ -894,6 +905,7 @@ class UnifiedTradingGUI(tk.Tk):
         self.runtime_config = create_config_from_defaults(
             RunProfile.FILE_PAPER
         )
+        self.runtime_config["capital"]["dummy_capital"] = GUI_PAPER_DUMMY_CAPITAL
         
         # 2. Initialize all GUI variables
         self._initialize_all_variables()
@@ -2837,6 +2849,20 @@ class UnifiedTradingGUI(tk.Tk):
         
         r_row += 1
 
+        self.ft_zone_button = ttk.Checkbutton(
+            risk_frame, text="Three-zone sizing", variable=self.ft_zone_sizing)
+        self.ft_zone_button.grid(
+            row=r_row, column=0, sticky="w", padx=8, pady=5)
+        ttk.Label(risk_frame, text="First trade unchanged. See the file policy review for reserve and Zone C.").grid(
+            row=r_row, column=1, columnspan=3, sticky="w", padx=4)
+        r_row += 1
+
+        ttk.Checkbutton(risk_frame, text="Observe F3.2 zones", variable=self.ft_observe_f32).grid(
+            row=r_row, column=0, sticky="w", padx=8, pady=5)
+        ttk.Label(risk_frame, text="Paper reports only. Works with three-zone sizing on or off.").grid(
+            row=r_row, column=1, columnspan=3, sticky="w", padx=4)
+        r_row += 1
+
         # Row 1: Take Profit (Simple)
         ttk.Checkbutton(risk_frame, text="Take Profit", variable=self.ft_use_take_profit).grid(row=r_row, column=0, sticky="w", padx=8, pady=5)
         ttk.Label(risk_frame, text="(details below)", foreground="gray", font=("TkDefaultFont", 8)).grid(row=r_row, column=1, columnspan=3, sticky='w', padx=5)
@@ -4377,21 +4403,62 @@ class UnifiedTradingGUI(tk.Tk):
         container.pack(fill='both', expand=True, padx=10, pady=5)
         
         # ==================================================
+        # The selector is shared by both file modes. The two Standard variables
+        # stay untouched while their checkboxes show the required F38-B values.
+        policy_row = ttk.Frame(container)
+        policy_row.pack(fill="x", padx=10, pady=(0, 4))
+        ttk.Label(policy_row, text="File policy").pack(side="left")
+        selector = ttk.Combobox(
+            policy_row, textvariable=self.ft_file_policy, width=10,
+            values=(STANDARD_FILE_POLICY, F38_B_POLICY["name"]), state="disabled")
+        selector.pack(side="left", padx=5)
+        ttk.Label(policy_row, text="F38-B reserve (INR)").pack(side="left")
+        reserve = ttk.Entry(policy_row, textvariable=self.ft_f38_reserve, width=10)
+        reserve.pack(side="left", padx=5)
+        protection = ttk.Checkbutton(
+            container, text="Enforce APPLE 1D + 2C vetoes (file simulations only)",
+            variable=self.ft_file_apple_protection,
+        )
+        protection.pack(anchor="w", padx=10, pady=(0, 5))
+        self._bind_checkbox_color(protection, self.ft_file_apple_protection)
+        required = tk.BooleanVar(value=True)
+
+        def update_policy(*_):
+            file_mode = self.ft_use_file_simulation.get() or self.ft_serial_enabled.get()
+            selector.configure(state="readonly" if file_mode else "disabled")
+            if not file_mode and self.ft_file_policy.get() != STANDARD_FILE_POLICY:
+                self.ft_file_policy.set(STANDARD_FILE_POLICY)
+            is_f38 = self.ft_file_policy.get() != STANDARD_FILE_POLICY
+            reserve.configure(state="normal" if is_f38 else "disabled")
+            for widget, original in ((protection, self.ft_file_apple_protection),
+                                     (getattr(self, "ft_zone_button", None), self.ft_zone_sizing)):
+                if widget is not None:
+                    widget.configure(variable=required if is_f38 else original,
+                                     state="disabled" if is_f38 else "normal")
+            protection.configure(style="Enabled.TCheckbutton" if is_f38 or
+                                 self.ft_file_apple_protection.get() else "Disabled.TCheckbutton")
+            if hasattr(self, "btn_paper_start"):
+                self.btn_paper_start.configure(text="START F38-B" if is_f38 else "START PAPER TEST")
+
+        for variable in (self.ft_file_policy, self.ft_use_file_simulation, self.ft_serial_enabled):
+            variable.trace_add("write", update_policy)
+        update_policy()
+
         # 1. DATA SIMULATION SECTION
         # ==================================================
         sim_group = ttk.LabelFrame(container, text=" Data Simulation (Single File) ", style='TLabelframe')
-        sim_group.pack(fill='x', pady=(0, 15), ipady=5)
+        sim_group.pack(fill='x', pady=(0, 5))
         
         # Checkbox
         cb_sim = ttk.Checkbutton(sim_group, text="Use File Simulation (Backtest Mode)", 
                                 variable=self.ft_use_file_simulation,
                                 command=self._ft_toggle_simulation_mode)
-        cb_sim.pack(anchor='w', padx=10, pady=5)
+        cb_sim.pack(anchor='w', padx=10, pady=2)
         self._bind_checkbox_color(cb_sim, self.ft_use_file_simulation)
         
         # File Selection Row
         file_row = ttk.Frame(sim_group)
-        file_row.pack(fill='x', padx=25, pady=5)
+        file_row.pack(fill='x', padx=25, pady=2)
         file_row.columnconfigure(1, weight=1)
         
         ttk.Label(file_row, text="Tick Data File:").grid(row=0, column=0, sticky='w')
@@ -4404,30 +4471,27 @@ class UnifiedTradingGUI(tk.Tk):
         
         # Custom Simulation Name
         sim_name_row = ttk.Frame(sim_group)
-        sim_name_row.pack(fill='x', padx=25, pady=5)
+        sim_name_row.pack(fill='x', padx=25, pady=2)
         sim_name_row.columnconfigure(1, weight=1)
         ttk.Label(sim_name_row, text="Custom Filename:").grid(row=0, column=0, sticky='w')
         ttk.Entry(sim_name_row, textvariable=self.ft_data_sim_filename, width=1).grid(row=0, column=1, sticky='ew', padx=5)
         ttk.Label(sim_name_row, text="(optional, .xlsx added automatically)", font=('TkDefaultFont', 8), foreground='gray').grid(row=1, column=1, sticky='w', padx=5)
 
-        help_label = ttk.Label(sim_group, text="💡 User-controlled only: When enabled, uses ONLY selected CSV file data.", font=('TkDefaultFont', 8), foreground='gray', wraplength=350)
-        help_label.pack(anchor='w', padx=25, pady=5)
-
         # ==================================================
         # 2. SERIAL SIMULATION SECTION
         # ==================================================
         serial_group = ttk.LabelFrame(container, text=" Serial Simulation (Batch Processing) ", style='TLabelframe')
-        serial_group.pack(fill='x', pady=0, ipady=5)
+        serial_group.pack(fill='x')
         
         # Checkbox
         cb_serial = ttk.Checkbutton(serial_group, text="Enable Serial Simulation", 
                                    variable=self.ft_serial_enabled)
-        cb_serial.pack(anchor='w', padx=10, pady=5)
+        cb_serial.pack(anchor='w', padx=10, pady=2)
         self._bind_checkbox_color(cb_serial, self.ft_serial_enabled)
         
         # Folder Selection Row
         folder_row = ttk.Frame(serial_group)
-        folder_row.pack(fill='x', padx=25, pady=5)
+        folder_row.pack(fill='x', padx=25, pady=2)
         folder_row.columnconfigure(1, weight=1)
         
         ttk.Label(folder_row, text="Folder with CSV Files:").grid(row=0, column=0, sticky='w')
@@ -4439,7 +4503,7 @@ class UnifiedTradingGUI(tk.Tk):
 
         # Phase Name and Max Files Row
         config_row = ttk.Frame(serial_group)
-        config_row.pack(fill='x', padx=25, pady=5)
+        config_row.pack(fill='x', padx=25, pady=2)
         config_row.columnconfigure(1, weight=1)
         
         ttk.Label(config_row, text="Phase Name:").grid(row=0, column=0, sticky='w')
@@ -4451,7 +4515,7 @@ class UnifiedTradingGUI(tk.Tk):
 
         # Results Filename Row
         custom_serial_row = ttk.Frame(serial_group)
-        custom_serial_row.pack(fill='x', padx=25, pady=5)
+        custom_serial_row.pack(fill='x', padx=25, pady=2)
         custom_serial_row.columnconfigure(1, weight=1)
         ttk.Label(custom_serial_row, text="Results Filename:").grid(row=0, column=0, sticky='w')
         ttk.Entry(custom_serial_row, textvariable=self.ft_serial_filename, width=1).grid(row=0, column=1, sticky='ew', padx=5)
@@ -4464,7 +4528,7 @@ class UnifiedTradingGUI(tk.Tk):
         text="CSV‑only output (lightweight, no Excel)",
         variable=self.ft_serial_csv_only
 )
-        cb_csv_only.pack(anchor='w', padx=25, pady=5)
+        cb_csv_only.pack(anchor='w', padx=25, pady=2)
         self._bind_checkbox_color(cb_csv_only, self.ft_serial_csv_only)
 
         return container
@@ -4496,7 +4560,7 @@ class UnifiedTradingGUI(tk.Tk):
         # --- BOTTOM SECTION: EXECUTION ---
         # We place the Start Button at the bottom, spanning both columns
         btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill="x", pady=20, padx=50)
+        btn_frame.pack(fill="x", pady=5, padx=50)
         paper_action_frame = ttk.Frame(btn_frame)
         paper_action_frame.pack(fill="x")
 
@@ -5809,7 +5873,9 @@ class UnifiedTradingGUI(tk.Tk):
                 "STREAM_LIVE cannot launch while a file data source is selected"
             )
 
-        config_dict = create_config_from_defaults(selected_profile)
+        config_dict = create_config_from_defaults(
+            selected_profile, file_policy=self.ft_file_policy.get())
+        is_f38 = "file_policy" in config_dict
         if selected_profile is RunProfile.STREAM_PAPER:
             config_dict["paper_one_hour_limit"] = self.ft_one_hour_paper.get()
         
@@ -5975,6 +6041,11 @@ class UnifiedTradingGUI(tk.Tk):
         config_dict['risk']['base_sl_enabled'] = bool(self.ft_base_sl_enabled.get())
         config_dict['risk']['base_sl_points'] = float(self.ft_base_sl_points.get())
         config_dict['risk']['use_trail_stop'] = self.ft_use_trail_stop.get()
+        if not is_f38:
+            config_dict["risk"]["zone_sizing"]["enabled"] = self.ft_zone_sizing.get()
+        config_dict["risk"]["zone_sizing"]["f32_observation"]["enabled"] = (
+            selected_profile is not RunProfile.STREAM_LIVE and self.ft_observe_f32.get()
+        )
         config_dict['risk']['trail_activation_points'] = float(self.ft_trail_activation.get()) if self.ft_use_trail_stop.get() else 0.0
         config_dict['risk']['trail_distance_points'] = float(self.ft_trail_distance.get()) if self.ft_use_trail_stop.get() else 0.0
         config_dict['risk']['risk_per_trade_percent'] = float(self.ft_risk_per_trade.get())
@@ -6275,8 +6346,11 @@ class UnifiedTradingGUI(tk.Tk):
             )
 
         if selected_profile is RunProfile.FILE_PAPER:
+            if not is_f38:
+                config_dict["file_apple_protection"] = self.ft_file_apple_protection.get()
+            # A serial batch has no single input. Each file binds its own path.
             config_dict["data_source"]["filepath"] = (
-                self.ft_data_file_path.get()
+                "" if is_f38 and is_serial_simulation else self.ft_data_file_path.get()
             )
             logger.info(
                 "   Data Source: File Simulation (%s)",
@@ -6307,7 +6381,7 @@ class UnifiedTradingGUI(tk.Tk):
         # Validate and freeze the forward test configuration
         try:
             # 🚀 FINAL CONFIRMATION: Log complete config summary
-            logger.info("✅ Fresh Configuration Ready for Forward Test:")
+            logger.info("F38-B file paper configuration" if is_f38 else "✅ Fresh Configuration Ready for Forward Test:")
             logger.info(f"   📊 Strategy: Max Trades = {config_dict['risk']['max_positions_per_day']}")
             logger.info(
                 "   Capital Provider: %s",
@@ -6320,6 +6394,12 @@ class UnifiedTradingGUI(tk.Tk):
                 for idx, block in enumerate(config_dict['session']['trade_blocks'], 1):
                     logger.info(f"      Block #{idx}: {block['start_hour']:02d}:{block['start_min']:02d}-{block['end_hour']:02d}:{block['end_min']:02d}")
             
+            if is_f38:
+                try:
+                    reserve = float(self.ft_f38_reserve.get())
+                except ValueError as exc:
+                    raise ValueError("Enter the F38-B reserve in rupees, including 0 if unused.") from exc
+                config_dict["risk"]["zone_sizing"]["special_reserve"] = reserve
             frozen_config = validate_and_freeze_config(config_dict)
             logger.info("🔒 Configuration frozen and validated successfully")
             return frozen_config
@@ -6928,6 +7008,11 @@ class UnifiedTradingGUI(tk.Tk):
             )
             return
 
+        if self.ft_file_policy.get() != STANDARD_FILE_POLICY and not self.ft_serial_enabled.get():
+            if not self.ft_use_file_simulation.get() or not os.path.isfile(self.ft_data_file_path.get()):
+                messagebox.showerror("File Policy", "Select an existing tick file for F38-B.")
+                return
+
         # ===== CHECK FOR SERIAL SIMULATION MODE FIRST =====
         if self.ft_serial_enabled.get():
             self._run_serial_simulation()
@@ -7174,7 +7259,11 @@ class UnifiedTradingGUI(tk.Tk):
 
         # Build configuration first to show it in the dialog
         logger.info("Building fresh forward test configuration for serial simulation...")
-        ft_frozen_config = self._ft_build_config_from_gui(is_serial_override=True)
+        try:
+            ft_frozen_config = self._ft_build_config_from_gui(is_serial_override=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            messagebox.showerror("Session Configuration", str(exc))
+            return
         if ft_frozen_config is None:
             logger.warning("Serial simulation aborted - configuration validation failed")
             return
@@ -7887,7 +7976,7 @@ class UnifiedTradingGUI(tk.Tk):
 
         # Create dialog window
         dialog = tk.Toplevel(self)
-        dialog.title("Configuration Review")
+        dialog.title("F38-B | File Paper Review" if "file_policy" in config else "Configuration Review")
         dialog.geometry("800x600")
         dialog.resizable(False, False)
         dialog.transient(self)
@@ -7928,11 +8017,9 @@ class UnifiedTradingGUI(tk.Tk):
             dialog.destroy()
         
         # Buttons
-        ttk.Button(button_frame, text="Cancel", 
-                  command=on_cancel).pack(side='right', padx=(10, 0))
-        ttk.Button(button_frame, text=confirm_button_text, 
-                  command=on_confirm).pack(side='right')
-        
+        ttk.Button(button_frame, text="Cancel", command=on_cancel).pack(side='right', padx=(10, 0))
+        ttk.Button(button_frame, text=confirm_button_text, command=on_confirm).pack(side='right')
+
         # Wait for dialog to close
         dialog.wait_window()
         
@@ -7963,8 +8050,45 @@ class UnifiedTradingGUI(tk.Tk):
         cap = config['capital']
         strat = config['strategy']
 
+        if "file_policy" in config:
+            policy = config["file_policy"]
+            add_item("FILE POLICY", f"{policy['name']}  /  FILE_PAPER")
+            # Compare for display only. Execution receives the reviewed frozen object.
+            baseline = config_to_json_dict(
+                create_config_from_defaults(RunProfile.FILE_PAPER, file_policy=policy["name"])
+            )
+            effective = config_to_json_dict(config)
+            changes = [key for section in ("capital", "risk", "strategy", "session")
+                       for key, value in baseline[section].items() if effective[section].get(key) != value]
+            if changes:
+                add_item("Edited settings", ", ".join(changes), False)
+            add_item("PARENT", "Weak setup veto, recovery-based reserve", False)
+            add_item("APPLE absent recovery subset",
+                     f"{policy['apple_absent']['fraction']:.0%} of ordinary size", False)
+            add_item("First trade cap", f"{risk['first_trade_lots']} lots", False)
+            add_item("Daily budget excluding reserve",
+                     f"INR {cap['dummy_capital'] * risk['daily_loss_limit_percent'] / 100:,.2f}", False)
+            config_id = calculate_config_hash(config)[:16]
+            if config["data_source"]["filepath"]:
+                add_item("Frozen configuration ID", config_id, False)
+            else:
+                add_item("Batch configuration ID", config_id, False)
+                add_item("Individual configuration ID", "See Run Metadata in each workbook", False)
+        elif config["run_profile"] == RunProfile.FILE_PAPER.value:
+            add_item("FILE POLICY", STANDARD_FILE_POLICY)
+
         # 1. SESSION & INSTRUMENT
         add_item("SESSION & INSTRUMENT", f"{instr['symbol']} ({instr['exchange']})")
+        zones = risk["zone_sizing"]
+        add_item("Three-zone sizing", (
+            f"ON   A reserve INR {zones['special_reserve']:,.0f}   C {zones['zone_c_fraction']:.0%}   "
+            f"Risk buffer {zones['reserve_points']:g} pt" if zones["enabled"] else "OFF"), False)
+        if config["run_profile"] in ("FILE_PAPER", "STREAM_PAPER"):
+            add_item("Observe F3.2 zones", "ON - Report only" if
+                     zones.get("f32_observation", {}).get("enabled") else "OFF", False)
+        if config["run_profile"] == RunProfile.FILE_PAPER.value:
+            mode = "ON - Enforce vetoes" if config["file_apple_protection"] else "OFF - Warn only"
+            add_item("APPLE entry protection (1D + 2C)", mode, False)
         add_item("Session start", f"{session['start_hour']:02d}:{session['start_min']:02d}", False)
         add_item(
             "Session exit cutoff",

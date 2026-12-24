@@ -22,6 +22,8 @@ from myQuant.utils.config_helper import validate_and_freeze_config
 class LiveRiskTests(LiveSellFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        # Fixed 5% examples below predate the 10% research default.
+        self.trader.config["risk"]["risk_per_trade_percent"] = 5.0
         self.risk = LiveRisk(self.trader, self.contract)
         self.trader._recovery_needs_operator = False
 
@@ -57,11 +59,11 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.sdk.assert_called_once()
 
     def test_live_bid_hits_exact_threshold_and_recovery_ack_does_not_clear_warning(self):
-        self.risk.refresh(at=self.at, capital=self.cash(100_700))
+        self.risk.refresh(at=self.at, capital=self.cash('100689.20'))
         self.place_entry(filled=65, quantity=65)
         status = self.risk.refresh(at=self.at, capital=self.cash(80_000), mark=self.mark('123'))
-        self.assertEqual(status['original_limit'], 5_035)
-        self.assertEqual(status['assessed_pnl'], -5_035)
+        self.assertEqual(status['original_limit'], 5_034.46)
+        self.assertEqual(status['assessed_pnl'], -5_034.46)
         self.assertEqual(status['remaining'], 0)
         self.assertTrue(status['warning'] and status['paused'])
 
@@ -96,8 +98,8 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.publish(net=65, orders=(self.entry_order, row), trades=(*self.entry_trades, *partial_fills))
         status = self.risk.refresh(at=self.at, capital=self.cash(80_000), mark=self.mark())
         self.assertEqual((status['realized_gross_pnl'], status['open_loss'], status['estimated_charges']),
-                         (-4_360, 780, 60))
-        self.assertEqual(status['assessed_pnl'], -5_200)
+                         (-4_360, 780, 75.50))
+        self.assertEqual(status['assessed_pnl'], -5_215.51)
         self.assertTrue(status['warning'] and status['paused'])
         self.assertTrue(self.trader.position_manager.confirmed_accounting_pending)
 
@@ -132,12 +134,12 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.assertEqual(self.read.call_count, reads)
         self.assertEqual(self.sdk.call_count, 1)  # Only the earlier simulated SELL.
         extended = gui._current_daily_risk()
-        self.assertEqual((extended['authorized_limit'], extended['remaining']), (6_000, 800))
+        self.assertEqual((extended['authorized_limit'], extended['remaining']), (6_000, 784.49))
         self.assertTrue(extended['warning'])
         self.assertFalse(extended['paused'])
         UnifiedTradingGUI._refresh_daily_risk_display(gui)
         label = gui.live_daily_risk_label.configure.call_args.kwargs['text']
-        for expected in ('WARNING RETAINED', 'Original 5,000.00', 'Authorized 6,000.00', 'Left 800.00'):
+        for expected in ('WARNING RETAINED', 'Original 5,000.00', 'Authorized 6,000.00', 'Left 784.49'):
             self.assertIn(expected, label)
 
         day = status['trading_date']
@@ -157,8 +159,8 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.publish(net=0, orders=orders, trades=trades)
         flat = self.risk.refresh(at=self.at, capital=self.cash(95_000))
         self.assertEqual((flat['realized_gross_pnl'], flat['open_loss'], flat['estimated_charges']),
-                         (-5_140, 0, 60))
-        self.assertEqual(flat['assessed_pnl'], -5_200)
+                         (-5_140, 0, 98.97))
+        self.assertEqual(flat['assessed_pnl'], -5_238.98)
 
         self.journal.close()
         self.journal = self.open_journal()
@@ -185,18 +187,18 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
             self.assertIn(expected, label)
         self.publish(net=0, orders=orders, trades=(*trades, final_fill))
         recovered = self.risk.refresh(at=self.at, capital=self.cash(95_000))
-        self.assertEqual((recovered['starting_capital'], recovered['remaining']), (100_000, 800))
-        self.assertEqual(recovered['estimated_charges'], 60)
+        self.assertEqual((recovered['starting_capital'], recovered['remaining']), (100_000, 761.02))
+        self.assertEqual(recovered['estimated_charges'], 98.97)
         self.assertTrue(recovered['warning'])
         self.assertEqual(len(self.trader.position_manager.confirmed_executions), 4)
 
         budget = self.risk.entry_budget(at=self.at, capital=self.cash(95_000), entry_price='200',
                                         adverse_exit_price='188')
-        self.assertEqual((budget.remaining_daily_risk, budget.per_trade_risk), (800, 4_750))
-        self.assertEqual(budget.risk_per_lot + budget.round_trip_charge_estimate, 840)
+        self.assertEqual((budget.remaining_daily_risk, budget.per_trade_risk), (Decimal('761.02'), 4_750))
+        self.assertEqual(budget.risk_per_lot + budget.round_trip_charge_estimate, Decimal('856.52334548'))
         self.assertEqual(budget.max_quantity, 0)
         fits = self.risk.entry_budget(at=self.at, capital=self.cash(95_000), entry_price='200',
-                                      adverse_exit_price='188.65')
+                                      adverse_exit_price='189.50')
         self.assertEqual(fits.max_quantity, 65)
 
         self.at += timedelta(seconds=float(trader.config['feed_health']['max_reconciliation_staleness_sec']) + 1)
@@ -211,7 +213,7 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.assertEqual(len(self.journal.state['daily_risk']['extensions']), 1)
         with self.assertRaises(JournalError):
             self.risk.entry_budget(at=self.at, capital=self.cash(95_000), entry_price='200',
-                                   adverse_exit_price='188.65')
+                                   adverse_exit_price='189.50')
         self.sdk.assert_not_called()
 
     def test_stale_or_insufficient_bid_preserves_warning_and_blocks_valuation(self):
@@ -258,6 +260,22 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
             )
         self.sdk.assert_not_called()
 
+    def test_turnover_costs_can_reduce_the_buy_before_journaling(self):
+        self.risk.refresh(at=self.at, capital=self.cash())
+        # At 5% of 32,800, two lots fit a 1,560 move plus the old flat 60.
+        # Actual premium-based estimates put that order over 1,640.
+        budget = self.risk.entry_budget(at=self.at, capital=self.cash(32_800),
+                                        entry_price='200', adverse_exit_price='188')
+        self.assertEqual((budget.max_quantity, budget.per_trade_risk), (65, 1640))
+        self.assertEqual(budget.round_trip_charge_estimate, Decimal('76.52334548'))
+        with self.assertRaisesRegex(JournalError, 'exceeds the live risk or funding budget'):
+            self.risk.submit_entry(
+                self.adapter, request(account_id='CLIENT', created_at=self.at), at=self.at,
+                capital=self.cash(32_800), adverse_exit_price='188', request_refresh=self.queue_refresh,
+            )
+        self.assertIsNone(self.journal.state['entry_claim'])
+        self.sdk.assert_not_called()
+
     def test_unrealized_gain_does_not_add_risk_headroom(self):
         self.risk.refresh(at=self.at, capital=self.cash())
         pre_entry_mark = replace(self.mark('260'), as_of=self.at - timedelta(seconds=1))
@@ -266,7 +284,7 @@ class LiveRiskTests(LiveSellFixture, unittest.TestCase):
         self.assertIn('predates the confirmed BUY', stale['blocker'])
         status = self.risk.refresh(at=self.at, capital=None, mark=self.mark('260'))
         self.assertEqual(status['open_loss'], 0)
-        self.assertEqual(status['remaining'], 4_970)
+        self.assertEqual(status['remaining'], 4_970.54)
 
     def test_missing_original_capital_after_execution_cannot_be_recreated(self):
         self.place_entry(filled=65, quantity=65)

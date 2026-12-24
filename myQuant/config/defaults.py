@@ -160,6 +160,19 @@ COMMON_CONFIG: Dict[str, Any] = {
             "AvoidRules.csv"
         ),
 
+        # APPLE v1. Same measurement thresholds for the frozen runtime and
+        # offline study and opt-in FILE_PAPER protection. Streams only observe.
+        "apple_observation": {
+            "apple_target": "ENTRY_APPLE_EMA000_0025_RH00_02",
+            "apple_green_split": 5,
+            "apple_activity_max_paise": 20,
+            "apple_gap_max": 0.0125,
+            "apple_efficiency_max_bps": 750,
+            "apple_votes_required": 2,
+            "apple_anchor_gap_seconds": 2,
+            "apple_recovery_gap_seconds": 5,
+        },
+
         # Observational research filters. These are evaluated and recorded on
         # entry decisions, but never block, resize, or otherwise alter a trade.
         # Keep this separate from EntryRules/AvoidRules so a research threshold
@@ -426,17 +439,54 @@ COMMON_CONFIG: Dict[str, Any] = {
         "use_trail_stop": True,
         "trail_activation_points": 3.0,
         "trail_distance_points": 8.0,
-        "risk_per_trade_percent": 5.0,  # 0 disables the extra per-trade sizing cap.
+        "risk_per_trade_percent": 10.0,  # 0 disables the extra per-trade sizing cap.
         "daily_loss_limit_percent": 5.0,  # Percentage of available capital at session start.
-        "live_estimated_charge_per_executed_order": 30.0,  # INR estimate for live risk only.
         # Safety baseline: the first entry of each trading date is always
         # limited to two lots, independent of entry-rule classification.
         "first_trade_lots": 2,
+        # Opt in before freezing a session. Paper dummy capital remains the
+        # ordinary risk basis. Only A may spend the extra simulated cash.
+        "zone_sizing": {
+            "enabled": False,
+            "special_reserve": 0.0,  # INR, cash only. Never a daily allowance.
+            "zone_c_fraction": 0.50,
+            # Live funds already include reserve money. With a nonzero
+            # reserve, require a separate explicit ordinary INR ceiling.
+            "live_ordinary_capital": 0.0,
+            "priority_rules": [
+                "ENTRY_R146_SLP020_040_G03",
+                "ENTRY_P_M10_30_SH35_110_E40_75_VN200_N70_RH14P_A40_150",
+            ],
+            "reduced_rules": [
+                "ENTRY_CWPR_C_R92_SLP000_005_ATR015_020_MGGE000_SP300_EMAGE225",
+            ],
+            "reserve_points": 1.0,  # Budget only. Leave the actual stop alone.
+            "apple_window_seconds": 75,
+            "apple_move_atr_max": 5.0,
+            "apple_efficiency_min": 0.16,
+            # Independent paper diagnostics. Does not enable three-zone sizing.
+            "f32_observation": {
+                "enabled":True,  # Enable F32 observation for research and diagnostics
+                "priority_candidates": [
+                    "ENTRY_P_M10_30_SH35_110_E40_75_VN200_N70_RH025_5_A40_150",
+                    "ENTRY_A55_POS_000_001_EMA005_010_ATR030_040_SH50_100",
+                ],
+                "efficiency_below": 0.125, "offsets": (12, 11, 10, 9, 8),
+                "period": 30, "minimum_hits": 3, "max_gap": 5,
+                "changes": 10, "min_up": 4, "min_atr_ratio": 1.0,
+                "weak_veto_count": 5, "weak_drift_max": 0.0,
+            },
+        },
+        # Angel One NSE intraday options. Percentage points (0.15 means 0.15%).
+        # One frozen schedule per run, including historical replays. See PERCENTAGE_UNITS.md.
         "commission_percent": 0.00,
-        "commission_per_trade": 20.0,
+        "commission_per_trade": 20.0,  # INR per executed order, including split fills.
         "tick_size": 0.05,
-        "stt_percent": 0.00075,
-        "exchange_charges_percent": 0.00035,
+        "stt_percent": 0.15,  # SELL premium, from 1 April 2026.
+        "stamp_duty_percent": 0.003,  # BUY premium.
+        "exchange_charges_percent": 0.0355299,
+        "sebi_charges_percent": 0.0001,
+        "ipft_percent": 0.0000001,
         "gst_percent": 18.0,
         # Price-Above-Exit Filter (prevents re-entry after Base SL or Trailing Stop until price recovers)
         "price_above_exit_filter_enabled": False,  # Enable filter
@@ -1175,9 +1225,126 @@ COMMON_CONFIG: Dict[str, Any] = {
     },
 }
 
+# Offline Gate B3.2 comparison only. Each row becomes a separate frozen
+# FILE_PAPER config. No GUI, stream or broker profile consumes this matrix.
+GATE_B32 = {
+    "archive": (RUNTIME_DATA_DIR / "results" / "Forward Test" / "data" / "Analysis"
+                / "Temp" / "OOS1112RA8" / "OOS1112RA8_analysis.zip"),
+    "output": RUNTIME_DATA_DIR / "GateB32",
+    "dummy_capital": 300_000.0,
+    "risk": {
+        "daily_loss_limit_percent": 5.0,
+        "first_trade_lots": 2,
+        "max_lots_enabled": False,
+        "max_lots_cap_on_loss_enabled": False,
+        "base_sl_enabled": True,
+        "base_sl_points": 12.0,
+        "asl_ratchet_enabled": True,
+    },
+    # (per-trade percentage, points below entry left on the stop after TP1)
+    "cases": ((5, 0), (10, 0), (10, 1), (10, 2)),
+}
+
+# Gate B3.3 uses the same recordings and risk limits as B3.2. Each bot has
+# its own FILE_PAPER session. fast_tp2_seconds is a reporting boundary only.
+GATE_B33 = {
+    **GATE_B32,
+    "output": RUNTIME_DATA_DIR / "GateB33",
+    "cases": ((10, "R0"), (10, "R1"), (10, "conditional")),
+    "thresholds": {
+        "ce_after_seconds": 15.0,  # strictly greater, measured at the TP1 fill
+        "pe_dip_points": 1.0,     # at least this far below entry before TP1
+        "fast_tp2_seconds": 10.0,
+    },
+}
+
+# Offline PE comparison only. Vary one aspect of the conditional stop per
+# experiment. The one-point qualifying dip stays the same in every case.
+GATE_B35A = {
+    **GATE_B33,
+    "output": RUNTIME_DATA_DIR / "GateB35A",
+    "cases": ((10, "R0"), (10, "conditional"), (10, "first_r0"), (10, "conditional_075")),
+    "allowances": {"R0": 0.0, "conditional": 1.0, "first_r0": 1.0, "conditional_075": 0.75},
+}
+
+# Gate C1.3 is FILE_PAPER only. Reserve extra points for sizing, never move
+# the actual stop or the post-TP1 ratchet. Each recording starts fresh.
+GATE_C13 = {
+    **GATE_B32,
+    "archive": GATE_B32["archive"].parent.parent / "Astra",
+    "recordings": RUNTIME_DATA_DIR / "LiveTickPrice" / "Dates",
+    "output": RUNTIME_DATA_DIR / "GateC13",
+    "cases": ((10, 0.0), (10, 0.5), (10, 1.0)),
+    "fast_tp2_seconds": 10.0,
+}
+
+# Offline C2.1 only. The unchanged C1.3 reference is checked per recording.
+# Never inject research flags into common, GUI or broker profiles.
+GATE_C21 = {
+    **GATE_C13,
+    "output": RUNTIME_DATA_DIR / "GateC21",
+    "reference": GATE_C13["output"] / "20261215_044830_226045",
+    "cases": ("R0", "R1", "R2", "R3", "R4"),
+    "reserve_points": 1.0,
+    "oos_capital": 100_000.0,
+    "oos_dir": RUNTIME_DATA_DIR / "Cloud Paper" / "Janus" / "Tick Logs",
+    "oos_sources": {
+        "livePrice_NIFTY15DEC2625800CE_20261214_1530.csv":
+            "b3384964c76c8876d9eff3e276a2aaa84102e7ad091ae238c93e0227873d1698",
+        "livePrice_NIFTY15DEC2626100PE_20261214_1530.csv":
+            "190fc5ee0c45e7a0596170091f79e00ed8b109a661dc4bea7724694b9b337069",
+    },
+}
+
+# APPLE gates A/B. Only the dedicated offline runner copies these settings into
+# the frozen FILE_PAPER configuration. R0..R3 are local to this experiment.
+GATE_APPLE = {
+    "output": RUNTIME_DATA_DIR / "GateApple",
+    "recordings": RUNTIME_DATA_DIR / "LiveTickPrice",
+    "cases": {"R0": (False, False), "R1": (True, False),
+              "R2": (False, True), "R3": (True, True)},
+    "parameters": {
+        "apple_study": "APPLE_AB_v1",
+        **COMMON_CONFIG["empirical_entry_permission"]["apple_observation"],
+        "reserve_points": 1.0,
+        "fast_tp2_seconds": 10.0,
+    },
+}
+
+# Editable starting amount for the desktop paper controls only. The GUI
+# freezes the amount shown at launch. Headless profiles retain their own defaults.
+GUI_PAPER_DUMMY_CAPITAL = 300_000.0
+
+# F38-B is opt-in for FILE_PAPER only. Standard has no file_policy key.
+# Keep the F38-B decisions as data here. No research runner or installer
+# belongs in the GUI, the engine or the per-tick path.
+STANDARD_FILE_POLICY = "Standard"
+F38_B_SPECIAL_RESERVE = 100_000.0
+F38_B_POLICY = {
+    "name": "F38-B",
+    "parent_rule": "ENTRY_PARENT_EMA0275_040_ATR020_035_SHLT70",
+    # F34C and the repeated-observation correction.
+    "parent_veto": {
+        "late_ist": "14:30:00", "seconds": 10, "min_slope": 0.10,
+        "lookbacks": [180, 30], "retain_f33f_on_repeat": True,
+    },
+    # F35-C and F36C. Incomplete recovery stays ordinary unless the EMA crossed.
+    "parent_reserve": {"momentum_below": 50, "earlier_seconds": 30, "recent_seconds": 10},
+    "parent_recovery": {"trend_seconds": 180, "recovery_seconds": 60,
+                        "momentum_max": 50, "ema_lookback": 5},
+    # F37-C uses the existing Zone C fraction and F3.2 recovery windows.
+    "apple_recovery": {"premium_min": 300, "recent_seconds": 10,
+                       "slope_lookback": 3, "ordinary": 1.0},
+    # F38-B vetoes the weak PARENT subset. Only the qualifying absent
+    # APPLE recovery uses a quarter of ordinary size. General C stays at 50%.
+    "parent_weak": {"green_max": 4, "momentum_max": 40, "delta_max": 0},
+    "apple_absent": {"apple_min": 50, "fraction": 0.25},
+}
+
 PROFILE_CONFIG: Dict[str, Dict[str, Any]] = {
     "FILE_PAPER": {
         "run_profile": "FILE_PAPER",
+        "file_apple_protection": False,  # Gate E1. Enforce 1D + 2C together on file simulations only.
         "data_source": {
             "kind": "FILE",
             "filepath": r"C:\data\sample.csv",

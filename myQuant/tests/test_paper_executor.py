@@ -31,7 +31,7 @@ class PaperExecutorTests(unittest.TestCase):
         self.assertEqual(account.positions, ())
         self.assertEqual(account.funds.cash, Decimal(100000))
         self.assertEqual(account.funds.reserved, ENTRY_CASH_HOLD)
-        self.assertEqual(account.funds.available, Decimal('73976.29262'))
+        self.assertEqual(account.funds.available, Decimal('73964.688716'))
         self.assertEqual(account.funds.charges_paid, 0)
 
     def test_full_buy_then_sell_reconciles_cash_positions_and_executions(self):
@@ -48,9 +48,9 @@ class PaperExecutorTests(unittest.TestCase):
         final = self.executor.account(at)
         self.assertEqual(complete.status, OrderStatus.FILLED)
         self.assertEqual(final.positions, ())
-        self.assertEqual(final.funds.cash, Decimal('100472.3862412'))
+        self.assertEqual(final.funds.cash, Decimal('100410.46701916'))
         self.assertEqual(final.funds.realized_gross_pnl, 520)
-        self.assertEqual(final.funds.charges_paid, Decimal('47.6137588'))
+        self.assertEqual(final.funds.charges_paid, Decimal('109.53298084'))
         self.assertEqual(final.funds.cash, 100000 + final.funds.realized_gross_pnl - final.funds.charges_paid)
         self.assertEqual(len(self.executor.fills()), 2)
         self.assertEqual(entry.request.intent_id, 'entry-1')
@@ -91,7 +91,8 @@ class PaperExecutorTests(unittest.TestCase):
 
     def test_sell_can_close_even_if_charges_exceed_cash_and_proceeds(self) -> None:
         self.config['risk'].update(commission_percent=0, commission_per_trade=20, stt_percent=0,
-                                   exchange_charges_percent=0, gst_percent=0)
+                                   exchange_charges_percent=0, gst_percent=0,
+                                   ipft_percent=0, sebi_charges_percent=0, stamp_duty_percent=0)
         self.config['capital']['dummy_capital'] = 13020
         executor = PaperExecutor(self.config)
         buy = executor.submit(request(quantity=65))

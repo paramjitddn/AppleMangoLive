@@ -54,10 +54,10 @@ class FirstTradeLotCapTests(unittest.TestCase):
             lots_override=6,
         )
         self.assertIsNotNone(second_id)
-        # Only a later entry after confirmed full closure is valid. The
-        # first-trade cap no longer applies, so the six-lot permission-layer
-        # request remains six lots (6 x the configured 65-unit lot size).
-        self.assertEqual(manager.positions[second_id].initial_quantity, 390)
+        # The two-lot cap has cleared. A scratch trade used 108.84 in fees,
+        # leaving 4,891.16. Six lots need 4,903.14, so only five fit.
+        self.assertAlmostEqual(manager.daily_realized_pnl(close_time), -108.842568)
+        self.assertEqual(manager.positions[second_id].initial_quantity, 325)
 
     def test_calculated_first_trade_size_is_also_capped(self) -> None:
         manager = self._manager()

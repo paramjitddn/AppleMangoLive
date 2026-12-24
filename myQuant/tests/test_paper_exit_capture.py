@@ -27,7 +27,8 @@ class PaperExitCaptureTests(unittest.TestCase):
         configure_market_timezone("Asia/Kolkata")
         with TemporaryDirectory() as directory:
             out = Path(directory)
-            manager = stream_paper_manager(out / "checkpoint.json")
+            # This scenario asserts a 5% cap even when research defaults change.
+            manager = stream_paper_manager(out / "checkpoint.json", risk_per_trade_percent=5.0)
             manager.refresh_daily_risk(AT)
             capture = PaperExitCapture(out / "test.csv", manager.config, contract(), manager)
             capture.record_risk(AT, stage="start")
@@ -71,6 +72,8 @@ class PaperExitCaptureTests(unittest.TestCase):
         self.assertEqual(risk[0]["original_limit"], 5000.0)
         self.assertTrue(risk[1]["paused"])
         self.assertEqual(risk[1]["open_loss_pnl"], -6500.0)
+        self.assertAlmostEqual(risk[1]["unallocated_entry_charges"], 35.311284)
+        self.assertAlmostEqual(risk[1]["assessed_pnl"], -6535.311284)
         self.assertEqual(risk[-1]["minimum_trusted_remaining_observed"], 0.0)
         self.assertEqual([record["entry_allowed"] for record in by_event("feed_health")], [True, False])
         summary, = by_event("latency_summary")

@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_FLOOR
 import logging
 
+from myQuant.core.transaction_costs import affordable_lots, decimal_rates, order_costs, round_trip_cost
 from myQuant.live.angel_policy import IST
 from myQuant.live.execution_contract import OptionContract, Side, aware, decimal_value
 from myQuant.live.execution_journal import JournalError
@@ -34,8 +35,7 @@ class LiveRisk:
         self.journal = trader.intent_journal
         self.config = trader.config
         self.risk = self.manager.daily_risk
-        self.charge = decimal_value(
-            self.config['risk']['live_estimated_charge_per_executed_order'], 'live charge estimate')
+        self.charge_rates = decimal_rates(self.config['risk'])
         self.day = None
         self.last_logged = None
 
@@ -112,7 +112,16 @@ class LiveRisk:
             open_pnl = (bid - position.confirmed_average_price) * quantity
 
         realized = self.manager.confirmed_realized_gross_pnl_on(at)
-        estimated_charges = len({order_id for order_id, _ in broker_fills}) * self.charge
+        # Use only the reconciled, deduplicated broker fills. A partial order
+        # incurs one brokerage fee, even after restart or another partial fill.
+        turnover = {}
+        for (order_id, _), (side, quantity, price, _) in broker_fills.items():
+            key = (order_id, side)
+            turnover[key] = turnover.get(key, Decimal(0)) + price * quantity
+        estimated_charges = sum((
+            order_costs(premium, self.charge_rates, is_buy=side is Side.BUY)['total_costs']
+            for (_, side), premium in turnover.items()
+        ), Decimal(0))
         return realized, min(open_pnl, Decimal(0)), estimated_charges
 
     def _publish(self, *, blocker=None, valuation=None):
@@ -124,7 +133,7 @@ class LiveRisk:
         else:
             realized, open_loss, charges = valuation
             status.update(realized_gross_pnl=float(realized), open_loss=float(-open_loss),
-                          estimated_charges=float(charges))
+                          estimated_charges=float(charges.quantize(Decimal('0.01'))))
         self.manager.daily_risk_status = status
         key = (self.day, status.get('warning'), status.get('paused'), status.get('authorized_limit'), blocker)
         if key != self.last_logged:
@@ -160,7 +169,11 @@ class LiveRisk:
                 reasons = view.completion_blockers()
                 if reasons:
                     raise ValueError(reasons[0])
-                self.risk.start(day, self._available_cash(capital, at))
+                opening = self._available_cash(capital, at)
+                zones = self.manager.zones
+                if zones and zones["live_ordinary_capital"]:
+                    opening = min(opening, Decimal(str(zones["live_ordinary_capital"])))
+                self.risk.start(day, opening)
             realized, open_loss, charges = valuation
             assessed = (realized + open_loss - charges).quantize(Decimal('0.01'), rounding=ROUND_FLOOR)
             self.risk.assess(float(assessed), 0, trusted=True)
@@ -188,12 +201,12 @@ class LiveRisk:
                            day, request_id, amount, self.risk.limit, self.risk.state['warning'])
         return self.refresh(at=at, capital=capital, mark=mark)
 
-    def entry_budget(self, *, at, capital, entry_price, adverse_exit_price):
+    def entry_budget(self, *, at, capital, entry_price, adverse_exit_price, sizing_zone="B"):
         aware(at)
         view = self.trader.broker_account_view(at)
-        return self._entry_budget(view, at, capital, entry_price, adverse_exit_price)
+        return self._entry_budget(view, at, capital, entry_price, adverse_exit_price, sizing_zone)
 
-    def _entry_budget(self, view, at, capital, entry_price, adverse_exit_price):
+    def _entry_budget(self, view, at, capital, entry_price, adverse_exit_price, sizing_zone="B"):
         status = self._refresh(view, at, capital, None)
         if not status['valuation_trusted'] or status['paused']:
             raise JournalError(status['blocker'] or status['reason'])
@@ -210,16 +223,13 @@ class LiveRisk:
             raise ValueError('Live sizing requires tick-aligned prices and an adverse exit below the BUY limit')
         percent = decimal_value(self.config['risk']['risk_per_trade_percent'], 'per-trade risk percent')
         per_trade = cash * percent / 100 if percent else None
+        if self.manager.zones and percent:
+            per_trade = min(cash, Decimal(str(status["starting_capital"]))) * percent / 100
         daily = Decimal(str(status['remaining']))
         risk_money = daily if per_trade is None else min(daily, per_trade)
         lot_size = self.contract.lot_size
         risk_per_lot = (entry - exit_price) * lot_size
-        charges = 2 * self.charge
-        lots = min(
-            max(Decimal(0), cash - charges) // (entry * lot_size),
-            max(Decimal(0), risk_money - charges) // risk_per_lot,
-            self.contract.freeze_quantity // lot_size,
-        )
+        lots = self.contract.freeze_quantity // lot_size
         if self.manager.max_lots_enabled and self.manager.max_lots > 0:
             lots = min(lots, self.manager.max_lots)
         if self.manager.max_lots_cap_on_loss_enabled and status['assessed_pnl'] < 0:
@@ -230,16 +240,27 @@ class LiveRisk:
             raise JournalError('Session trade count limit reached')
         if not filled_buys:
             lots = min(lots, self.manager.first_trade_lots)
-        return LiveEntryBudget(daily, per_trade, charges, risk_per_lot, int(lots) * lot_size)
+        if self.manager.zones:
+            # The live sell limit already includes its gap. Never add it twice.
+            ceiling = self.manager.zone_entry_size(entry, None, at, sizing_zone,
+                lot_size=lot_size, available=cash, adverse=exit_price,
+                upper=lots, first=not filled_buys)
+            lots = ceiling["zone_lots"]
+        else:
+            lots = affordable_lots(lots, lot_size, entry, exit_price, self.charge_rates,
+                                   cash=cash, risk_budget=risk_money)
+        # A blocked budget still shows the cost of the smallest possible order.
+        charges = round_trip_cost(max(1, lots) * lot_size, entry, exit_price, self.charge_rates)
+        return LiveEntryBudget(daily, per_trade, charges, risk_per_lot, lots * lot_size)
 
     def submit_entry(self, placement, request, *, at, capital, adverse_exit_price, request_refresh,
-                     initial_protection=None):
+                     initial_protection=None, sizing_zone="B"):
         """Enforce the live budget inside the journal's pre-send BUY reservation."""
         if request.contract != self.contract:
             raise JournalError('The BUY does not match the contract used for live risk')
 
         def check_risk(view):
-            budget = self._entry_budget(view, at, capital, request.limit_price, adverse_exit_price)
+            budget = self._entry_budget(view, at, capital, request.limit_price, adverse_exit_price, sizing_zone)
             if request.quantity > budget.max_quantity:
                 logger.warning('[LIVE BUY BLOCKED] requested=%s budget=%s', request.quantity, budget)
                 raise JournalError('BUY quantity exceeds the live risk or funding budget')

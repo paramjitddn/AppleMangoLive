@@ -70,6 +70,8 @@ class BrokerAccountReadTests(unittest.TestCase):
         adapter.credentials = {"client_code": "OFFLINE-ACCOUNT"}
         trader = LiveTrader.__new__(LiveTrader)
         trader.config = create_config_from_defaults(RunProfile.STREAM_LIVE)
+        # Match the live GUI. F3.2 reporting is enabled only on paper profiles.
+        trader.config["risk"]["zone_sizing"]["f32_observation"]["enabled"] = False
         trader.capital = BrokerAvailableCapital(trader.config)
         trader.capital.bind_connection(self.connection)
         trader.feed_health_monitor = FeedHealthMonitor(trader.config)

@@ -18,6 +18,8 @@ import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
 
+from myQuant.core.preentry_market_window import REBOUND_ANALYSIS_FIELDS
+
 
 DECISION_FIELDS = [
     "entry_atr_slope",
@@ -33,9 +35,12 @@ DECISION_FIELDS = [
     "seconds_since_last_entry",
     "entry_time_seconds",
     "is_first_entry",
+    "signed_drift_fraction_180s",
+    "signed_drift_fraction_30s",
 ]
 
 ANALYSIS_FIELDS = [
+    *REBOUND_ANALYSIS_FIELDS,
     "atr_delta_last3",
     "atr_delta_last5",
     "atr_pct_change_last3",
@@ -88,7 +93,7 @@ BOUND_COLUMNS = {
     "entry_time_seconds": ("entry_time_min", "entry_time_max"),
 }
 
-EXTRACTOR_SCHEMA_VERSION = 6
+EXTRACTOR_SCHEMA_VERSION = 7
 REQUIRED_SHEETS = {"Forward Test Results", "Rules", "Run Metadata"}
 REQUIRED_TRADE_COLUMNS = {
     "Trade ID", "Position ID", "Entry Decision ID", "Entry Time", "Exit Time",
@@ -706,7 +711,7 @@ def _prepare_positions(frame: pd.DataFrame) -> pd.DataFrame:
         "gross_pnl", "commission", "net_pnl", "gross_points", "net_points",
         "commission_points", "min_exit_points", "bsl_exit_points", "total_qty",
         *[field_name for field_name in DECISION_FIELDS if field_name != "is_first_entry"],
-        *ANALYSIS_FIELDS,
+        *[field_name for field_name in ANALYSIS_FIELDS if field_name != "rebound_180s_status"],
     ]
     for column in numeric:
         if column in frame:
@@ -856,7 +861,7 @@ def _integrity_summary(config: AnalysisConfig, integrity: pd.DataFrame, position
         if expected:
             checks[label] = int((~integrity[column].fillna("").str.lower().isin(expected)).sum())
     checks["json_errors"] = int(integrity["json_errors"].sum())
-    metric_columns = [column for column in DECISION_FIELDS + ANALYSIS_FIELDS if column in positions]
+    metric_columns = [column for column in DECISION_FIELDS + ANALYSIS_FIELDS if column in positions and column != "rebound_180s_status"]
     checks["positions_without_metric_evidence"] = int(
         positions[metric_columns].isna().all(axis=1).sum()
     ) if metric_columns and not positions.empty else 0

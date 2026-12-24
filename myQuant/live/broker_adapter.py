@@ -213,6 +213,10 @@ class BrokerAdapter:
             self.tick_writer.writerow(["timestamp", "price", "volume"])
             
             # Track logging state
+            if config.get("run_profile") == "STREAM_PAPER":
+                from myQuant.live.paper_exit_capture import MarketRecorder
+                self.market_recorder = MarketRecorder(config["logging"]["async_queue_maxsize"], self._close_tick_logging)
+                self.market_recorder.csv_status = self.get_tick_capture_status
             self.tick_logging_enabled = True
             logger.info(f"🌐 Live tick logging initialized: {tick_log_path}")
             
@@ -227,6 +231,7 @@ class BrokerAdapter:
         """Set the durable capture-health state used by finalization."""
         self.tick_capture_path: Optional[Path] = None
         self.tick_capture_pending_path: Optional[Path] = None
+        self.market_recorder = None
         self.tick_capture_complete = True
         self.tick_capture_attempted = 0
         self.tick_capture_written = 0
@@ -253,14 +258,22 @@ class BrokerAdapter:
 
     def get_tick_capture_status(self) -> Dict[str, Any]:
         """Return a machine-readable capture outcome after stream shutdown."""
+        writer = self.market_recorder
+        dropped = writer.csv_dropped if writer else 0
+        evidence = writer.evidence_dropped if writer else 0
+        errors = writer.failed + int(writer.timed_out) if writer else 0
         return {
-            "complete": bool(self.tick_capture_complete),
+            "complete": bool(self.tick_capture_complete and not (dropped or errors or evidence)),
+            "csv_complete": bool(self.tick_capture_complete and not dropped and not (writer and writer.timed_out)),
+            "dropped_csv": dropped, "dropped_evidence_batches": evidence,
             "path": str(self.tick_capture_path) if self.tick_capture_path else None,
-            "attempted": int(self.tick_capture_attempted),
+            "attempted": int(self.tick_capture_attempted) + dropped,
             "written": int(self.tick_capture_written),
-            "failures": int(self.tick_capture_failures),
+            "failures": int(self.tick_capture_failures) + dropped + errors + evidence,
             "first_error": self.tick_capture_first_error,
-            "last_error": self.tick_capture_last_error,
+            "last_error": self.tick_capture_last_error or (
+                f"csv_dropped={dropped} evidence_dropped={evidence} errors={errors} timeout={writer.timed_out}"
+                if dropped or errors or evidence else None),
         }
 
     @staticmethod
@@ -433,8 +446,9 @@ class BrokerAdapter:
 
     def disconnect(self):
         """Graceful cleanup of WebSocket and SmartAPI session."""
-        # Close tick logging file
-        self._close_tick_logging()
+        recorder = getattr(self, "market_recorder", None)
+        if recorder is None:
+            self._close_tick_logging()
         
         # Clean up WebSocket connection first
         if self.ws_streamer:
@@ -444,6 +458,9 @@ class BrokerAdapter:
             except Exception as e:
                 logger.warning(f"Error stopping WebSocket stream: {e}")
             
+        if recorder is not None:
+            recorder.close()
+
         # Clean up SmartAPI session
         if self.connection:
             try:
@@ -630,6 +647,7 @@ class BrokerAdapter:
         symbol: str,
     ) -> None:
         """Annotate a transport tick and hand it to the engine queue."""
+        csv_row = None
         try:
             if not self._connection_subscribed:
                 self._connection_subscribed = True
@@ -681,15 +699,14 @@ class BrokerAdapter:
                     f"price: {display_price}"
                 )
             
-            # Phase 1.5: Measure CSV logging
-            if _pre_convergence_instrumentor:
-                with _pre_convergence_instrumentor.measure_broker('csv_logging'):
-                    # Log raw tick to CSV (buffered, minimal performance impact)
-                    self._log_tick_to_csv(tick, symbol)
-            else:
-                # Log raw tick to CSV (buffered, minimal performance impact)
+            recorder = getattr(self, "market_recorder", None)
+            if recorder is None:
                 self._log_tick_to_csv(tick, symbol)
-            
+            else:
+                # Copy three scalars only. Keep the raw CSV even if the
+                # engine stops before consuming the last callback.
+                csv_row = {key: tick.get(key) for key in ("exchange_timestamp", "raw_price", "raw_volume")}
+
             # Phase 1.5: Measure callback check and invocation
             if _pre_convergence_instrumentor:
                 with _pre_convergence_instrumentor.measure_broker('callback_check'): # type: ignore
@@ -739,6 +756,11 @@ class BrokerAdapter:
             if _pre_convergence_instrumentor:
                 _pre_convergence_instrumentor.end_broker_tick() # type: ignore
 
+        finally:
+            # The trading queue gets the tick before even waking the CSV writer.
+            if csv_row is not None:
+                recorder.submit(self._log_tick_to_csv, csv_row, symbol, csv=True)
+
     def _log_tick_to_csv(self, tick, symbol):
         """Attempt capture without ever interrupting broker tick delivery."""
         if not hasattr(self, "tick_capture_complete"):
@@ -774,6 +796,9 @@ class BrokerAdapter:
                 self.tick_logging_enabled = False
                 if self.tick_capture_pending_path is None or self.tick_capture_path is None:
                     raise RuntimeError("Tick capture publication paths are unavailable")
+                writer = getattr(self, "market_recorder", None)
+                if writer and (writer.csv_dropped or writer.timed_out or not self.tick_capture_complete):
+                    return  # Keep incomplete CSVs as .part, out of replay discovery.
                 os.replace(
                     self.tick_capture_pending_path,
                     self.tick_capture_path,

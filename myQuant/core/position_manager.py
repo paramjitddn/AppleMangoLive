@@ -16,12 +16,13 @@ import json
 import math
 import os
 import re
-from typing import Callable, Dict, List, Mapping, Optional, Tuple, Any, TypeVar, cast, Union
+from typing import Callable, Dict, List, Mapping, Optional, Tuple, Any, cast, Union
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
 import logging
 import uuid
+from time import perf_counter_ns
 import os
 from pathlib import Path
 from types import MappingProxyType
@@ -39,6 +40,11 @@ class PantherJSONEncoder(json.JSONEncoder):
 from myQuant.utils.config_helper import ConfigAccessor, calculate_config_hash
 from myQuant.utils.clock import trading_date
 from myQuant.core.daily_risk import DailyRisk
+from myQuant.core.zone_sizing import zone_policy, size as size_zone
+from myQuant.core.transaction_costs import (
+    CHARGE_KEYS as PAPER_CHARGE_KEYS, order_costs as paper_order_costs,
+    affordable_lots, decimal_rates,
+)
 from myQuant.utils.time_utils import session_exit_cutoff
 from myQuant.live.bsl_protection import tp1_stop_level
 from myQuant.live.execution_contract import Fill, FundsObservation, OrderObservation, OrderRequest, OrderStatus, Side, identifier
@@ -48,28 +54,6 @@ logger = logging.getLogger(__name__)
 
 CHECKPOINT_SCHEMA_VERSION = 4
 CHECKPOINT_ENABLED_RUN_PROFILES = frozenset({"STREAM_LIVE", "STREAM_PAPER"})
-PAPER_CHARGE_KEYS = (
-    'commission_percent', 'commission_per_trade', 'stt_percent',
-    'exchange_charges_percent', 'gst_percent',
-)
-_Money = TypeVar('_Money', float, Decimal)
-
-
-def paper_order_costs(
-    turnover: _Money, rates: Mapping[str, _Money], *, is_buy: bool,
-) -> Dict[str, _Money]:
-    commission = max(rates['commission_per_trade'], turnover * (rates['commission_percent'] / 100))
-    stt = turnover * (rates['stt_percent'] / 100) if not is_buy else turnover * 0
-    exchange_charges = turnover * (rates['exchange_charges_percent'] / 100)
-    gst = (commission + exchange_charges) * (rates['gst_percent'] / 100)
-    return {
-        'commission': commission,
-        'stt': stt,
-        'exchange_charges': exchange_charges,
-        'gst': gst,
-        'total_costs': commission + stt + exchange_charges + gst,
-        'turnover': turnover,
-    }
 
 
 @dataclass(frozen=True)
@@ -124,16 +108,13 @@ def compute_number_of_lots(
         risk_per_trade_percent = float(
             cfg_accessor.get_risk_param("risk_per_trade_percent")
         )
-        margin_limited_lots = int(sizing_capital // margin_per_lot)
-        if risk_per_trade_percent == 0.0:
-            return margin_limited_lots
-
-        risk_budget = (
-            sizing_capital * risk_per_trade_percent / 100.0
+        cash = Decimal(str(sizing_capital))
+        entry = Decimal(str(entry_price))
+        budget = cash * Decimal(str(risk_per_trade_percent)) / 100 if risk_per_trade_percent else None
+        return affordable_lots(
+            int(cash // (entry * units_per_lot)), units_per_lot, entry, Decimal(str(stop_loss_price)),
+            decimal_rates(cfg_accessor.get('risk')), cash=cash, risk_budget=budget,
         )
-        risk_per_lot = units_per_lot * stop_distance
-        risk_limited_lots = int(risk_budget // risk_per_lot)
-        return max(0, min(risk_limited_lots, margin_limited_lots))
     except Exception:
         logger.exception("compute_number_of_lots failed")
         return 0
@@ -378,6 +359,15 @@ class PositionManager:
             # A paper run limit requests the same Stop as the GUI. It does
             # not change whether the saved position or risk ledger can recover.
             checkpoint_config.pop("paper_one_hour_limit", None)
+        # A paper diagnostic must never change open-position recovery compatibility.
+        checkpoint_config["risk"] = dict(frozen_cfg["risk"])
+        if not zone_policy(frozen_cfg):
+            # A disabled allocation policy must not invalidate pre-zone checkpoints.
+            checkpoint_config["risk"].pop("zone_sizing", None)
+        else:
+            policy = dict(frozen_cfg["risk"]["zone_sizing"])
+            policy.pop("f32_observation", None)
+            checkpoint_config["risk"]["zone_sizing"] = policy
         self.config_hash = calculate_config_hash(checkpoint_config)
         self.strategy_callback = strategy_callback
         self.shadow_mode = shadow_mode
@@ -511,6 +501,18 @@ class PositionManager:
         self._confirmed_account_id: Optional[str] = None
         self.completed_trades: List[Trade] = []
         self.daily_pnl = 0.0
+        # Paper audit holds scalar facts only. Fee scenarios and formatting
+        # run at export, never while deciding whether to enter or exit.
+        self.paper_entries = {} if frozen_cfg["run_profile"] == "FILE_PAPER" else None
+        self.tp1_study = frozen_cfg.get("gate_b33") if self.paper_entries is not None else None
+        sizing = frozen_cfg.get("gate_c13") if self.paper_entries is not None else None
+        self.zones = zone_policy(frozen_cfg)
+        if self.zones:
+            sizing = self.zones
+        self._sizing_reserve = Decimal(str(sizing["reserve_points"])) if sizing else Decimal(0)
+        self.paper_tick_number = 0
+        # Optional STREAM_PAPER timestamps only. No observer controls an action.
+        self.paper_capture = None
         self.daily_risk = DailyRisk(frozen_cfg['risk']['daily_loss_limit_percent'])
         self.daily_risk_status = self.daily_risk.snapshot()
         self.risk_recovery_blocked = False
@@ -1003,7 +1005,49 @@ class PositionManager:
         """Return capital currently available to size a new position."""
         if self._paper_funds is not None:
             return float(self._paper_funds().available)
-        return max(0.0, self._capital_basis() - self.reserved_capital)
+        cash = self._capital_basis()
+        if self.zones and self.config["capital"]["kind"] == "DUMMY":
+            # Ordinary paper has no external funds ledger. Provider paper
+            # and broker cash already include the funded reserve.
+            cash += self.zones["special_reserve"]
+        return max(0.0, cash - self.reserved_capital)
+
+    def zone_entry_size(self, entry_price, stop, at, zone, *, lot_size, available=None,
+                        adverse=None, upper=None, first=None, apple_c_fraction=None):
+        """One sizing calculation for a proposed BUY and its final admission."""
+        if apple_c_fraction is not None:
+            policy = self.config.get("file_policy")
+            if (not policy or zone != "C" or self.config["run_profile"] != "FILE_PAPER"
+                    or type(apple_c_fraction) not in (int, float)
+                    or apple_c_fraction not in (self.zones["zone_c_fraction"],
+                                                policy["apple_recovery"]["ordinary"],
+                                                policy["apple_absent"]["fraction"])):
+                raise ValueError("Invalid APPLE Zone C allocation for this frozen policy")
+        status = self.daily_risk.state
+        if not status or status["trading_date"] != trading_date(at).isoformat():
+            raise ValueError("Current daily risk is required for zone sizing")
+        if first is None:
+            first = self.entries_opened_on(at) == 0
+        if available is None:
+            available = Decimal(str(self._sizing_capital()))
+        ordinary = Decimal(str(status["starting_capital"]))
+        if self.config["capital"]["kind"] == "DUMMY":
+            ordinary = min(ordinary, Decimal(str(self._capital_basis())))
+        percent = Decimal(str(self.config["risk"]["risk_per_trade_percent"]))
+        per_trade = min(ordinary, available) * percent / 100 if percent else None
+        entry = Decimal(str(entry_price))
+        if adverse is None:
+            adverse = self._risk_exit(stop)
+        if upper is None:
+            upper = self._apply_lot_caps(int(available // (entry * lot_size)), entry_price)
+        if first:
+            upper = min(upper, self.first_trade_lots)
+        return size_zone(self.zones, zone=zone, first=first, unit=lot_size, entry=entry,
+                         adverse=adverse, rates=decimal_rates(self.config["risk"]),
+                         available=available, ordinary=ordinary, per_trade=per_trade,
+                         daily=Decimal(str(self.daily_risk.remaining)),
+                         opening_limit=Decimal(str(status["original_limit"])), upper=upper,
+                         apple_c_fraction=apple_c_fraction)
 
     @property
     def confirmed_accounting_pending(self) -> bool:
@@ -1282,6 +1326,14 @@ class PositionManager:
                     "SESSION_ROLLOVER_EXIT",
                 )
 
+    def open_paper_costs(self) -> Tuple[float, float]:
+        """Open price loss and the part of the BUY fee absent from closed legs."""
+        loss, fees = 0.0, 0.0
+        for position in self.positions.values():
+            loss += min(position.unrealized_pnl, 0.0)
+            fees += max(0.0, position.entry_cost_total - position.entry_cost_allocated)
+        return loss, fees
+
     def refresh_daily_risk(self, at: datetime, price: Optional[float] = None,
                            trusted: bool = False) -> Dict[str, Any]:
         if self.confirmed_accounting_pending:
@@ -1298,11 +1350,8 @@ class PositionManager:
             for position in self.positions.values():
                 position.update_unrealized_pnl(price)
         realized = self.daily_realized_pnl(at)
-        open_pnl = sum(min(p.unrealized_pnl, 0.0) for p in self.positions.values())
-        if self._paper_funds is not None:
-            open_pnl -= sum(max(0.0, p.entry_cost_total - p.entry_cost_allocated)
-                            for p in self.positions.values())
-        changed = self.daily_risk.assess(realized, open_pnl, not self.positions or trusted) or changed
+        open_loss, entry_cost = self.open_paper_costs()
+        changed = self.daily_risk.assess(realized, open_loss - entry_cost, not self.positions or trusted) or changed
         self.daily_risk_status = self.daily_risk.snapshot()
         if changed:
             logger.warning("[DAILY RISK] %s", self.daily_risk_status)
@@ -1373,6 +1422,11 @@ class PositionManager:
             )
         return capped_lots
 
+    def _risk_exit(self, stop_loss_price: float) -> Decimal:
+        # C1.3 stresses only the budget. Protection and settlement use the real stop.
+        stop = Decimal(str(stop_loss_price))
+        return max(Decimal(0), stop - self._sizing_reserve) if self._sizing_reserve else stop
+
     def _derive_position_size(
         self,
         entry_price: float,
@@ -1398,6 +1452,19 @@ class PositionManager:
                 else None
             ),
         )
+        if self._sizing_reserve and lots:
+            # Retain the normal cash ceiling. Tighten only the risk ceiling,
+            # both before permission and when rechecking the approved size.
+            percent = self.config["risk"]["risk_per_trade_percent"]
+            if percent:
+                capital = self._sizing_capital()
+                if self.zones and self.daily_risk.state:
+                    capital = min(capital, self.daily_risk.state["starting_capital"])
+                budget = Decimal(str(capital)) * Decimal(str(percent)) / 100
+                lots = affordable_lots(
+                    lots, canonical_lot, Decimal(str(entry_price)), self._risk_exit(stop_loss_price),
+                    decimal_rates(self.config["risk"]), risk_budget=budget,
+                )
         lots = self._apply_lot_caps(lots, entry_price)
         effective_lot = (
             self.contract_lot_size
@@ -1455,6 +1522,7 @@ class PositionManager:
         self, entry_price: float, timestamp: datetime, checkpoint_time: datetime,
         *, base_sl_points_override: Optional[float] = None,
         lots_override: Optional[int] = None, entry_decision_id: Optional[str] = None,
+        sizing_zone: str = "B", apple_c_fraction: Optional[float] = None,
     ) -> Optional[Tuple[int, int, Optional[float]]]:
         # Both paper routes run the same sizing and admission checks before commitment.
         timestamp = self._ensure_timezone(timestamp)
@@ -1493,6 +1561,21 @@ class PositionManager:
             )
             return None
         lot_size = self._extract_safe_int(lot_size_obj, 'lot_size')
+
+        if self.zones:
+            if stop_loss_price is None or not 0 < entry_price <= 10000:
+                return None
+            plan = self.zone_entry_size(entry_price, stop_loss_price, timestamp, sizing_zone,
+                                        lot_size=lot_size, apple_c_fraction=apple_c_fraction)
+            lots = plan["zone_lots"]
+            if lots_override is not None:
+                lots = min(lots, int(lots_override))
+            if lots <= 0:
+                # Rounding a reduced C allocation to zero is local to this
+                # opportunity. Only an unaffordable whole lot can pause the day.
+                self.pause_if_daily_lot_unaffordable(entry_price, stop_loss_price, lot_size, checkpoint_time)
+                return None
+            return lots * lot_size, lot_size, stop_loss_price
 
         # Use lots_override if provided by the permission layer; otherwise calculate deterministically.
         # Broker/order-facing quantity is always derived here as quantity = lots * lot_size.
@@ -1548,9 +1631,10 @@ class PositionManager:
                 logger.warning("Cannot open position: invalid lot size calculated")
                 return None
 
-        stop_distance = entry_price - (stop_loss_price if stop_loss_price is not None else 0.0)
-        daily_lots = int(self.daily_risk.remaining // (lot_size * stop_distance))
-        lots = min(lots, daily_lots)
+        lots = affordable_lots(
+            lots, lot_size, Decimal(str(entry_price)), self._risk_exit(stop_loss_price or 0),
+            decimal_rates(self.config['risk']), risk_budget=Decimal(str(self.daily_risk.remaining)),
+        )
         quantity = lots * lot_size
         if lots < 1:
             self.daily_risk.pause("Remaining daily allowance cannot cover one lot")
@@ -1560,13 +1644,22 @@ class PositionManager:
             return None
         return quantity, lot_size, stop_loss_price
 
+    def pause_if_daily_lot_unaffordable(self, entry, stop, unit, checkpoint_time):
+        if not affordable_lots(1, unit, Decimal(str(entry)), self._risk_exit(stop),
+                               decimal_rates(self.config["risk"]),
+                               risk_budget=Decimal(str(self.daily_risk.remaining))):
+            self.daily_risk.pause("Remaining daily allowance cannot cover one lot")
+            self.daily_risk_status = self.daily_risk.snapshot()
+            self._save_checkpoint(checkpoint_time)
+
     def open_position(self, symbol: str, entry_price: float, timestamp: datetime,
                       checkpoint_time: datetime,
                       order_type: OrderType = OrderType.MARKET,
                       base_sl_points_override: Optional[float] = None,
                       lots_override: Optional[int] = None,
                       entry_decision_id: Optional[str] = None,
-                      early_failure_context: Optional[Dict[str, Any]] = None) -> Optional[str]:
+                      early_failure_context: Optional[Dict[str, Any]] = None,
+                      sizing_zone: str = "B", apple_c_fraction: Optional[float] = None) -> Optional[str]:
         """
         Open a new long position.
 
@@ -1582,12 +1675,15 @@ class PositionManager:
         Returns:
             Position ID if successful, None otherwise
         """
+        capture = getattr(self, "paper_capture", None)
+        action_ns = perf_counter_ns() if capture is not None else None
         if self._execution_bindings:
             raise RuntimeError("Provider-bound positions must be created by confirmed executions")
         timestamp = self._ensure_timezone(timestamp)
         plan = self.plan_position_entry(
             entry_price, timestamp, checkpoint_time, base_sl_points_override=base_sl_points_override,
-            lots_override=lots_override, entry_decision_id=entry_decision_id,
+            lots_override=lots_override, entry_decision_id=entry_decision_id, sizing_zone=sizing_zone,
+            apple_c_fraction=apple_c_fraction,
         )
         if plan is None:
             return None
@@ -1640,6 +1736,34 @@ class PositionManager:
         
         self.reserved_capital += required_capital
         self.positions[position_id] = position
+        if capture is not None:
+            capture.committed(position, action_ns, perf_counter_ns(), requested_lots=lots_override,
+                              stop_override=base_sl_points_override)
+        if self.paper_entries is not None:
+            # plan_position_entry assessed a flat book before accepting this BUY.
+            self.paper_entries[position_id] = dict(
+                position_id=position_id, entry_decision_id=entry_decision_id,
+                entry_time=timestamp, entry_price=actual_entry_price, lot_size=lot_size,
+                quantity=quantity, initial_stop=stop_loss_price, cash=sizing_capital,
+                daily_net=self.daily_risk_status["assessed_pnl"],
+                daily_remaining=self.daily_risk_status["remaining"],
+                loss_cap_active=self.max_lots_cap_on_loss_enabled and self.daily_pnl < 0,
+                permission_lots=lots_override,
+            )
+            if "gate_c13" in self.config:
+                self.paper_entries[position_id]["entry_tick"] = self.paper_tick_number
+            if self.zones:
+                self.paper_entries[position_id].update(entry_tick=self.paper_tick_number,
+                    zone="FIRST" if self.entries_opened_on(timestamp) == 1 else sizing_zone,
+                    zone_risk_basis=self.daily_risk.state["starting_capital"])
+            if self.tp1_study:
+                self.paper_entries[position_id].update(
+                    entry_tick=self.paper_tick_number, low_before_tp1=actual_entry_price,
+                )
+                if self.tp1_study["policy"] == "first_r0":
+                    # Already inserted above. Use the same trading-date ledger
+                    # as the first-entry lot cap, before any partial sale.
+                    self.paper_entries[position_id]["first_trade"] = self.entries_opened_on(timestamp) == 1
         logger.info("Opened position %s | entry_decision_id=%s", position_id, entry_decision_id)
 
         # Initialize First CTS Leg if enabled
@@ -1662,6 +1786,8 @@ class PositionManager:
                                quantity_to_close: int, timestamp: datetime,
                                exit_reason: str,
                                checkpoint_time: datetime) -> bool:
+        capture = getattr(self, "paper_capture", None)
+        action_ns = perf_counter_ns() if capture is not None else None
         timestamp = self._ensure_timezone(timestamp)
         if position_id not in self.positions:
             logger.error(f"Position {position_id} not found")
@@ -1766,6 +1892,10 @@ class PositionManager:
             entry_decision_id=position.entry_decision_id
         )
         self.completed_trades.append(trade)
+        if capture is not None:
+            capture.committed(position, action_ns, perf_counter_ns(), trade=trade)
+        if self.tp1_study:
+            self.paper_entries[position_id]["exit_tick"] = self.paper_tick_number
         position.exit_transactions.append({
             'timestamp': timestamp,
             'price': exit_price,
@@ -1797,8 +1927,8 @@ class PositionManager:
         position.update_unrealized_pnl(exit_price)
         self.daily_pnl += net_pnl
         if hasattr(self, 'daily_risk') and self.daily_risk.state is not None:
-            self.daily_risk.assess(self.daily_realized_pnl(timestamp),
-                sum(min(p.unrealized_pnl, 0.0) for p in self.positions.values()), True)
+            open_loss, entry_cost = self.open_paper_costs()
+            self.daily_risk.assess(self.daily_realized_pnl(timestamp), open_loss - entry_cost, True)
             self.daily_risk_status = self.daily_risk.snapshot()
         self._save_checkpoint(checkpoint_time)
         logger.info(
@@ -2084,6 +2214,8 @@ class PositionManager:
     ) -> None:
         if position.pending_calendar_exit is None:
             position.pending_calendar_exit = reason
+            if getattr(self, "paper_capture", None) is not None:
+                self.paper_capture.calendar_ready_ns = perf_counter_ns()
 
     def arm_pending_exit_all(self, reason: str) -> None:
         normalized_reason = str(reason).strip()
@@ -2111,8 +2243,25 @@ class PositionManager:
 
         if self.asl_ratchet_enabled and position.stop_loss_price is not None:
             if tp_index == 0:
+                reduction = self.asl_tp1_risk_reduction_pct
+                # Offline TP1 studies. The frozen percentage sets the maximum
+                # allowance. Tighten to R0 unless the committed sale qualifies.
+                # Never wait for another tick or consult post-TP1 observations.
+                study = getattr(self, "tp1_study", None)
+                if study:
+                    audit = self.paper_entries[position.position_id]
+                    elapsed = (timestamp - position.entry_time).total_seconds()
+                    dip = round(position.entry_price - audit["low_before_tp1"], 10)
+                    qualifies = (elapsed > study["ce_after_seconds"] if study["side"] == "CE"
+                                 else dip >= study["pe_dip_points"])
+                    policy = study["policy"]
+                    if policy in ("conditional", "first_r0", "conditional_075"):
+                        if not qualifies or (policy == "first_r0" and audit["first_trade"]):
+                            reduction = 100.0
+                    audit.update(tp1_tick=self.paper_tick_number, seconds_to_tp1=elapsed,
+                                 dip_before_tp1=dip, qualifies_r1=qualifies)
                 position.stop_loss_price = tp1_stop_level(
-                    position.entry_price, position.stop_loss_price, self.asl_tp1_risk_reduction_pct,
+                    position.entry_price, position.stop_loss_price, reduction,
                 )
             elif tp_index == 1:
                 new_sl = (
@@ -2134,6 +2283,17 @@ class PositionManager:
 
         if position.position_id in self.positions:
             self._save_checkpoint(checkpoint_time)
+
+        paper_entries = getattr(self, "paper_entries", None)
+        if tp_index == 0 and paper_entries and position.position_id in paper_entries:
+            # Only a committed paper sale counts. A one-lot TP1 may already be flat.
+            left = quantity_before_close - exit_quantity
+            self.paper_entries[position.position_id]["tp1"] = dict(
+                time=timestamp, price=position.exit_transactions[-1]["price"],
+                sold=exit_quantity, remaining=left,
+                stop=position.stop_loss_price if left else None,
+                expiry=position.cts_leg_expiry_time if left else None,
+            )
 
     def process_calendar_exits(
         self,
@@ -2186,6 +2346,10 @@ class PositionManager:
             if not position or position.status == PositionStatus.CLOSED:
                 continue
 
+            if self.tp1_study and not position.tp_executed[0]:
+                # Only prices admitted by the existing health gate count.
+                audit = self.paper_entries[position_id]
+                audit["low_before_tp1"] = min(audit["low_before_tp1"], float(current_price))
             if position.pending_calendar_exit is not None:
                 pending_reason = position.pending_calendar_exit
                 if pending_reason == "CTS_TIMEOUT":
@@ -2211,6 +2375,8 @@ class PositionManager:
                 timestamp,
                 checkpoint_time,
             )
+            if exits and getattr(self, "paper_capture", None) is not None:
+                self.paper_capture.price_ready_ns = perf_counter_ns()
             for exit_quantity, exit_reason in exits:
                 if exit_quantity > 0:
                     current_position = self.positions.get(position_id)
@@ -2293,6 +2459,8 @@ class PositionManager:
                 p.current_quantity * current_price for p in self.positions.values()
             )
         total_value = self._capital_basis()
+        if self.zones and self.config["capital"]["kind"] == "DUMMY":
+            total_value += self.zones["special_reserve"]
         for position in self.positions.values():
             if position.status != PositionStatus.CLOSED:
                 position.update_unrealized_pnl(current_price)

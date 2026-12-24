@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 from myQuant.config.defaults import (
     COMMON_CONFIG,
+    F38_B_POLICY,
+    F38_B_SPECIAL_RESERVE,
+    GUI_PAPER_DUMMY_CAPITAL,
+    STANDARD_FILE_POLICY,
     MIN_ENTRY_HEALTHY_TICKS,
     PROFILE_CONFIG,
 )
@@ -87,7 +91,9 @@ def resolve_empirical_avoid_rules_csv_path(csv_path: Any) -> Path:
         field_name="empirical_entry_permission.avoid_rules_csv_path",
     )
 
-def create_config_from_defaults(profile: RunProfile) -> Dict[str, Any]:
+def create_config_from_defaults(
+    profile: RunProfile, *, file_policy: str = STANDARD_FILE_POLICY,
+) -> Dict[str, Any]:
     """Return a mutable, detached configuration for an explicit run profile."""
     if not isinstance(profile, RunProfile):
         raise TypeError(
@@ -102,6 +108,13 @@ def create_config_from_defaults(profile: RunProfile) -> Dict[str, Any]:
 
     config = deepcopy(COMMON_CONFIG)
     config.update(deepcopy(PROFILE_CONFIG[profile.value]))
+    if file_policy != STANDARD_FILE_POLICY:
+        if profile is not RunProfile.FILE_PAPER or file_policy != F38_B_POLICY["name"]:
+            raise ValueError("Unknown file policy or invalid profile. F38-B requires FILE_PAPER.")
+        config["file_policy"] = deepcopy(F38_B_POLICY)
+        config["file_apple_protection"] = True
+        config["risk"]["zone_sizing"].update(enabled=True, special_reserve=F38_B_SPECIAL_RESERVE)
+        config["capital"]["dummy_capital"] = GUI_PAPER_DUMMY_CAPITAL
     return config
 
 
@@ -123,6 +136,12 @@ def _validate_run_profile(cfg: Dict[str, Any]) -> list[str]:
     except (TypeError, ValueError):
         errors.append(f"Invalid run_profile: {raw_profile!r}")
         return errors
+
+    if "file_apple_protection" in cfg:
+        if profile is not RunProfile.FILE_PAPER:
+            errors.append("file_apple_protection is only supported for FILE_PAPER")
+        elif not isinstance(cfg["file_apple_protection"], bool):
+            errors.append("file_apple_protection must be boolean")
 
     if "paper_one_hour_limit" in cfg:
         if profile is not RunProfile.STREAM_PAPER:
@@ -235,6 +254,108 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     errors = _validate_run_profile(cfg)
     errors.extend(trading_scope_errors(cfg))
+    zones = cfg.get("risk", {}).get("zone_sizing") if isinstance(cfg.get("risk"), dict) else None
+    if "file_policy" in cfg:
+        # A named policy must survive the same validation after JSON round trips.
+        # Never silently combine an incomplete preset with research-runner flags.
+        if (cfg.get("run_profile") != "FILE_PAPER" or not isinstance(cfg["file_policy"], dict)
+                or calculate_config_hash(cfg["file_policy"]) != calculate_config_hash(F38_B_POLICY)):
+            errors.append("Expected the complete F38-B policy for FILE_PAPER")
+        if any(str(key).startswith("gate_") for key in cfg):
+            errors.append("F38-B cannot be mixed with research gates")
+        if (cfg.get("file_apple_protection") is not True or not isinstance(zones, dict)
+                or zones.get("enabled") is not True):
+            errors.append("F38-B requires APPLE 1D + 2C and three-zone sizing")
+        amount = cfg["capital"].get("dummy_capital") if isinstance(cfg.get("capital"), dict) else None
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount <= 0:
+            errors.append("F38-B requires positive finite dummy capital")
+    if zones is not None:
+        if not isinstance(zones, dict) or type(zones.get("enabled")) is not bool:
+            errors.append("zone_sizing.enabled must be boolean")
+        else:
+            for key in ("special_reserve", "live_ordinary_capital", "reserve_points",
+                        "zone_c_fraction", "apple_efficiency_min", "apple_window_seconds", "apple_move_atr_max"):
+                v = zones.get(key)
+                if (type(v) not in (int, float) or not math.isfinite(v) or v < 0
+                        or key in ("zone_c_fraction", "apple_efficiency_min") and not 0 < v <= 1
+                        or key in ("apple_window_seconds", "apple_move_atr_max", "reserve_points") and v == 0):
+                    errors.append(f"Invalid zone_sizing.{key}")
+            seen = {cfg.get("empirical_entry_permission", {}).get("apple_observation", {}).get("apple_target")}
+            if "file_policy" in cfg:
+                # F38-B owns PARENT allocation. A static override could bypass a reserve hold.
+                seen.add(F38_B_POLICY["parent_rule"])
+            for key in ("priority_rules", "reduced_rules"):
+                rows = zones.get(key)
+                if (not isinstance(rows, (tuple, list)) or any(not isinstance(r, str) or not r for r in rows)
+                        or len(set(rows)) != len(rows) or seen.intersection(rows)):
+                    errors.append(f"Invalid or overlapping zone_sizing.{key}")
+                else:
+                    seen.update(rows)
+            study = zones.get("f32_observation", {"enabled": False})
+            if not isinstance(study, dict) or type(study.get("enabled")) is not bool:
+                errors.append("zone_sizing.f32_observation.enabled must be boolean")
+            elif study["enabled"] or "file_policy" in cfg:
+                # Reporting is optional. The recovery windows are part of F38-B.
+                if cfg.get("run_profile") not in ("FILE_PAPER", "STREAM_PAPER"):
+                    errors.append("F3.2 observations require a paper profile")
+                offsets = study.get("offsets")
+                if (not isinstance(offsets, (list, tuple)) or not offsets
+                        or any(type(v) is not int or v <= 0 for v in offsets)
+                        or len(set(offsets)) != len(offsets)
+                        or any(type(study.get(k)) is not int or study[k] <= 0 for k in
+                               ("period", "minimum_hits", "max_gap", "changes", "min_up", "weak_veto_count"))
+                        or study["minimum_hits"] > len(offsets) or study["min_up"] > study["changes"]
+                        or max(offsets) + study["period"] > 180):
+                    errors.append("Invalid F3.2 observation windows")
+                if (any(type(study.get(k)) not in (int, float) or not math.isfinite(study[k])
+                        for k in ("efficiency_below", "min_atr_ratio", "weak_drift_max"))
+                        or not 0 < study["efficiency_below"] <= 1 or study["min_atr_ratio"] <= 0
+                        or not -1 <= study["weak_drift_max"] <= 1):
+                    errors.append("Invalid F3.2 observation thresholds")
+                candidates = study.get("priority_candidates")
+                if (not isinstance(candidates, (list, tuple)) or not candidates
+                        or any(not isinstance(v, str) or not v for v in candidates)):
+                    errors.append("Invalid F3.2 priority candidates")
+            if zones["enabled"]:
+                if cfg.get("run_profile") == "STREAM_LIVE" and zones.get("special_reserve") and not zones.get("live_ordinary_capital"):
+                    errors.append("Zone reserve requires live_ordinary_capital for STREAM_LIVE")
+                if "gate_b32_case" in cfg or "gate_c13" in cfg:
+                    errors.append("Disable zone sizing for historical gate comparisons")
+                if cfg["empirical_entry_permission"]["entry_rules_mode"] != "CLASSIFY_ONLY":
+                    errors.append("Zone sizing requires CLASSIFY_ONLY entry rules")
+    if "gate_c21" in cfg:
+        sizing = cfg.get("gate_c13")
+        policy = cfg["gate_c21"]
+        if (cfg.get("run_profile") != "FILE_PAPER" or not isinstance(sizing, dict)
+                or policy not in ("R1", "R2", "R3", "R4") or sizing.get("policy") != policy
+                or sizing.get("reserve_points") != 1
+                or (policy == "R4" and sizing.get("side") != "CE")):
+            errors.append("Gate C2.1 requires FILE_PAPER, a one-point reserve and a valid policy (R4 CE only)")
+    if "gate_c13" in cfg:
+        sizing = cfg["gate_c13"]
+        if cfg.get("run_profile") != "FILE_PAPER" or "gate_b33" in cfg:
+            errors.append("Gate C1.3 requires standalone FILE_PAPER sizing")
+        if (not isinstance(sizing, dict) or sizing.get("side") not in ("CE", "PE")
+                or type(sizing.get("reserve_points")) not in (int, float)
+                or sizing["reserve_points"] not in (0, 0.5, 1)):
+            errors.append("Gate C1.3 requires CE or PE and a 0, 0.5 or 1 point reserve")
+    if "gate_b33" in cfg:
+        study = cfg["gate_b33"]
+        if cfg.get("run_profile") != "FILE_PAPER":
+            errors.append("Gate B3.3 is restricted to FILE_PAPER")
+        pe_only = isinstance(study, dict) and study.get("study_id") == "B3.5A"
+        sides = ("PE",) if pe_only else ("CE", "PE")
+        policies = (("R0", "conditional", "first_r0", "conditional_075") if pe_only
+                    else ("R0", "R1", "conditional"))
+        if (not isinstance(study, dict) or study.get("side") not in sides
+                or study.get("policy") not in policies):
+            errors.append("Gate B3.5A requires PE and a known TP1 policy" if pe_only
+                          else "Gate B3.3 requires CE or PE and a known TP1 policy")
+        else:
+            for key in ("ce_after_seconds", "pe_dip_points", "fast_tp2_seconds"):
+                value = study.get(key)
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    errors.append(f"gate_b33.{key} must be finite and positive")
     required_sections = [
         'strategy',
         'risk',
@@ -489,12 +610,12 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     except (KeyError, TypeError, ValueError):
         errors.append("risk.daily_loss_limit_percent must be a finite positive percentage")
 
+    from myQuant.core.transaction_costs import decimal_rates
+
     try:
-        live_charge = cfg['risk']['live_estimated_charge_per_executed_order']
-        if isinstance(live_charge, bool) or not math.isfinite(float(live_charge)) or float(live_charge) < 0:
-            raise ValueError
-    except (KeyError, TypeError, ValueError, OverflowError):
-        errors.append("risk.live_estimated_charge_per_executed_order must be a finite nonnegative amount")
+        decimal_rates(cfg['risk'])
+    except (KeyError, ValueError) as exc:
+        errors.append(str(exc))
 
     from myQuant.live.bsl_protection import BslPolicy
 

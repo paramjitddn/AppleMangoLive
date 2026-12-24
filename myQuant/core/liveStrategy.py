@@ -5,7 +5,9 @@ F&O-ready, multi-indicator, performance-focused
 No shorting, no overnight risk, all config/param driven
 Handles all signal, entry, exit, and session rules for live trading
 """
-from myQuant.core.preentry_market_window import PreentryMarketWindow
+from myQuant.core.preentry_market_window import ENTRY_QUALITY_TELEMETRY_FIELDS, PreentryMarketWindow
+from myQuant.core import apple_recovery, parent_protection
+from myQuant.core.zone_sizing import classify as classify_zone, zone_policy
 import pandas as pd
 import numpy as np
 import logging
@@ -151,6 +153,9 @@ class ModularIntradayStrategy:
         self.entry_telemetry_session_high: Optional[float] = None
         self.entry_telemetry_recent_prices: Deque[float] = deque(maxlen=300)
         self._preentry_market_window = PreentryMarketWindow()
+        self._zones = zone_policy(config)
+        self._last_apple_block = None
+        self._last_parent_veto = None
         self._entry_tool_history = {
             "atr": deque(maxlen=10),
             "ema_gap": deque(maxlen=10),
@@ -1496,6 +1501,8 @@ class ModularIntradayStrategy:
         decision = self.entry_permission_engine.evaluate_entry(
             base_lots=int(base_lots),
             entry_decision_id=entry_decision_id,
+            market_window=self._preentry_market_window, tick_count=self.tick_count,
+            parent_review=self._review_parent,
         )
         try:
             if isinstance(decision.telemetry, dict):
@@ -1503,7 +1510,11 @@ class ModularIntradayStrategy:
         except Exception:
             logger.exception("Failed to attach entry_decision_id to EntryDecision")
 
+        if getattr(self, "_zones", None):
+            decision = self._size_new_entry(decision, timestamp, current_price)
         decision = self._apply_bsl_precursor_sizing_to_decision(decision)
+        if getattr(self, "_zones", None):
+            self.entry_permission_engine.last_decision = decision
 
         telemetry = dict(getattr(decision, "telemetry", {}) or {})
         if bool(telemetry.get("entry_rule_matched")):
@@ -1520,6 +1531,114 @@ class ModularIntradayStrategy:
             if avoid_funnel.get("matched_rule_ids"):
                 self.entry_funnel["avoid_rule_matches"] += 1
         return decision
+
+    def _review_parent(self, decision, context):
+        # EPE calls this only for an otherwise allowed, new FILE_PAPER PARENT.
+        # First trade is determined by actual opened positions, never veto counts.
+        if not self.position_manager.entries_opened_on(context.timestamp):
+            return None
+        policy = self.config["file_policy"]
+        window = self._preentry_market_window
+        now, price = context.timestamp, context.current_price
+        repeat = parent_protection.repeated_veto(self._last_parent_veto, window, self.tick_count, now, price)
+        if repeat:
+            return repeat
+        self._last_parent_veto = None
+        info = parent_protection.measure(window, now, price, self._entry_tool_history["momentum"], policy)
+        if info["signal"] == "F33F" and policy["parent_veto"]["retain_f33f_on_repeat"]:
+            self._last_parent_veto = self.tick_count, decision.telemetry["entry_decision_id"], now, price
+        if info["signal"] or info["status"] != "measured":
+            return info
+
+        green = self.signal_generator.get_green_bars_count()
+        slope = self._tool_slope_per_tick(self._entry_tool_history["atr"],
+                                          lookback=policy["apple_recovery"]["slope_lookback"])
+        candidate = parent_protection.weak_recovery(info, green, slope, policy)
+        hold = parent_protection.reserve_hold(info, self._entry_tool_history["ema_gap"], policy)
+        info["eligible_zone"] = "B"
+        if not hold and not self._zones["special_reserve"]:
+            hold = "reserve_disabled"
+        if not hold:
+            # One funding check for both the G2 exemption and the G3 allocation.
+            # The plan belongs to this decision only. Never change either zone policy.
+            manager = self.position_manager
+            unit = manager.config_accessor.get_current_instrument_param("lot_size")
+            stop = price - (decision.bsl_points if decision.bsl_points is not None else self.base_sl_points)
+            plan = manager.zone_entry_size(price, stop, now, "A", lot_size=int(unit))
+            info.update(ordinary=plan["ordinary_lots"], funded=plan["zone_lots"])
+            if info["funded"] > info["ordinary"]:
+                info["eligible_zone"] = "A"
+                if decision.lots > info["ordinary"]:
+                    decision.telemetry["zone_sizing"] = plan
+                    info["reserve_reason"] = "additional_capacity"
+                else:
+                    info["reserve_reason"] = "permission_cap"
+                return info
+            hold = "no_extra_lot"
+            if not candidate:
+                # Equal ceilings already give the exact ordinary quantity, fees
+                # and exposure. Only the zone and available cash differ.
+                decision.telemetry["zone_sizing"] = dict(
+                    plan, zone="B", zone_cash=min(plan["zone_cash"], plan["zone_risk_basis"]))
+        info["reserve_reason"] = hold
+        if candidate:
+            info["signal"] = "F38_PARENT"
+        return info
+
+    def _size_new_entry(self, decision, timestamp, price):
+        # Working BUY rechecks use evaluate_entry directly. Only a fresh
+        # permission can receive an allocation, never a partial fill or retry.
+        zone, self._last_apple_block = classify_zone(
+            self._zones, self.config["empirical_entry_permission"]["apple_observation"],
+            decision, self._preentry_market_window, self.tick_count, timestamp, self._last_apple_block)
+        if zone is None:
+            return decision
+        manager = self.position_manager
+        unit = (manager.contract_lot_size if self.config["data_source"]["kind"] == "BROKER_STREAM"
+                else manager.config_accessor.get_current_instrument_param("lot_size"))
+        stop = price - (decision.bsl_points if decision.bsl_points is not None else self.base_sl_points)
+        plan = decision.telemetry.get("zone_sizing") if "parent_protection" in decision.telemetry else None
+        if (zone == "C" and self.config.get("file_policy")
+                and decision.telemetry.get("matched_entry_rule_id")
+                == self.config["empirical_entry_permission"]["apple_observation"]["apple_target"]
+                and manager.entries_opened_on(timestamp)):
+            rule = self.config["file_policy"]["apple_recovery"]
+            slope = self._tool_slope_per_tick(self._entry_tool_history["atr"], lookback=rule["slope_lookback"])
+            recovery = apple_recovery.review_zone_c(
+                self._preentry_market_window, timestamp, price, decision.telemetry.get("apple_protection") or {},
+                slope, self._zones, rule)
+            # Each fraction is applied to ordinary lots once. All three keep C's
+            # opening loss ceiling. Only five valid non-hits can mean "absent".
+            fraction, reason = self._zones["zone_c_fraction"], "zone_c"
+            if recovery["restore"]:
+                fraction, reason = rule["ordinary"], "restored"
+            elif recovery["cohort"] == "absent":
+                absent = self.config["file_policy"]["apple_absent"]
+                history = self._entry_tool_history["momentum"]
+                score = history[-1] if history else None
+                if score is None or not 0 <= score <= 100:
+                    score, reason = None, "missing_momentum"
+                elif score >= absent["apple_min"]:
+                    fraction, reason = absent["fraction"], "absent_momentum"
+                recovery["momentum"] = score
+            recovery.update(fraction=fraction, allocation_reason=reason)
+            decision.telemetry["apple_recovery"] = recovery
+            plan = manager.zone_entry_size(price, stop, timestamp, zone, lot_size=int(unit),
+                                           apple_c_fraction=fraction)
+        if plan is None:
+            plan = manager.zone_entry_size(price, stop, timestamp, zone, lot_size=int(unit))
+        lots = min(decision.lots, plan["zone_lots"])
+        meta = dict(decision.telemetry, zone_sizing=plan, approved_lots=lots)
+        if not lots:
+            if self.config["execution"]["kind"] == "PAPER":
+                manager.pause_if_daily_lot_unaffordable(price, stop, int(unit), timestamp)
+            reason = "ZONE_SIZE_BELOW_ONE_LOT"
+            meta.update(final_action="BLOCK", final_reason=reason, final_scalar=0.0)
+            return replace(decision, allowed=False, lots=0, state="BLOCK", reason=reason,
+                           size_scalar=0.0, telemetry=meta)
+        scalar = lots / decision.lots
+        meta["final_scalar"] = scalar
+        return replace(decision, lots=lots, telemetry=meta, size_scalar=scalar)
 
     def _get_matching_exit_events_in_window(self, lookback: int, outcomes: List[str]) -> List[ExitPatternEvent]:
         """Return recent exit-pattern events whose normalized outcome is in the supplied family."""
@@ -1812,6 +1931,7 @@ class ModularIntradayStrategy:
     def reset_session_indicators(self):
         """Reset session-based indicators (like VWAP) for a new trading session."""
         self._preentry_market_window.reset()
+        self._last_parent_veto = None
         self.signal_generator.reset_vwap()
         try:
             # Use perf_logger tick_debug for low-level debug in hot paths
@@ -3112,6 +3232,11 @@ class ModularIntradayStrategy:
                 # state once the order completes or the position is flat.
                 return
 
+            if is_final_exit and getattr(self.entry_permission_engine, "c21_history", None) is not None:
+                self.entry_permission_engine.record_completed_position(
+                    position_id, exit_time, self.position_manager.completed_trades,
+                )
+
             # A completed position replaces the prior sequence, including losses.
             # Capture before clearing position state. Partial exits do not replace it.
             self._remember_completed_parent_targets(
@@ -3775,11 +3900,24 @@ class ModularIntradayStrategy:
         )
 
         def on_opened(position_id: str) -> None:
+            self._last_apple_block = None  # Any actual BUY clears the veto window.
+            self._last_parent_veto = None
             if commit_entry is not None:
                 # The audit record belongs to this approved order. A later
                 # rejected signal may have cleared transient pending state.
                 self._pending_entry_analysis_event = entry_analysis_event
             opened_position = position_manager.positions.get(position_id)
+            paper_entries = getattr(position_manager, "paper_entries", None)
+            if isinstance(paper_entries, dict) and position_id in paper_entries:
+                telemetry = decision.telemetry or {}
+                if "zone_sizing" in telemetry:
+                    paper_entries[position_id].update(telemetry["zone_sizing"])
+                paper_entries[position_id].update(
+                    entry_rule=telemetry.get("matched_entry_rule_id"),
+                    requested_lots=telemetry.get("requested_lots"),
+                    approved_lots=telemetry.get("approved_lots"),
+                    avoid_action=telemetry.get("avoid_action"),
+                )
             filled_at, filled_price = now, entry_price
             if opened_position is not None and commit_entry is not None:
                 filled_at, filled_price = opened_position.entry_time, opened_position.entry_price
@@ -3855,6 +3993,12 @@ class ModularIntradayStrategy:
 
         open_approved_entry = commit_entry if commit_entry is not None else position_manager.open_position
         deferred = {} if commit_entry is None else {'on_first_fill': on_opened}
+        if getattr(self, "_zones", None):
+            zone = decision.telemetry["zone_sizing"]["zone"]
+            deferred["sizing_zone"] = "B" if zone == "FIRST" else zone
+            if zone == "C" and "apple_recovery" in decision.telemetry:
+                # Admission rechecks current funds and risk with this BUY's original choice.
+                deferred["apple_c_fraction"] = decision.telemetry["apple_recovery"]["fraction"]
         position_id = open_approved_entry(
             symbol=symbol,
             entry_price=entry_price,
@@ -5832,6 +5976,7 @@ class ModularIntradayStrategy:
         """Atomically feed the current canonical snapshot to EPE."""
         engine = self.entry_permission_engine
         engine.p1_signed_drift_fraction = self._preentry_market_window.signed_drift_fraction()
+        rebound = self._preentry_market_window.rebound_snapshot()
         gap_change = snapshot.get("ema_gap_delta_last5")
         gap_ratio = snapshot.get("ema_gap_over_atr")
         if (getattr(engine, "p1_requalification_armed", False)
@@ -5874,7 +6019,13 @@ class ModularIntradayStrategy:
             fast_slope_atr=snapshot.get("fast_slope_atr"),
             signed_drift_fraction_180s=engine.p1_signed_drift_fraction,
             signed_drift_fraction_30s=snapshot.get("signed_drift_fraction_30s"),
+            rebound_decline_points_180s=rebound["rebound_decline_points_180s"],
+            rebound_unrecovered_fraction_180s=rebound["rebound_unrecovered_fraction_180s"],
+            rebound_180s_status=rebound["rebound_180s_status"],
             side=self._canonical_entry_side(),
+            **self._preentry_market_window.entry_quality_snapshot(
+                timestamp=timestamp, entry_atr=snapshot.get("entry_atr"),
+            ),
         )
 
     def _prepare_epe_entry_scanning(
@@ -6017,6 +6168,7 @@ class ModularIntradayStrategy:
         tool_snapshot = dict(tool_snapshot or {})
 
         analysis_telemetry = {
+            **self._preentry_market_window.rebound_snapshot(),
             "price": entry_price,
             "session_high_anchor": session_anchor,
             "recent_high_anchor": recent_anchor,
@@ -6043,10 +6195,25 @@ class ModularIntradayStrategy:
         }
 
         decision_telemetry = dict(decision.telemetry or {})
+        p1_shadow_ema = self._preentry_market_window.p1_shadow_ema_metrics(
+            decision_telemetry.get("avoid_warning_rule_ids") or ()
+        )
+        if p1_shadow_ema:
+            analysis_telemetry["p1_shadow_ema"] = p1_shadow_ema
         matched_entry_rule_id = (
             decision_telemetry.get("matched_entry_rule_id")
             or decision_telemetry.get("rule_id")
         )
+        market_window = self._preentry_market_window
+        candidate_rule_id = decision_telemetry.get("matched_entry_rule_id")
+        candidate_metrics = market_window.entry_candidate_metrics(
+            candidate_rule_id, decision_telemetry.get("ema_gap_delta_last5"),
+            decision_telemetry.get("entry_atr"), timestamp=timestamp,
+        )
+        if candidate_metrics:
+            candidate_metrics.update({key: decision_telemetry[key] for key in ENTRY_QUALITY_TELEMETRY_FIELDS if key in decision_telemetry})
+        analysis_telemetry.update(candidate_metrics)
+        analysis_telemetry.update(market_window.apple_metric_aliases(candidate_rule_id, candidate_metrics))
         self._pending_position_management_context = {
             "entry_rule_id": str(matched_entry_rule_id or ""),
             "entry_classification": str(
@@ -6300,6 +6467,7 @@ class ModularIntradayStrategy:
         *,
         timestamp: datetime,
         decision: EntryDecision,
+        candidate_price: Optional[float] = None,
     ) -> None:
         """Emit one durable analysis-level record for every AvoidRules denial.
 
@@ -6349,6 +6517,9 @@ class ModularIntradayStrategy:
         ):
             return
 
+        canonical_features.update(self._preentry_market_window.rebound_snapshot())
+        canonical_features["signed_drift_fraction_180s"] = telemetry.get("signed_drift_fraction_180s")
+        canonical_features.update({key: telemetry[key] for key in ENTRY_QUALITY_TELEMETRY_FIELDS if key in telemetry})
         event = {
             "event": "AVOID_RULE_BLOCK",
             "schema_version": "AVOID_RULE_BLOCK_V2",
@@ -6370,6 +6541,33 @@ class ModularIntradayStrategy:
             "entry_classification": telemetry.get("entry_classification"),
             "matched_entry_rule_id": telemetry.get("matched_entry_rule_id"),
         }
+        p1_shadow_ema = self._preentry_market_window.p1_shadow_ema_metrics(
+            event["avoid_warning_rule_ids"]
+        )
+        if p1_shadow_ema:
+            event["p1_shadow_ema"] = p1_shadow_ema
+        market_window = self._preentry_market_window
+        matched_rule_id = event["matched_entry_rule_id"]
+        candidate_metrics = market_window.entry_candidate_metrics(
+            matched_rule_id, telemetry.get("ema_gap_delta_last5"), telemetry.get("entry_atr"),
+            timestamp=timestamp,
+        )
+        if candidate_metrics:
+            candidate_metrics.update({key: telemetry[key] for key in ENTRY_QUALITY_TELEMETRY_FIELDS if key in telemetry})
+            event["entry_candidate_metrics"] = {
+                **candidate_metrics, "candidate_price": candidate_price,
+                "candidate_side": telemetry.get("side"),
+            }
+        apple_preentry = market_window.apple_metric_aliases(matched_rule_id, candidate_metrics)
+        if apple_preentry:
+            event["apple_preentry"] = {**apple_preentry, "candidate_side": telemetry.get("side")}
+        if "parent_protection" in telemetry:
+            event["parent_protection"] = telemetry["parent_protection"]
+        avoid_funnel = telemetry.get("avoid_rule_funnel") or {}
+        if candidate_metrics:
+            event["matched_avoid_rule_ids"] = avoid_funnel.get("matched_rule_ids", [])
+        if "apple_quality_rule_results" in avoid_funnel:
+            event["apple_quality_rule_results"] = avoid_funnel["apple_quality_rule_results"]
         analysis_logger.info(
             "[AVOID_RULE_BLOCK] %s",
             json.dumps(event, default=str, separators=(",", ":")),
@@ -6641,7 +6839,9 @@ class ModularIntradayStrategy:
                 )
                 if getattr(self.entry_permission_engine, "pending_rule_audit", None) is None:
                     if block_label == "AVOID_RULE_BLOCK":
-                        self._log_avoid_rule_block_analysis(timestamp=timestamp, decision=decision)
+                        self._log_avoid_rule_block_analysis(
+                            timestamp=timestamp, decision=decision, candidate_price=float(price_float),
+                        )
                     self._log_entry_dev_event(
                         label=block_label, timestamp=timestamp, price=float(price_float),
                         updated_tick=tick_dict, reason=str(decision.reason), decision=decision,
@@ -6772,6 +6972,7 @@ class ModularIntradayStrategy:
         self.entry_telemetry_session_high = None
         self.entry_telemetry_recent_prices.clear()
         self._preentry_market_window.reset()
+        self._last_parent_veto = None
         for history_values in self._entry_tool_history.values():
             history_values.clear()
         self._last_canonical_entry_feature_snapshot = None

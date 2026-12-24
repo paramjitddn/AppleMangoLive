@@ -68,6 +68,7 @@ class PositionPointsTests(unittest.TestCase):
         simulator.frozen_config = {"run_profile": "FILE_PAPER", "data_source": {}}
         simulator.artifact_metadata = {"run_profile": "FILE_PAPER", "config_hash": "hash"}
         simulator.dialog_text = ""
+        simulator.trader_output_dir = None
         simulator.attach_logs = False
         simulator.csv_only = False
         simulator.last_event_time = None
@@ -80,6 +81,7 @@ class PositionPointsTests(unittest.TestCase):
             result = simulator._run_single_file(Path("one.csv"), 1)
         self.assertAlmostEqual(result["gross_points"], 1.8)
         self.assertAlmostEqual(result["net_points"], 1.4)
+        self.assertEqual(result["total_pnl"], 305)
 
     def test_serial_workbook_per_file_totals_and_failed_file(self):
         records = [

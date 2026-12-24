@@ -19,9 +19,11 @@ on their existing paths.
 - The assessed P&L is confirmed gross realized P&L plus the negative portion
   of open P&L, less estimated charges. Open gains supply no risk headroom.
   The calculation rounds the assessed result down to the nearest paise.
-  The configurable estimate in `defaults.py` defaults to ₹30 per order
-  with a confirmed execution. Multiple fills of one order incur one
-  estimate. Broker statement settlement remains a separate accounting step.
+  Use the [frozen fee schedule](../PERCENTAGE_UNITS.md) on cumulative premium
+  per executed order from the shared broker view. Repeated observations and
+  partial fills of one order incur one brokerage fee. A separate executed
+  SELL incurs another fee. Only confirmed executions enter assessed costs.
+  Broker statement settlement remains a separate accounting step.
 - Hitting the authorized limit pauses BUYs. The original warning stays
   latched for the trading day. The allowance requires a dated operator
   request with an amount and a stable request ID. A repeated ID with the
@@ -36,14 +38,14 @@ on their existing paths.
   than its modeled exit price. The existing one-use journal permission also
   applies.
 
-For example, ₹100,000 of opening cash sets a ₹5,000 original limit. A BUY
-and partially filled SELL can give ₹4,360 in realized losses, ₹780 in open
-losses and ₹60 in estimated costs. That totals ₹5,200. A ₹1,000 allowance
-raises the authorized limit to ₹6,000 and leaves ₹800 available with the
-warning still active. Filling the remainder of the same SELL at the marked
-price shifts ₹780 to realized loss with the same estimate. A 65-unit lot
-with a 12-point modeled adverse move needs ₹840 including round-trip
-charges, so the risk budget permits zero lots.
+For example, ₹100,000 of opening cash sets a ₹5,000 original limit. Buy 130
+at ₹200, sell 65 for total premium of ₹8,640, then mark the remaining 65
+at ₹188. Realized loss is ₹4,360 and open loss is ₹780. Charges are
+₹75.50383376, giving an assessed loss of ₹5,215.51. A ₹1,000 allowance
+leaves ₹784.49 with the warning still active. If the same SELL fills the
+rest at ₹188, its premium rises, with no second brokerage fee. Assessed
+loss reaches ₹5,238.98 and ₹761.02 remains. Another 65 units at ₹200
+with an adverse exit at ₹188 would require ₹856.52334548, so no lot fits.
 
 ## Integration status
 

@@ -36,13 +36,18 @@ def _depth_levels(rows, *, flag, tick_size):
     return levels
 
 
-def decode_snap_quote_depth(raw, tick_size):
-    """Decode the documented wire sides with the production tick checks."""
+def decode_snap_quote_levels(raw, tick_size):
+    """Use one wire-side, tick and crossing check for live risk and offline evidence."""
     bids = _depth_levels(raw.get('best_5_buy_data'), flag=1, tick_size=tick_size)
     asks = _depth_levels(raw.get('best_5_sell_data'), flag=0, tick_size=tick_size)
-    bid, ask = max(bids, default=None), min(asks, default=None)
-    if bid is not None and ask is not None and bid > ask:
+    if bids and asks and max(bids) > min(asks):
         raise ValueError('Crossed SnapQuote book')
+    return bids, asks
+
+
+def decode_snap_quote_depth(raw, tick_size):
+    bids, asks = decode_snap_quote_levels(raw, tick_size)
+    bid, ask = max(bids, default=None), min(asks, default=None)
     return TopOfBook((bid, bids[bid]) if bid is not None else None,
                      (ask, asks[ask]) if ask is not None else None)
 

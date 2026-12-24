@@ -66,11 +66,16 @@ import re
 from time import perf_counter_ns
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from myQuant.core.apple_observations import APPLE_WARNINGS, measure as measure_apple, observation_metrics
 from myQuant.core.events import EntryContext, EntryDecision, WorkingEntryCheck
+from myQuant.core.preentry_market_window import (
+    ENTRY_QUALITY_FIELDS, ENTRY_QUALITY_VALUE_STATUS, PRICE_PATH_QUALITY_VALUE_STATUS,
+)
 from myQuant.utils.config_helper import (
     ConfigAccessor,
     resolve_empirical_entry_rules_csv_path,
@@ -79,7 +84,19 @@ from myQuant.utils.config_helper import (
 
 logger = logging.getLogger(__name__)
 
-AVOID_METRIC_FIELDS = ('atr_delta_last5', 'momentum_quality', 'adverse_per_trade_last5', 'ema_gap_delta_last5', 'ema_fast_slope_points', 'ema_gap_over_atr', 'atr_pct_premium', 'atr_relative_delta5', 'ema_gap_delta_last3', 'price_above_fast_atr', 'fast_slope_atr', 'recent_high_distance_atr', 'bearish_ema_share_180s', 'price_range_position_180s', 'slow_slope_atr', 'entry_atr_to_median_180s', 'signed_drift_fraction_180s', 'signed_drift_fraction_30s', 'previous_parent_both_targets', 'session_high_drawdown')
+AVOID_METRIC_FIELDS = ('atr_delta_last5', 'momentum_quality', 'adverse_per_trade_last5', 'ema_gap_delta_last5', 'ema_fast_slope_points', 'ema_gap_over_atr', 'atr_pct_premium', 'atr_relative_delta5', 'ema_gap_delta_last3', 'price_above_fast_atr', 'fast_slope_atr', 'recent_high_distance_atr', 'bearish_ema_share_180s', 'price_range_position_180s', 'slow_slope_atr', 'entry_atr_to_median_180s', 'signed_drift_fraction_180s', 'signed_drift_fraction_30s', 'previous_parent_both_targets', 'session_high_drawdown', 'rebound_decline_points_180s', 'rebound_unrecovered_fraction_180s') + ENTRY_QUALITY_FIELDS
+
+ENTRY_QUALITY_CONTEXT_FIELDS = tuple(status for _, status in PRICE_PATH_QUALITY_VALUE_STATUS) + ("rebound_180s_status",)
+APPLE_QUALITY_RULE_IDS = frozenset({
+    "AVOID_RESEARCH_APPLE_QUALITY_A_WEAK_DRIFT",
+    "AVOID_RESEARCH_APPLE_QUALITY_B_INEFFICIENT_EXTENSION",
+    "AVOID_RESEARCH_APPLE_QUALITY_C_SHALLOW_BOUNCE",
+    "AVOID_RESEARCH_APPLE_RESIDUAL_D_STALLED_NEAR_HIGH",
+    "AVOID_RESEARCH_APPLE_RESIDUAL_E_WEAK_LATE_BOUNCE",
+    "AVOID_RESEARCH_APPLE_RESIDUAL_F_UPPER_RANGE_COMPRESSION",
+    "OBSERVE_RESEARCH_APPLE_RESIDUAL_G_LOW_OPPORTUNITY",
+    "OBSERVE_RESEARCH_APPLE_RESIDUAL_H_BEARISH_EXPANSION",
+})
 
 RULE_ID_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,63}$")
 
@@ -222,6 +239,75 @@ class EmpiricalEntryFeatures:
     signed_drift_fraction_180s: Optional[float] = None
     signed_drift_fraction_30s: Optional[float] = None
     previous_parent_both_targets: Optional[float] = None
+    rebound_decline_points_180s: Optional[float] = None
+    rebound_unrecovered_fraction_180s: Optional[float] = None
+    # Freeze the C2.1 value here too. The diagnostic worker may run after another exit.
+    adverse_per_position_last5: Optional[float] = None
+    signed_drift_fraction_300s: Optional[float] = None
+    directional_efficiency_300s: Optional[float] = None
+    prior_150s_directional_efficiency: Optional[float] = None
+    signed_drift_fraction_300s_status: Optional[str] = None
+    directional_efficiency_300s_status: Optional[str] = None
+    prior_150s_directional_efficiency_status: Optional[str] = None
+    rebound_180s_status: Optional[str] = None
+    range_300s_atr: Optional[float] = None
+    range_300s_atr_status: Optional[str] = None
+    fast_ema_advance_30s_atr: Optional[float] = None
+    fast_ema_advance_30s_atr_status: Optional[str] = None
+    past150_up2_then_up5_fraction: Optional[float] = None
+    past150_up2_then_up5_fraction_status: Optional[str] = None
+    last_30s_move_points: Optional[float] = None
+    last_30s_status: Optional[str] = None
+
+    @property
+    def ema_gap_delta_last5_atr(self) -> Optional[float]:
+        delta, atr = self.ema_gap_delta_last5, self.entry_atr
+        if (delta is None or atr is None or not math.isfinite(delta)
+                or not math.isfinite(atr) or atr <= 0):
+            return None
+        ratio = delta / atr
+        return ratio if math.isfinite(ratio) else None
+
+    @property
+    def ema_gap_delta_last5_status(self) -> str:
+        if self.entry_atr is None or not math.isfinite(self.entry_atr) or self.entry_atr <= 0:
+            return "ATR_UNAVAILABLE"
+        return "READY" if self.ema_gap_delta_last5_atr is not None else "EMA_GAP_UNAVAILABLE"
+
+    @property
+    def rebound_decline_atr_180s(self) -> Optional[float]:
+        decline, atr = self.rebound_decline_points_180s, self.entry_atr
+        if (decline is None or atr is None or not math.isfinite(decline)
+                or not math.isfinite(atr) or decline < 0 or atr <= 0):
+            return None
+        ratio = decline / atr
+        return ratio if math.isfinite(ratio) else None
+
+    @property
+    def rebound_decline_atr_180s_status(self) -> str:
+        if self.rebound_decline_atr_180s is not None:
+            return "READY"
+        if self.rebound_decline_points_180s is None:
+            if self.rebound_180s_status and self.rebound_180s_status != "READY":
+                return self.rebound_180s_status
+            return "REBOUND_UNAVAILABLE"
+        if self.entry_atr is None or not math.isfinite(self.entry_atr) or self.entry_atr <= 0:
+            return "ATR_UNAVAILABLE"
+        return "REBOUND_UNAVAILABLE"
+
+    def entry_quality_telemetry(self) -> Dict[str, Any]:
+        """Return the frozen metric values and the history status used at entry."""
+        result = {}
+        for name, status_name in ENTRY_QUALITY_VALUE_STATUS:
+            value = getattr(self, name)
+            status = getattr(self, status_name)
+            # Legacy callers can still obtain the 30-second observation from
+            # the quote window when they did not supply the canonical pair.
+            if name == "last_30s_move_points" and value is None and status is None:
+                continue
+            result[name] = value
+            result[status_name] = status or ("READY" if value is not None else "UNAVAILABLE")
+        return result
 
     @property
     def session_high_drawdown(self) -> Optional[float]:
@@ -967,6 +1053,10 @@ class AvoidRuleRow:
     signed_drift_fraction_180s_max: Optional[float] = None
     signed_drift_fraction_30s_min: Optional[float] = None
     signed_drift_fraction_30s_max: Optional[float] = None
+    rebound_decline_points_180s_min: Optional[float] = None
+    rebound_decline_points_180s_max: Optional[float] = None
+    rebound_unrecovered_fraction_180s_min: Optional[float] = None
+    rebound_unrecovered_fraction_180s_max: Optional[float] = None
     previous_parent_both_targets_min: Optional[float] = None
     previous_parent_both_targets_max: Optional[float] = None
     session_high_drawdown_min: Optional[float] = None
@@ -985,6 +1075,25 @@ class AvoidRuleRow:
     atr_relative_delta5_max: Optional[float] = None
     ema_gap_delta_last3_min: Optional[float] = None
     ema_gap_delta_last3_max: Optional[float] = None
+    signed_drift_fraction_300s_min: Optional[float] = None
+    signed_drift_fraction_300s_max: Optional[float] = None
+    directional_efficiency_300s_min: Optional[float] = None
+    directional_efficiency_300s_max: Optional[float] = None
+    prior_150s_directional_efficiency_min: Optional[float] = None
+    prior_150s_directional_efficiency_max: Optional[float] = None
+    rebound_decline_atr_180s_min: Optional[float] = None
+    rebound_decline_atr_180s_max: Optional[float] = None
+    range_300s_atr_min: Optional[float] = None
+    range_300s_atr_max: Optional[float] = None
+    fast_ema_advance_30s_atr_min: Optional[float] = None
+    fast_ema_advance_30s_atr_max: Optional[float] = None
+    past150_up2_then_up5_fraction_min: Optional[float] = None
+    past150_up2_then_up5_fraction_max: Optional[float] = None
+    last_30s_move_points_min: Optional[float] = None
+    last_30s_move_points_max: Optional[float] = None
+    ema_gap_delta_last5_atr_min: Optional[float] = None
+    ema_gap_delta_last5_atr_max: Optional[float] = None
+    require_missing_exit_history: bool = False
 
 
 @dataclass(frozen=True)
@@ -1021,6 +1130,8 @@ class CsvAvoidRuleSet:
     - Rows are ORed; populated columns inside one row are ANDed.
     - Blank numeric bounds are wildcards.
     - Min bounds are inclusive; max bounds are exclusive.
+    - require_missing_exit_history scopes a row to an absent adverse_per_trade_last5.
+      A recorded zero counts as history. Other conditions still have to pass.
     - BLOCK rows veto any baseline entry candidate in scope, whether or not a
       positive EntryRules classification matched.
     - REDUCE_SIZE is retained only for backward-compatible ALLOW_LIST mode.
@@ -1064,6 +1175,7 @@ class CsvAvoidRuleSet:
         "green_ticks_max",
         "adverse_per_minute_last10_min",
         "adverse_per_minute_last10_max",
+        "require_missing_exit_history",
     }
 
     ACTIONS = {"BLOCK", "REDUCE_SIZE", "WARN_ONLY"}
@@ -1072,12 +1184,37 @@ class CsvAvoidRuleSet:
 
     OPTIONAL_COLUMNS |= {f"{metric}_{bound}" for metric in AVOID_METRIC_FIELDS for bound in ("min", "max")}
 
-    def __init__(self, *, csv_path: str):
+    HISTORY = "AVOID_RESEARCH_1811_APPLE_TIGHT_GAP_HISTORY_SESSION_DISTANCE"
+    WEAK = "AVOID_P149L_WEAK_NEARHIGH_ATR"
+    UPPER = "AVOID_RESEARCH_1211_APPLE_UPPER_RANGE_EMA_FADE_R115"
+    HIGH_ATR = "AVOID_RESEARCH_1811_APPLE_HIGH_ATR_RISE30"
+
+    def __init__(self, *, csv_path: str, study=None, apple_spec=None):
         self.csv_path = self._resolve_path(csv_path)
         self.rows = self._load_rows()
-        self.active_rows = [row for row in self.rows if row.enabled]
         self._validate_rows()
-        for row in self.active_rows:
+        # Partition once at startup. A rolling APPLE predicate must never be
+        # interpreted as an unconstrained match by the synchronous CSV loop.
+        self.apple_spec = apple_spec
+        self.active_rows = [row for row in self.rows if row.enabled]
+        self.apple_warnings = tuple(row for row in self.active_rows if row.avoid_rule_id in APPLE_WARNINGS)
+        for row in self.apple_warnings:
+            if ((apple_spec and row.applies_to_entry_rule != apple_spec["apple_target"])
+                    or row.action != "WARN_ONLY" or row.unresolved_policy != "IGNORE"
+                    or row.side != "*" or row.max_lots_cap is not None or row.size_scalar is not None
+                    or any(v is not None for k, v in vars(row).items() if k.endswith(("_min", "_max")))):
+                raise ValueError(f"{row.avoid_rule_id}: expected APPLE WARN_ONLY/IGNORE with frozen thresholds")
+        self.position_history = study in ("R1", "R3", "R4")
+        self.recovery_exception = study in ("R2", "R3", "R4")
+        if study is not None:
+            required = {self.HISTORY, self.WEAK, self.UPPER, self.HIGH_ATR}
+            if required - {r.avoid_rule_id for r in self.active_rows if r.action == "BLOCK"}:
+                raise ValueError("C2.1 requires the four reviewed BLOCK rows")
+            if study == "R4":  # CE only, validated before freeze. Never edit the CSV.
+                self.active_rows = [replace(r, action="WARN_ONLY") if r.avoid_rule_id == self.UPPER else r
+                                    for r in self.active_rows]
+        self.decision_rows = [row for row in self.active_rows if row.avoid_rule_id not in APPLE_WARNINGS]
+        for row in self.decision_rows:
             if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP":
                 target = "ENTRY_P1_EMA015_0225_RH03_13_SH05_15_G6_MOM00_30"
                 if (row.action != "BLOCK" or row.applies_to_entry_rule != target
@@ -1174,6 +1311,10 @@ class CsvAvoidRuleSet:
                         signed_drift_fraction_180s_max=_parse_optional_float(raw.get("signed_drift_fraction_180s_max"), field_name=f"line {line_no}.signed_drift_fraction_180s_max"),
                         signed_drift_fraction_30s_min=_parse_optional_float(raw.get("signed_drift_fraction_30s_min"), field_name=f"line {line_no}.signed_drift_fraction_30s_min"),
                         signed_drift_fraction_30s_max=_parse_optional_float(raw.get("signed_drift_fraction_30s_max"), field_name=f"line {line_no}.signed_drift_fraction_30s_max"),
+                        rebound_decline_points_180s_min=_parse_optional_float(raw.get("rebound_decline_points_180s_min"), field_name=f"line {line_no}.rebound_decline_points_180s_min"),
+                        rebound_decline_points_180s_max=_parse_optional_float(raw.get("rebound_decline_points_180s_max"), field_name=f"line {line_no}.rebound_decline_points_180s_max"),
+                        rebound_unrecovered_fraction_180s_min=_parse_optional_float(raw.get("rebound_unrecovered_fraction_180s_min"), field_name=f"line {line_no}.rebound_unrecovered_fraction_180s_min"),
+                        rebound_unrecovered_fraction_180s_max=_parse_optional_float(raw.get("rebound_unrecovered_fraction_180s_max"), field_name=f"line {line_no}.rebound_unrecovered_fraction_180s_max"),
                         previous_parent_both_targets_min=_parse_optional_float(raw.get("previous_parent_both_targets_min"), field_name=f"line {line_no}.previous_parent_both_targets_min"),
                         previous_parent_both_targets_max=_parse_optional_float(raw.get("previous_parent_both_targets_max"), field_name=f"line {line_no}.previous_parent_both_targets_max"),
                         session_high_drawdown_min=_parse_optional_float(raw.get("session_high_drawdown_min"), field_name=f"line {line_no}.session_high_drawdown_min"),
@@ -1192,6 +1333,28 @@ class CsvAvoidRuleSet:
                         atr_relative_delta5_max=_parse_optional_float(raw.get("atr_relative_delta5_max"), field_name=f"line {line_no}.atr_relative_delta5_max"),
                         ema_gap_delta_last3_min=_parse_optional_float(raw.get("ema_gap_delta_last3_min"), field_name=f"line {line_no}.ema_gap_delta_last3_min"),
                         ema_gap_delta_last3_max=_parse_optional_float(raw.get("ema_gap_delta_last3_max"), field_name=f"line {line_no}.ema_gap_delta_last3_max"),
+                        signed_drift_fraction_300s_min=_parse_optional_float(raw.get("signed_drift_fraction_300s_min"), field_name=f"line {line_no}.signed_drift_fraction_300s_min"),
+                        signed_drift_fraction_300s_max=_parse_optional_float(raw.get("signed_drift_fraction_300s_max"), field_name=f"line {line_no}.signed_drift_fraction_300s_max"),
+                        directional_efficiency_300s_min=_parse_optional_float(raw.get("directional_efficiency_300s_min"), field_name=f"line {line_no}.directional_efficiency_300s_min"),
+                        directional_efficiency_300s_max=_parse_optional_float(raw.get("directional_efficiency_300s_max"), field_name=f"line {line_no}.directional_efficiency_300s_max"),
+                        prior_150s_directional_efficiency_min=_parse_optional_float(raw.get("prior_150s_directional_efficiency_min"), field_name=f"line {line_no}.prior_150s_directional_efficiency_min"),
+                        prior_150s_directional_efficiency_max=_parse_optional_float(raw.get("prior_150s_directional_efficiency_max"), field_name=f"line {line_no}.prior_150s_directional_efficiency_max"),
+                        rebound_decline_atr_180s_min=_parse_optional_float(raw.get("rebound_decline_atr_180s_min"), field_name=f"line {line_no}.rebound_decline_atr_180s_min"),
+                        rebound_decline_atr_180s_max=_parse_optional_float(raw.get("rebound_decline_atr_180s_max"), field_name=f"line {line_no}.rebound_decline_atr_180s_max"),
+                        range_300s_atr_min=_parse_optional_float(raw.get("range_300s_atr_min"), field_name=f"line {line_no}.range_300s_atr_min"),
+                        range_300s_atr_max=_parse_optional_float(raw.get("range_300s_atr_max"), field_name=f"line {line_no}.range_300s_atr_max"),
+                        fast_ema_advance_30s_atr_min=_parse_optional_float(raw.get("fast_ema_advance_30s_atr_min"), field_name=f"line {line_no}.fast_ema_advance_30s_atr_min"),
+                        fast_ema_advance_30s_atr_max=_parse_optional_float(raw.get("fast_ema_advance_30s_atr_max"), field_name=f"line {line_no}.fast_ema_advance_30s_atr_max"),
+                        past150_up2_then_up5_fraction_min=_parse_optional_float(raw.get("past150_up2_then_up5_fraction_min"), field_name=f"line {line_no}.past150_up2_then_up5_fraction_min"),
+                        past150_up2_then_up5_fraction_max=_parse_optional_float(raw.get("past150_up2_then_up5_fraction_max"), field_name=f"line {line_no}.past150_up2_then_up5_fraction_max"),
+                        last_30s_move_points_min=_parse_optional_float(raw.get("last_30s_move_points_min"), field_name=f"line {line_no}.last_30s_move_points_min"),
+                        last_30s_move_points_max=_parse_optional_float(raw.get("last_30s_move_points_max"), field_name=f"line {line_no}.last_30s_move_points_max"),
+                        ema_gap_delta_last5_atr_min=_parse_optional_float(raw.get("ema_gap_delta_last5_atr_min"), field_name=f"line {line_no}.ema_gap_delta_last5_atr_min"),
+                        ema_gap_delta_last5_atr_max=_parse_optional_float(raw.get("ema_gap_delta_last5_atr_max"), field_name=f"line {line_no}.ema_gap_delta_last5_atr_max"),
+                        require_missing_exit_history=_parse_bool(
+                            str(raw.get("require_missing_exit_history") or "").strip() or "false",
+                            field_name=f"line {line_no}.require_missing_exit_history",
+                        ),
                     )
                 )
 
@@ -1214,6 +1377,11 @@ class CsvAvoidRuleSet:
                 raise ValueError(f"{row.avoid_rule_id}: action must be one of {sorted(self.ACTIONS)}")
             if row.unresolved_policy not in self.UNRESOLVED_POLICIES:
                 raise ValueError(f"{row.avoid_rule_id}: unresolved_policy must be one of {sorted(self.UNRESOLVED_POLICIES)}")
+            if row.require_missing_exit_history and self._range_uses(row, "adverse_per_trade_last5"):
+                raise ValueError(
+                    f"{row.avoid_rule_id}: require_missing_exit_history cannot be combined "
+                    "with adverse_per_trade_last5 bounds"
+                )
             if row.applies_to_entry_rule not in {"*", "ANY"} and not RULE_ID_PATTERN.fullmatch(row.applies_to_entry_rule):
                 raise ValueError(
                     f"{row.avoid_rule_id}: applies_to_entry_rule must be '*', ANY, "
@@ -1317,6 +1485,7 @@ class CsvAvoidRuleSet:
         "adverse_per_minute_last10",
         "adverse_points_session_high",
         "adverse_points_recent_high",
+        "missing_exit_history",
         *AVOID_METRIC_FIELDS,
     )
 
@@ -1342,6 +1511,9 @@ class CsvAvoidRuleSet:
             or not self._side_matches(row, features.side)
         ):
             return False, False, "", {}
+
+        if self.position_history and row.avoid_rule_id == self.HISTORY:
+            features = replace(features, adverse_per_trade_last5=features.adverse_per_position_last5)
 
         stage_specs = [
             (
@@ -1424,6 +1596,14 @@ class CsvAvoidRuleSet:
             ),
         ]
 
+        if row.require_missing_exit_history:
+            stage_specs.append((
+                "missing_exit_history",
+                True,
+                features.adverse_per_trade_last5 is None,
+                "REQUIRED",
+            ))
+
         # Evaluate the same native entry-time metrics used by the research profiles.
         # Missing values remain unresolved; WARN_ONLY rows do not block on missing data.
         for metric in AVOID_METRIC_FIELDS:
@@ -1434,6 +1614,12 @@ class CsvAvoidRuleSet:
                     getattr(row, f"{metric}_min"), getattr(row, f"{metric}_max")),
                 "RANGE" if applied else "WILDCARD",
             ))
+
+        if self.recovery_exception and row.avoid_rule_id == self.WEAK:
+            # This can remove one veto only. Every other row still participates.
+            improving = all(x is not None and math.isfinite(x) and x > 0
+                            for x in (features.ema_gap_delta_last5, features.atr_relative_delta5))
+            stage_specs.append(("c21_no_joint_recovery", True, not improving, "C2.1"))
 
         if not detailed:
             for stage_name, _, result, _ in stage_specs:
@@ -1506,7 +1692,7 @@ class CsvAvoidRuleSet:
             "schema_version": self.FUNNEL_SCHEMA_VERSION,
             "stage_order": list(self.FUNNEL_STAGE_ORDER),
             "matched_entry_rule_id": str(matched_entry_rule_id or ""),
-            "active_rule_count": len(self.active_rows),
+            "active_rule_count": len(self.decision_rows),
             "matched_rule_ids": [
                 result["avoid_rule_id"] for result in rule_results if result.get("matched")
             ],
@@ -1523,7 +1709,7 @@ class CsvAvoidRuleSet:
 
         evaluated_rows: List[Tuple[AvoidRuleRow, bool, bool, str]] = []
         rule_results: List[Dict[str, Any]] = []
-        for row in self.active_rows:
+        for row in self.decision_rows:
             if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP":
                 # This row has an additional rolling-price and recovery policy.
                 continue
@@ -1546,11 +1732,27 @@ class CsvAvoidRuleSet:
             # The strategy counters need these facts, including matched rows
             # that follow the winning veto in priority order.
             avoid_rule_funnel = {
-                "active_rule_count": len(self.active_rows),
+                "active_rule_count": len(self.decision_rows),
                 "matched_rule_ids": [row.avoid_rule_id for row, matched, _, _ in evaluated_rows if matched],
             }
 
-        if not self.active_rows:
+        quality_results = [
+            {
+                "avoid_rule_id": row.avoid_rule_id,
+                "action": row.action,
+                "matched": matches,
+                "unresolved": unresolved,
+                "unresolved_field": unresolved_field or None,
+            }
+            for row, matches, unresolved, unresolved_field in evaluated_rows
+            if row.avoid_rule_id in APPLE_QUALITY_RULE_IDS
+            and self._entry_rule_matches(row, matched_entry_rule_id)
+            and self._side_matches(row, features.side)
+        ]
+        if quality_results:
+            avoid_rule_funnel["apple_quality_rule_results"] = quality_results
+
+        if not self.decision_rows:
             telemetry = self._telemetry(
                 action="NONE",
                 matched_rule_ids=[],
@@ -1858,13 +2060,32 @@ class EmpiricalEntryPermission:
                         f"catch-all rows are not allowed: {catch_all_rows}"
                     )
 
+        study = config.get("gate_c21") if hasattr(config, "get") else None
+        if study is not None and config.get("run_profile") != "FILE_PAPER":
+            raise ValueError("C2.1 is restricted to FILE_PAPER")
+        self.c21_history = [] if study in ("R1", "R3", "R4") else None
         self.avoid_rules_enabled = bool(self.cfg.get("avoid_rules_enabled", False))
+        self.file_policy = config.get("file_policy")
+        if self.file_policy and config.get("run_profile") != "FILE_PAPER":
+            raise ValueError("PARENT protection requires FILE_PAPER")
+        self.file_apple_protection = config.get("file_apple_protection", False)
+        if self.file_apple_protection and (
+            self.file_apple_protection is not True or config.get("run_profile") != "FILE_PAPER"
+            or not self.enabled or not self.avoid_rules_enabled
+        ):
+            raise ValueError("APPLE protection requires FILE_PAPER with EntryRules and AvoidRules enabled")
         self.avoid_rule_set: Optional[CsvAvoidRuleSet] = None
         if self.enabled and self.avoid_rules_enabled:
             avoid_csv_path = str(self.cfg.get("avoid_rules_csv_path", "")).strip()
             if not avoid_csv_path:
                 raise ValueError("empirical_entry_permission.avoid_rules_csv_path cannot be blank when avoid_rules_enabled=True")
-            self.avoid_rule_set = CsvAvoidRuleSet(csv_path=avoid_csv_path)
+            self.avoid_rule_set = CsvAvoidRuleSet(
+                csv_path=avoid_csv_path, study=study, apple_spec=self.cfg.get("apple_observation"),
+            )
+            if self.avoid_rule_set.apple_warnings and not self.avoid_rule_set.apple_spec:
+                raise ValueError("Enabled APPLE warnings need frozen apple_observation settings")
+            if self.file_apple_protection and len(self.avoid_rule_set.apple_warnings) != len(APPLE_WARNINGS):
+                raise ValueError("APPLE protection requires both 1D and 2C observation rows enabled")
             enabled_entry_rule_ids = {
                 row.rule_id
                 for row in (
@@ -1907,6 +2128,7 @@ class EmpiricalEntryPermission:
                     )
 
         self.market_features: Dict[str, Any] = {
+            **dict.fromkeys((*ENTRY_QUALITY_FIELDS, *ENTRY_QUALITY_CONTEXT_FIELDS)),
             "atr_delta_last5": None,
             "atr_relative_delta5": None,
             "momentum_quality": None,
@@ -2123,7 +2345,30 @@ class EmpiricalEntryPermission:
         """Return an analyzer-friendly copy of the current session funnel."""
         return json.loads(json.dumps(self._rule_match_funnel))
 
+    def record_completed_position(self, position_id, exit_time, trades):
+        """C2.1 only. The single position owns the contiguous tail of paper sales."""
+        history = self.c21_history
+        if history is None or (history and history[-1][0] == position_id):
+            return
+        gross, quantity = Decimal(0), 0
+        for sale in reversed(trades):
+            if sale.position_id != position_id:
+                break
+            gross += (Decimal(str(sale.exit_price)) - Decimal(str(sale.entry_price))) * sale.quantity
+            quantity += sale.quantity
+        if not quantity:
+            raise ValueError("No completed paper sales for C2.1 history")
+        history.append((position_id, exit_time.date(), max(Decimal(0), -gross / quantity)))
+
+    def _position_adverse(self, at):
+        if not self.c21_history or at is None:
+            return None
+        losses = [loss for _, day, loss in self.c21_history[-5:] if day == at.date()]
+        return float(sum(losses) / len(losses)) if losses else None
+
     def on_session_start(self) -> None:
+        if self.c21_history is not None:
+            self.c21_history.clear()
         self.p1_requalification_armed = False
         self.p1_signed_drift_fraction = None
         self.clear_last_entry_reference()
@@ -2139,7 +2384,7 @@ class EmpiricalEntryPermission:
         self.market_features["adverse_points_session_high"] = None
         self.market_features["adverse_points_recent_high"] = None
         self.market_features["side"] = None
-        for metric in AVOID_METRIC_FIELDS:
+        for metric in (*AVOID_METRIC_FIELDS, *ENTRY_QUALITY_CONTEXT_FIELDS):
             self.market_features[metric] = None
         self._market_features_updated = False
         self._reset_rule_match_funnel()
@@ -2212,6 +2457,7 @@ class EmpiricalEntryPermission:
             "adverse_points_session_high",
             "adverse_points_recent_high",
             *AVOID_METRIC_FIELDS,
+            *ENTRY_QUALITY_CONTEXT_FIELDS,
         ):
             self.market_features[key] = None
         self.market_features["side"] = None
@@ -2246,6 +2492,23 @@ class EmpiricalEntryPermission:
         fast_slope_atr: Any = None,
         signed_drift_fraction_180s: Any = None,
         signed_drift_fraction_30s: Any = None,
+        rebound_decline_points_180s: Any = None,
+        rebound_unrecovered_fraction_180s: Any = None,
+        signed_drift_fraction_300s: Any = None,
+        directional_efficiency_300s: Any = None,
+        prior_150s_directional_efficiency: Any = None,
+        signed_drift_fraction_300s_status: Optional[str] = None,
+        directional_efficiency_300s_status: Optional[str] = None,
+        prior_150s_directional_efficiency_status: Optional[str] = None,
+        rebound_180s_status: Optional[str] = None,
+        range_300s_atr: Any = None,
+        range_300s_atr_status: Optional[str] = None,
+        fast_ema_advance_30s_atr: Any = None,
+        fast_ema_advance_30s_atr_status: Optional[str] = None,
+        past150_up2_then_up5_fraction: Any = None,
+        past150_up2_then_up5_fraction_status: Optional[str] = None,
+        last_30s_move_points: Any = None,
+        last_30s_status: Optional[str] = None,
         previous_parent_both_targets: Any = None,
         side: Any = None,
     ) -> None:
@@ -2265,6 +2528,7 @@ class EmpiricalEntryPermission:
             "adverse_points_session_high",
             "adverse_points_recent_high",
             *AVOID_METRIC_FIELDS,
+            *ENTRY_QUALITY_CONTEXT_FIELDS,
         ):
             self.market_features[key] = None
         self.market_features["side"] = None
@@ -2329,6 +2593,15 @@ class EmpiricalEntryPermission:
                 "fast_slope_atr": fast_slope_atr,
                 "signed_drift_fraction_180s": signed_drift_fraction_180s,
                 "signed_drift_fraction_30s": signed_drift_fraction_30s,
+                "rebound_decline_points_180s": rebound_decline_points_180s,
+                "rebound_unrecovered_fraction_180s": rebound_unrecovered_fraction_180s,
+                "signed_drift_fraction_300s": signed_drift_fraction_300s,
+                "directional_efficiency_300s": directional_efficiency_300s,
+                "prior_150s_directional_efficiency": prior_150s_directional_efficiency,
+                "range_300s_atr": range_300s_atr,
+                "fast_ema_advance_30s_atr": fast_ema_advance_30s_atr,
+                "past150_up2_then_up5_fraction": past150_up2_then_up5_fraction,
+                "last_30s_move_points": last_30s_move_points,
                 "previous_parent_both_targets": previous_parent_both_targets,
             }.items()
         }
@@ -2337,6 +2610,16 @@ class EmpiricalEntryPermission:
             parsed_avoid_metrics["atr_delta_last5"], parsed_entry_atr
         )
         self.market_features.update(parsed_avoid_metrics)
+        self.market_features.update(
+            signed_drift_fraction_300s_status=signed_drift_fraction_300s_status,
+            directional_efficiency_300s_status=directional_efficiency_300s_status,
+            prior_150s_directional_efficiency_status=prior_150s_directional_efficiency_status,
+            rebound_180s_status=rebound_180s_status,
+            range_300s_atr_status=range_300s_atr_status,
+            fast_ema_advance_30s_atr_status=fast_ema_advance_30s_atr_status,
+            past150_up2_then_up5_fraction_status=past150_up2_then_up5_fraction_status,
+            last_30s_status=last_30s_status,
+        )
         self.market_features["entry_atr_slope"] = parsed_atr_slope
         self.market_features["entry_ema_gap_signed"] = parsed_ema_gap_signed
         self.market_features["momentum_delta_last3"] = parsed_momentum_delta_last3
@@ -2433,6 +2716,7 @@ class EmpiricalEntryPermission:
             atr_delta_last5=self.market_features.get("atr_delta_last5"),
             momentum_quality=self.market_features.get("momentum_quality"),
             adverse_per_trade_last5=self.market_features.get("adverse_per_trade_last5"),
+            adverse_per_position_last5=self._position_adverse(context_timestamp) if self.c21_history else None,
             ema_gap_delta_last5=self.market_features.get("ema_gap_delta_last5"),
             ema_gap_delta_last3=self.market_features.get("ema_gap_delta_last3"),
             ema_fast_slope_points=self.market_features.get("ema_fast_slope_points"),
@@ -2446,6 +2730,23 @@ class EmpiricalEntryPermission:
             fast_slope_atr=self.market_features.get("fast_slope_atr"),
             signed_drift_fraction_180s=self.market_features.get("signed_drift_fraction_180s"),
             signed_drift_fraction_30s=self.market_features.get("signed_drift_fraction_30s"),
+            rebound_decline_points_180s=self.market_features.get("rebound_decline_points_180s"),
+            rebound_unrecovered_fraction_180s=self.market_features.get("rebound_unrecovered_fraction_180s"),
+            signed_drift_fraction_300s=self.market_features.get("signed_drift_fraction_300s"),
+            directional_efficiency_300s=self.market_features.get("directional_efficiency_300s"),
+            prior_150s_directional_efficiency=self.market_features.get("prior_150s_directional_efficiency"),
+            signed_drift_fraction_300s_status=self.market_features.get("signed_drift_fraction_300s_status"),
+            directional_efficiency_300s_status=self.market_features.get("directional_efficiency_300s_status"),
+            prior_150s_directional_efficiency_status=self.market_features.get("prior_150s_directional_efficiency_status"),
+            rebound_180s_status=self.market_features.get("rebound_180s_status"),
+            range_300s_atr=self.market_features.get("range_300s_atr"),
+            range_300s_atr_status=self.market_features.get("range_300s_atr_status"),
+            fast_ema_advance_30s_atr=self.market_features.get("fast_ema_advance_30s_atr"),
+            fast_ema_advance_30s_atr_status=self.market_features.get("fast_ema_advance_30s_atr_status"),
+            past150_up2_then_up5_fraction=self.market_features.get("past150_up2_then_up5_fraction"),
+            past150_up2_then_up5_fraction_status=self.market_features.get("past150_up2_then_up5_fraction_status"),
+            last_30s_move_points=self.market_features.get("last_30s_move_points"),
+            last_30s_status=self.market_features.get("last_30s_status"),
             previous_parent_both_targets=self.market_features.get("previous_parent_both_targets"),
             side=self.market_features.get("side"),
         )
@@ -2598,16 +2899,57 @@ class EmpiricalEntryPermission:
         self, base_lots: int, base_bsl_points: Optional[float] = None,
         entry_decision_id: Optional[str] = None, *,
         working_entry: Optional[WorkingEntryCheck] = None,
+        market_window=None, tick_count: int = 0, parent_review=None,
     ) -> EntryDecision:
         self.pending_rule_audit = None
         self.last_permission_duration_ns = None
-        if not self.defer_rule_audit:
-            return self._evaluate_entry(base_lots, base_bsl_points, entry_decision_id, working_entry)
-        started = perf_counter_ns()
+        started = perf_counter_ns() if self.defer_rule_audit else None
         try:
-            return self._evaluate_entry(base_lots, base_bsl_points, entry_decision_id, working_entry)
+            decision = self._evaluate_entry(base_lots, base_bsl_points, entry_decision_id, working_entry)
+            if not decision.allowed or working_entry is not None:
+                return decision
+            if (self.file_policy and
+                    decision.telemetry.get("matched_entry_rule_id") == self.file_policy["parent_rule"]):
+                if parent_review is None:
+                    raise ValueError("F38-B requires the strategy's PARENT review")
+                info = parent_review(decision, self.last_context)
+                if info is not None:
+                    decision.telemetry["parent_protection"] = info
+                    if info["signal"]:
+                        return self._file_veto(decision, info["signal"])
+            elif self.file_apple_protection:
+                return self._apply_file_apple_protection(decision, market_window, tick_count)
+            return decision
         finally:
-            self.last_permission_duration_ns = perf_counter_ns() - started
+            if started is not None:
+                self.last_permission_duration_ns = perf_counter_ns() - started
+
+    def _apply_file_apple_protection(self, decision, window, tick_count):
+        """Gate E1. Only an otherwise permitted initial APPLE BUY can be vetoed."""
+        spec = self.avoid_rule_set.apple_spec
+        meta = decision.telemetry
+        if meta.get("matched_entry_rule_id") != spec["apple_target"]:
+            return decision
+        if window is None or self.last_context is None or window.last != self.last_context.timestamp:
+            meta["apple_protection"] = {"history_status": "unavailable"}
+            return decision
+
+        # Use only the current strategy window. No cooldown or changes to sizing.
+        info = measure_apple(window, tick_count, meta, spec)
+        meta["apple_protection"] = observation_metrics(info)
+        if not (info["match_1d"] or info["match_2c"]):
+            return decision
+        return self._file_veto(decision, "APPLE_1D" if info["match_1d"] else "APPLE_2C")
+
+    def _file_veto(self, decision, veto):
+        meta = decision.telemetry
+        return self._decision(
+            allowed=False, lots=0, bsl_points=decision.bsl_points, state="BLOCK",
+            reason=f"AVOID_RULE_BLOCK:{veto}", size_scalar=0.0,
+            telemetry=dict(meta, permission_source="AVOID_RULE", final_action="BLOCK",
+                           final_scalar=0.0, avoid_action="BLOCK", avoid_rule_ids=[veto],
+                           avoid_reasons=[veto]),
+        )
 
     def _evaluate_entry(
         self, base_lots: int, base_bsl_points: Optional[float],
@@ -2837,6 +3179,9 @@ class EmpiricalEntryPermission:
             "fast_slope_atr": features.fast_slope_atr,
             "signed_drift_fraction_180s": features.signed_drift_fraction_180s,
             "signed_drift_fraction_30s": features.signed_drift_fraction_30s,
+            "rebound_decline_points_180s": features.rebound_decline_points_180s,
+            "rebound_unrecovered_fraction_180s": features.rebound_unrecovered_fraction_180s,
+            **features.entry_quality_telemetry(),
             "session_high_drawdown": features.session_high_drawdown,
             "recent_high_distance_atr": features.recent_high_distance_atr,
             "adverse_points_session_high": features.adverse_points_session_high,
@@ -2868,7 +3213,7 @@ class EmpiricalEntryPermission:
                 base_lots=base_lots_int,
                 detailed=not self.defer_rule_audit,
             )
-            p1_rows = [row for row in self.avoid_rule_set.active_rows
+            p1_rows = [row for row in self.avoid_rule_set.decision_rows
                        if row.avoid_rule_id == "AVOID_RESEARCH_P1_FALLING_ATR_GAP"]
             if p1_rows and not avoid_decision.blocked:
                 row = p1_rows[0]

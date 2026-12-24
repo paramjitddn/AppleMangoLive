@@ -109,7 +109,7 @@ class LiveEngineSequentialBuyTests(LiveEngineFlattenFixture, unittest.TestCase):
     def test_second_buy_recovers_after_timeout_and_history_replay_preserves_both_trades(self):
         first_completed_at = self.close_first(exit_price='190')
         first_risk = self.trader.position_manager.daily_risk_status
-        self.assertEqual((first_risk['starting_capital'], first_risk['remaining']), (100000, 3640))
+        self.assertEqual((first_risk['starting_capital'], first_risk['remaining']), (100000, 3593.65))
 
         self.at += timedelta(seconds=self.trader.config['feed_health']['max_reconciliation_staleness_sec'] + 1)
         self.buy('stale')
@@ -182,7 +182,7 @@ class LiveEngineSequentialBuyTests(LiveEngineFlattenFixture, unittest.TestCase):
         self.assertEqual(state['orders']['BUY:entry']['completed_at'], first_completed_at)
         self.assertIn('completed_at', state['orders'][self.SECOND])
         self.assertEqual(manager.confirmed_realized_gross_pnl_on(self.at), Decimal('-2990'))
-        self.assertEqual(manager.daily_risk_status['remaining'], 1890)
+        self.assertEqual(manager.daily_risk_status['remaining'], 1798.67)
         self.assertIn('Both offline BUY', self.journal.entry_block_reason())
         self.buy('third')
         self.assertEqual(self.sdk.call_count, 4)

@@ -60,6 +60,7 @@ class DailyRiskWorkflowTests(unittest.TestCase):
 
     def test_baseline_applies_both_five_percent_caps_and_base_stop(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
+        config['risk']['risk_per_trade_percent'] = 5.0  # Historical 5% baseline.
         self.assertEqual(config['risk']['risk_per_trade_percent'], 5.0)
         self.assertEqual(config['risk']['daily_loss_limit_percent'], 5.0)
         config['risk']['first_trade_lots'] = 10
@@ -74,6 +75,7 @@ class DailyRiskWorkflowTests(unittest.TestCase):
 
     def test_per_trade_cap_limits_sizing_when_current_capital_is_lower(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
+        config['risk']['risk_per_trade_percent'] = 5.0
         config['risk']['first_trade_lots'] = 10
         frozen = validate_and_freeze_config(config)
         capital = DummyCapital(frozen)
@@ -99,9 +101,9 @@ class DailyRiskWorkflowTests(unittest.TestCase):
     def test_override_is_capped_by_remaining_day_budget(self) -> None:
         pm = manager()
         pid = pm.open_position('NIFTY', 200., AT, AT)
-        pm.close_position_full(pid, 168., AT, 'loss', AT)
+        pm.close_position_full(pid, 169., AT, 'loss', AT)
         remaining = pm.daily_risk.remaining
-        self.assertGreater(remaining, 780)
+        self.assertGreater(remaining, 856.52)  # One lot including both orders.
         self.assertLess(remaining, 1560)
         pid = pm.open_position('NIFTY', 200., AT, AT, lots_override=6)
         self.assertIsNotNone(pid)

@@ -6,7 +6,8 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Mapping, Optional, Protocol
 
-from myQuant.utils.config_helper import RunProfile
+from myQuant.config.defaults import F38_B_POLICY
+from myQuant.utils.config_helper import RunProfile, calculate_config_hash
 from myQuant.live.execution_contract import ExecutionGateway
 
 
@@ -71,6 +72,17 @@ def build_runtime_components(
         )
 
     profile = RunProfile(config["run_profile"])
+    # Reject stale previews and cross-profile policies before creating any source.
+    if "file_policy" in config and (
+        profile is not RunProfile.FILE_PAPER
+        or config["data_source"]["kind"] != "FILE"
+        or config["execution"]["kind"] != "PAPER"
+        or config["capital"]["kind"] != "DUMMY"
+        or calculate_config_hash(config["file_policy"]) != calculate_config_hash(F38_B_POLICY)
+        or config.get("file_apple_protection") is not True
+        or config["risk"]["zone_sizing"]["enabled"] is not True
+    ):
+        raise ValueError("F38-B requires the complete FILE_PAPER policy and dummy capital")
 
     if profile is RunProfile.FILE_PAPER:
         return RuntimeComponents(

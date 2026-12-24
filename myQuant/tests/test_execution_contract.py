@@ -12,7 +12,7 @@ from myQuant.utils.contract_snapshot import ContractSnapshot, CONTRACT_SNAPSHOT_
 
 
 AT = datetime(2026, 11, 4, 5, 0, tzinfo=timezone.utc)
-ENTRY_CASH_HOLD = Decimal('26023.70738')  # 130 at 200 plus the configured buy charges.
+ENTRY_CASH_HOLD = Decimal('26035.311284')  # 130 at 200 plus the configured buy charges.
 
 
 def contract(**changes):

@@ -10,7 +10,7 @@ The project is not yet fully standardized. Existing configurations and engine pa
 | --- | --- | --- |
 | `risk.risk_per_trade_percent` | Percentage points | `5.0` = 5%; `0.0` disables this cap |
 | `risk.daily_loss_limit_percent` | Percentage points | `5.0` = 5% of starting available capital |
-| `risk.gst_percent`, `commission_percent`, `stt_percent`, `exchange_charges_percent` | Percentage points | `18.0` = 18%; `0.00075` = 0.00075% |
+| `risk.gst_percent`, `commission_percent`, `stt_percent`, `exchange_charges_percent`, `stamp_duty_percent`, `sebi_charges_percent`, `ipft_percent` | Percentage points | `0.15` = 0.15% of SELL premium for STT |
 | `risk.asl_tp1_risk_reduction_pct`, `SL_position_size_pct`, `bsl_precursor_level*_keep_size_pct` | Percentage points | `75.0` = 75% |
 | `risk.support_resistance.entry_tolerance_percent` | Percentage points | `25.0` = 25% |
 | ATR change and momentum quality thresholds expressed as percent | Percentage points | `-15.0` = -15%; `50.0` = 50% |
@@ -25,3 +25,18 @@ The profit-leg fractions are used by the position manager to calculate exit quan
 A complete change requires an explicit versioned configuration migration, with old unversioned configs interpreted using their original fractional units. Change defaults, all GUI and serialization boundaries, validation, report output and engine consumers together; keep checkpoint recovery and old input files compatible. Add regression tests covering default and legacy configurations, 50/50 exits, fractional GUI display, both sizing caps, taxes and checkpoint restoration. Do not infer units from numeric magnitudes: 0.5 can mean 0.5% or a 50% fraction.
 
 The active per-trade sizing default is defined in `config/defaults.py`; inspect that file for its current value. Existing GUI sessions may retain values captured at initialization, so restart the GUI and verify the configuration review when changing defaults.
+
+## Angel One intraday NSE options
+
+The [Angel One options schedule](https://www.angelone.in/exchange-transaction-charges)
+and [NSE levies](https://www.nseindia.com/static/invest/first-time-investor-sebi-turnover-fees-stt-other-levies)
+are the reference for the defaults. The standard plan uses ₹20 per executed order.
+Exchange, SEBI and IPFT charges apply on both sides. GST applies to these three
+items and brokerage. Stamp duty applies to BUY premium and STT to SELL premium.
+
+Use the frozen schedule for the entire run. Replaying older data with today's
+schedule estimates present costs. For actual historical costs supply the
+corresponding schedule before freezing, including the STT change on 1 April
+2026. Rebuild old configs from defaults. The old rates and the flat live charge
+estimate are obsolete. Check the account plan and settlement rounding against
+contract notes before relying on estimates for live trading.

@@ -8,7 +8,7 @@ from datetime import datetime, time
 from decimal import Decimal
 from threading import RLock
 
-from myQuant.core.position_manager import PAPER_CHARGE_KEYS, paper_order_costs
+from myQuant.core.transaction_costs import decimal_rates, order_costs
 from myQuant.live.angel_policy import IST, nifty_close, validate_order
 from myQuant.live.execution_contract import (
     AccountObservation, Fill, FundsObservation, OrderKind, OrderObservation,
@@ -31,8 +31,10 @@ class PaperExecutor:
         identifier(account_id, 'account_id')
         self.account_id = account_id
         self._cash = decimal_value(config['capital']['dummy_capital'], 'dummy_capital')
-        self._charge_rates = {key: decimal_value(config['risk'][key], f'risk.{key}')
-                              for key in PAPER_CHARGE_KEYS}
+        zones = config["risk"].get("zone_sizing")
+        if zones and zones["enabled"]:
+            self._cash += Decimal(str(zones["special_reserve"]))
+        self._charge_rates = decimal_rates(config['risk'])
         self._order_turnover: dict[str, Decimal] = {}
         self._charges_paid = Decimal(0)
         self._realized = Decimal(0)
@@ -65,7 +67,7 @@ class PaperExecutor:
     def _order_charges(self, turnover: Decimal, side: Side) -> Decimal:
         if turnover == 0:
             return Decimal(0)
-        return paper_order_costs(turnover, self._charge_rates, is_buy=side == Side.BUY)['total_costs']
+        return order_costs(turnover, self._charge_rates, is_buy=side == Side.BUY)['total_costs']
 
     def _reserved_cash(self) -> Decimal:
         reserved = Decimal(0)

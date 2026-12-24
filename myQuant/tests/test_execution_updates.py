@@ -50,8 +50,8 @@ class ConfirmedExecutionTests(unittest.TestCase):
         self.assertEqual(account.positions[0].quantity, 65)
         self.assertEqual(account.positions[0].average_price, 199)
         self.assertEqual((account.funds.cash, account.funds.reserved, account.funds.available),
-                         (Decimal('87041.34657845'), Decimal('13000.05369'), Decimal('74041.29288845')))
-        self.assertEqual(account.funds.charges_paid, Decimal('23.65342155'))
+                         (Decimal('87035.57363621'), Decimal('13005.855642'), Decimal('74029.71799421')))
+        self.assertEqual(account.funds.charges_paid, Decimal('29.42636379'))
         second = self.provider.submit(request(intent_id='another', created_at=at(1)))
         self.assertEqual(second.status, OrderStatus.REJECTED)
 
@@ -62,8 +62,8 @@ class ConfirmedExecutionTests(unittest.TestCase):
         self.assertEqual(order.status, OrderStatus.FILLED)
         self.assertEqual(order.average_price, Decimal('199.975'))
         self.assertEqual(account.positions[0].average_price, Decimal('199.975'))
-        self.assertEqual(account.funds.cash, Decimal('73979.5426334225'))
-        self.assertEqual(account.funds.charges_paid, Decimal('23.7073665775'))
+        self.assertEqual(account.funds.cash, Decimal('73967.9401799105'))
+        self.assertEqual(account.funds.charges_paid, Decimal('35.3098200895'))
         self.assertEqual(account.funds.reserved, 0)
 
     def test_cancel_partial_entry_releases_only_unfilled_reservation(self) -> None:
@@ -73,9 +73,9 @@ class ConfirmedExecutionTests(unittest.TestCase):
         self.assertEqual((order.status, order.filled_quantity, order.remaining_quantity, order.released_quantity),
                          (OrderStatus.CANCELLED, 65, 0, 65))
         self.assertEqual(account.positions[0].quantity, 65)
-        self.assertEqual(account.funds.cash, Decimal('87041.34657845'))
+        self.assertEqual(account.funds.cash, Decimal('87035.57363621'))
         self.assertEqual(account.funds.reserved, 0)
-        self.assertEqual(account.funds.charges_paid, Decimal('23.65342155'))
+        self.assertEqual(account.funds.charges_paid, Decimal('29.42636379'))
         self.assertEqual(self.provider.submit(request(intent_id='new', created_at=at(3))).status,
                          OrderStatus.REJECTED)
 
@@ -93,14 +93,15 @@ class ConfirmedExecutionTests(unittest.TestCase):
         final = self.provider.account(at(4))
         self.assertEqual(complete.status, OrderStatus.FILLED)
         self.assertEqual(final.positions, ())
-        self.assertEqual(final.funds.cash, Decimal('100407.38699715'))
+        self.assertEqual(final.funds.cash, Decimal('100345.59184737'))
         self.assertEqual(final.funds.realized_gross_pnl, 455)
-        self.assertEqual(final.funds.charges_paid, Decimal('47.61300285'))
+        self.assertEqual(final.funds.charges_paid, Decimal('109.40815263'))
 
     def test_cumulative_commission_can_cross_the_minimum_during_one_order(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
         config['risk'].update(commission_percent=.1, commission_per_trade=20, stt_percent=0,
-                              exchange_charges_percent=0, gst_percent=0)
+                              exchange_charges_percent=0, gst_percent=0,
+                              ipft_percent=0, sebi_charges_percent=0, stamp_duty_percent=0)
         provider = PaperExecutor(config)
         order = provider.submit(request())
         provider.fill(order.order_id, 199, at(1), quantity=65)

@@ -96,7 +96,13 @@ class DataSimulatorIngestionTests(unittest.TestCase):
         adapter.on_tick_callback = Mock()
         adapter._log_tick_to_csv = Mock()
 
-        with patch.object(broker_adapter_module.logger, "info") as log_info:
+        # This test calls the adapter directly. Supply the WebSocket timing
+        # context locally instead of inheriting a prior replay's global state.
+        from myQuant.utils.performance_metrics import PreConvergenceInstrumentor
+        metrics = PreConvergenceInstrumentor()
+        metrics.start_websocket_tick()
+        with patch.object(broker_adapter_module, "_pre_convergence_instrumentor", metrics), \
+             patch.object(broker_adapter_module.logger, "info") as log_info:
             adapter._handle_websocket_tick(
                 {
                     "exchange_timestamp": "2026-08-07 09:15:00+05:30",
