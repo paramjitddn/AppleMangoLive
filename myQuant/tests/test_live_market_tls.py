@@ -83,7 +83,10 @@ class LiveMarketTlsTests(unittest.TestCase):
                     frame.mask_value = 0
                     tls.sendall(frame.format())
                     tls.sendall(b'\x88\x02\x03\xe8')  # Unmasked normal server close.
-                    peer.recv_data(control_frame=True)
+                    # The server initiated the close. recv_data() would send a
+                    # second close after the client acknowledged and disconnected.
+                    reply = peer.recv_frame()
+                    observed['close_reply'] = (reply.opcode, reply.data)
             except (ssl.SSLError, ConnectionResetError) as error:
                 # Windows may close the local peer before its TLS alert is read.
                 observed['server_tls_error'] = type(error).__name__
@@ -117,6 +120,7 @@ class LiveMarketTlsTests(unittest.TestCase):
 
     def test_real_tls_matching_hostname_subscribes_once(self):
         result = self.local_attempt(TEST_HOST, TEST_CA)
+        self.assertEqual(result['close_reply'], (ABNF.OPCODE_CLOSE, struct.pack('!H', 1000)))
         self.assertEqual(result['subscription']['params'], {
             'mode': 3, 'tokenList': [{'exchangeType': 2, 'tokens': ['12345']}],
         })
