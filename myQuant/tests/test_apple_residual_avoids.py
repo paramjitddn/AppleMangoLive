@@ -1,4 +1,4 @@
-"""Exercise causal D/E/F avoids and G/H observations at decision time."""
+"""Exercise residual rule priority and both blocking and warning actions."""
 from bisect import bisect_right
 import csv
 from dataclasses import replace
@@ -190,10 +190,28 @@ class ResidualRulesTests(unittest.TestCase):
     def matches(result):
         return {r["avoid_rule_id"]:r["action"] for r in result.telemetry["avoid_rule_funnel"]["apple_quality_rule_results"] if r["matched"]}
 
+    def shadow_rows(self):
+        # The live CSV now blocks G and H. Exercise their observation mode
+        # with the same thresholds, without changing the production rules.
+        return [dict(row, action="WARN_ONLY") if row["avoid_rule_id"] in (G, H) else row
+                for row in self.rows]
+
+    def test_configured_g_h_block_in_priority_order(self):
+        for detailed in (False, True):
+            for ticks, expected in ((3, (G, H)), (4, (H,))):
+                with self.subTest(detailed=detailed, green_ticks=ticks):
+                    result = self.evaluate(residual_features(
+                        green_ticks=ticks, entry_atr_to_median_180s=1.,
+                        bearish_ema_share_180s=.5), detailed=detailed)
+                    self.assertEqual(result.action, "BLOCK")
+                    self.assertEqual(result.matched_rule_ids, expected[:1])
+                    self.assertEqual(result.warning_rule_ids, ())
+                    self.assertEqual(self.matches(result), dict.fromkeys(expected, "BLOCK"))
+
     def test_active_overlap_and_shadow_overlap(self):
         for d_action in ("BLOCK", "WARN_ONLY"):
             self.write_rows([dict(row, action=d_action) if row["avoid_rule_id"] == D else row
-                             for row in self.rows])
+                             for row in self.shadow_rows()])
             for detailed in (False, True):
                 with self.subTest(d_action=d_action, detailed=detailed):
                     result = self.evaluate(residual_features(), detailed=detailed)
@@ -256,7 +274,7 @@ class ResidualRulesTests(unittest.TestCase):
         prior.update(enabled="TRUE",priority="1",avoid_rule_id="EARLIER_BLOCK",action="BLOCK",
                      reason="test",applies_to_entry_rule=APPLE,side="*",unresolved_policy="IGNORE",
                      entry_atr_min=".1")
-        self.write_rows([prior,*self.rows])
+        self.write_rows([prior, *self.shadow_rows()])
         permission=engine(path=self.path)
         window=PreentryMarketWindow()
         for second in range(601):

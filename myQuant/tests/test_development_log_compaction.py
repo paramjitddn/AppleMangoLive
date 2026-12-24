@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import tempfile
@@ -81,7 +81,21 @@ class DevelopmentLogCompactionTests(unittest.TestCase):
             -12.0,
         )
         self.assertNotIn("avoid_rule_funnel", payload)
+        self.assertEqual(payload["canonical_features"]["rebound_180s_status"], "INCOMPLETE_HISTORY")
+        self.assertNotIn("rebound_points_180s", payload["canonical_features"])
         self.assertLess(len(raw_payload), 2_000)
+
+        # A new low has a real zero rebound, distinct from missing history.
+        window = strategy._preentry_market_window
+        for offset in range(181):
+            price = 100.0 if offset < 180 else 99.0
+            window.update(timestamp + timedelta(seconds=offset), price, price, price, 0.3)
+        with self.assertLogs(analysis_logger.name, level="INFO") as captured:
+            strategy._log_avoid_rule_block_analysis(timestamp=window.last, decision=decision)
+        features = json.loads(captured.output[0].split("[AVOID_RULE_BLOCK] ", 1)[1])["canonical_features"]
+        self.assertEqual(features["rebound_180s_status"], "READY")
+        self.assertEqual(features["rebound_decline_points_180s"], 1.0)
+        self.assertEqual(features["rebound_points_180s"], 0.0)
 
     def test_repeated_avoid_block_is_deduplicated_by_market_snapshot(self) -> None:
         base_time = datetime(2026, 8, 7, 10, 0, tzinfo=IST)

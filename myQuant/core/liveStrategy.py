@@ -6517,7 +6517,13 @@ class ModularIntradayStrategy:
         ):
             return
 
-        canonical_features.update(self._preentry_market_window.rebound_snapshot())
+        # Keep the coverage status and every measured value (including zero).
+        # A cold or gapped window otherwise repeats empty fields on each denial.
+        canonical_features.update(
+            (key, value)
+            for key, value in self._preentry_market_window.rebound_snapshot().items()
+            if value is not None
+        )
         canonical_features["signed_drift_fraction_180s"] = telemetry.get("signed_drift_fraction_180s")
         canonical_features.update({key: telemetry[key] for key in ENTRY_QUALITY_TELEMETRY_FIELDS if key in telemetry})
         event = {
