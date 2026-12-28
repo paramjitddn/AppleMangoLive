@@ -26,7 +26,7 @@ class FilePolicyTests(unittest.TestCase):
             self.assertNotIn("file_policy", create_config_from_defaults(profile))
         standard = create_config_from_defaults(RunProfile.FILE_PAPER)
         self.assertEqual(standard, create_config_from_defaults(RunProfile.FILE_PAPER, file_policy="Standard"))
-        self.assertFalse(standard["file_apple_protection"])
+        self.assertTrue(standard["file_apple_protection"])
         self.assertFalse(standard["risk"]["zone_sizing"]["enabled"])
         self.assertEqual(standard["risk"]["zone_sizing"]["special_reserve"], 0)
 

@@ -1,4 +1,5 @@
 import csv
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 
 import pytz
 
-from myQuant.core.empirical_entry_permission import EmpiricalEntryPermission
+from myQuant.core.empirical_entry_permission import EmpiricalEntryFeatures, EmpiricalEntryPermission
 from myQuant.core.events import EntryContext
 from myQuant.utils.clock import configure_market_timezone
 from myQuant.utils.config_helper import (
@@ -134,6 +135,7 @@ class EntryRuleEvidenceTests(unittest.TestCase):
     @classmethod
     def _engine(cls, *, avoid_rules_enabled: bool = True) -> EmpiricalEntryPermission:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
+        config["file_apple_protection"] = False  # Synthetic CSVs have no Apple rows.
         epe = config["empirical_entry_permission"]
         epe["enabled"] = True
         epe["avoid_rules_enabled"] = avoid_rules_enabled
@@ -289,6 +291,50 @@ class EntryRuleEvidenceTests(unittest.TestCase):
             decision.telemetry["shadow_filter_execution_effect"],
             "OBSERVE_ONLY",
         )
+
+
+class CwprShadowTests(unittest.TestCase):
+    parent = "ENTRY_CWPR_C_R92_SLP000_005_ATR015_020_MGGE000_SP300_EMAGE225"
+    shadow = "OBSERVE_RESEARCH_CWPR_C_FALLING_WEAK_RESPONSE"
+
+    def setUp(self):
+        config = create_config_from_defaults(RunProfile.FILE_PAPER)
+        self.rules = EmpiricalEntryPermission(validate_and_freeze_config(config)).avoid_rule_set
+        self.features = EmpiricalEntryFeatures(
+            entry_atr_slope=0.0, entry_ema_gap_signed=0.27, momentum_delta_last3=0,
+            ema_gap_slope_points=0.1, green_ticks=10, seconds_since_last_entry=375,
+            entry_atr=0.18, is_first_entry=False, is_expiry_day=False, side="CE",
+            signed_drift_fraction_180s=-0.5, ema_gap_over_atr=1.5,
+            past150_up2_then_up5_fraction=0.25,
+        )
+
+    def evaluate(self, parent=None, detailed=False, **changes):
+        return self.rules.evaluate(
+            replace(self.features, **changes), matched_entry_rule_id=parent or self.parent,
+            base_lots=1, detailed=detailed,
+        )
+
+    def test_strict_bounds_incomplete_readings_and_scope(self):
+        result = self.evaluate()
+        self.assertFalse(result.blocked)
+        self.assertIn(self.shadow, result.warning_rule_ids)
+        for field, limit in (("signed_drift_fraction_180s", -0.25),
+                             ("ema_gap_over_atr", 2.0),
+                             ("past150_up2_then_up5_fraction", 0.50)):
+            for value in (limit, None):
+                with self.subTest(field=field, value=value):
+                    result = self.evaluate(**{field: value})
+                    self.assertFalse(result.blocked)
+                    self.assertNotIn(self.shadow, result.warning_rule_ids)
+        other = self.evaluate(parent="ENTRY_APPLE_EMA000_0025_RH00_02")
+        self.assertNotIn(self.shadow, other.telemetry["avoid_rule_funnel"]["matched_rule_ids"])
+
+    def test_earlier_block_still_records_shadow_overlap(self):
+        for detailed in (False, True):
+            result = self.evaluate(detailed=detailed, momentum_delta_last3=30)
+            self.assertTrue(result.blocked)
+            self.assertEqual(result.matched_rule_ids, ("AVOID_CWPR_C_MOMENTUM_GE30",))
+            self.assertIn(self.shadow, result.telemetry["avoid_rule_funnel"]["matched_rule_ids"])
 
 
 if __name__ == "__main__":

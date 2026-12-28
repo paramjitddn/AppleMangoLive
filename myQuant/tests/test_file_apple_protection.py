@@ -136,10 +136,10 @@ class FileAppleProtection(unittest.TestCase):
             candidate = build()
             button.invoke()
             restored = build()
-            self.assertFalse(before["file_apple_protection"])
-            self.assertTrue(candidate["file_apple_protection"])
+            self.assertTrue(before["file_apple_protection"])
+            self.assertFalse(candidate["file_apple_protection"])
             self.assertEqual(before, restored)
-            self.assertEqual(dict(before, file_apple_protection=True), dict(candidate))
+            self.assertEqual(dict(before, file_apple_protection=False), dict(candidate))
             self.assertNotEqual(calculate_config_hash(before), calculate_config_hash(candidate))
-            for cfg, label in ((before, "OFF - Warn only"), (candidate, "ON - Enforce vetoes")):
+            for cfg, label in ((before, "ON - Enforce vetoes"), (candidate, "OFF - Warn only")):
                 self.assertIn(label, app._build_config_summary(cfg, "FILE", "CSV", ""))

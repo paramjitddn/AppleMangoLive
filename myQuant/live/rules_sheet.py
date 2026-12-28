@@ -265,6 +265,7 @@ def capture_enabled_rules(config: Mapping[str, Any]) -> Dict[str, Any]:
         "engine_enabled": epe_enabled,
         "entry_rules_mode": str(epe.get("entry_rules_mode", "")),
         "avoid_rules_enabled": avoid_enabled,
+        "file_apple_protection": config.get("file_apple_protection"),
         "shadow_filters": dict(epe.get("shadow_filters") or {}),
         "compatibility_status": "COMPATIBLE",
         "entry": entry_snapshot,
@@ -386,6 +387,10 @@ def append_rules_worksheet(
             ) or "None",
         ),
     ]
+    # The observation rows stay WARN_ONLY even when paper vetoes are enforced.
+    protection = rules_snapshot.get("file_apple_protection")
+    if protection is not None:
+        metadata.append(("APPLE 1D + 2C", "ON - Enforce vetoes" if protection else "OFF - Warn only"))
     metadata_header_row = 3
     metadata_font = Font(bold=True, color="FFFFFF")
     metadata_fill = PatternFill("solid", fgColor="5B9BD5")

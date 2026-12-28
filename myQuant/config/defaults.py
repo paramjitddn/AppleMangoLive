@@ -161,7 +161,7 @@ COMMON_CONFIG: Dict[str, Any] = {
         ),
 
         # APPLE v1. Same measurement thresholds for the frozen runtime and
-        # offline study and opt-in FILE_PAPER protection. Streams only observe.
+        # offline study and FILE_PAPER protection. Streams only observe.
         "apple_observation": {
             "apple_target": "ENTRY_APPLE_EMA000_0025_RH00_02",
             "apple_green_split": 5,
@@ -1344,7 +1344,7 @@ F38_B_POLICY = {
 PROFILE_CONFIG: Dict[str, Dict[str, Any]] = {
     "FILE_PAPER": {
         "run_profile": "FILE_PAPER",
-        "file_apple_protection": False,  # Gate E1. Enforce 1D + 2C together on file simulations only.
+        "file_apple_protection": True,  # P1 paper test. Enforce 1D + 2C together on file simulations only.
         "data_source": {
             "kind": "FILE",
             "filepath": r"C:\data\sample.csv",

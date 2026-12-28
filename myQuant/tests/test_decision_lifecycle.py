@@ -489,6 +489,7 @@ class DynamicRuleBoundaryTests(unittest.TestCase):
 
     def test_explicitly_disabled_avoid_family_is_respected(self) -> None:
         config = create_config_from_defaults(RunProfile.FILE_PAPER)
+        config['file_apple_protection'] = False
         config['empirical_entry_permission']['avoid_rules_enabled'] = False
         engine = self.engine(config)
         decision = engine.evaluate_entry(base_lots=2)

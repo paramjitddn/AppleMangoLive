@@ -24,6 +24,8 @@ TWO = "AVOID_APPLE_PERSISTENT_WEAKNESS"
 
 def engine(profile=RunProfile.FILE_PAPER, path=None):
     config = create_config_from_defaults(profile)
+    if profile == RunProfile.FILE_PAPER:
+        config["file_apple_protection"] = False  # Exercise the observation-only path.
     if profile == RunProfile.STREAM_PAPER:
         add_contract_snapshot(config)
     if path:

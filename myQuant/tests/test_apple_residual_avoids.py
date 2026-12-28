@@ -191,10 +191,12 @@ class ResidualRulesTests(unittest.TestCase):
         return {r["avoid_rule_id"]:r["action"] for r in result.telemetry["avoid_rule_funnel"]["apple_quality_rule_results"] if r["matched"]}
 
     def shadow_rows(self):
-        # The live CSV now blocks G and H. Exercise their observation mode
-        # with the same thresholds, without changing the production rules.
-        return [dict(row, action="WARN_ONLY") if row["avoid_rule_id"] in (G, H) else row
-                for row in self.rows]
+        rows = [row.copy() for row in self.rows]
+        # This experiment exercises G/H as shadows even when the current P1 CSV blocks them.
+        for row in rows:
+            if row["avoid_rule_id"] in (G, H):
+                row["action"] = "WARN_ONLY"
+        return rows
 
     def test_configured_g_h_block_in_priority_order(self):
         for detailed in (False, True):

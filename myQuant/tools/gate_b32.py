@@ -48,6 +48,8 @@ def latest_incomplete(output: Path, archive_name=ANALYSIS_ZIP) -> Path | None:
 def build_case(path, percent, distance, *, study=None, settings=GATE_B32, sizing_study=None, avoid_study=None):
     """Only change the study settings before the normal validation/freeze."""
     cfg = create_config_from_defaults(RunProfile.FILE_PAPER)
+    # Keep the historical study control independent of the GUI paper default.
+    cfg["file_apple_protection"] = False
     capital = settings["dummy_capital"]
     cfg["capital"]["dummy_capital"] = capital
     # Keep full INFO capture inside each workbook and only progress on the console.

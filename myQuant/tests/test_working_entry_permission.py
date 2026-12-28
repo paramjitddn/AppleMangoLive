@@ -39,6 +39,7 @@ class WorkingEntryPermissionTests(unittest.TestCase):
                 'side': '*', 'entry_ema_gap_signed_min': 2, 'unresolved_policy': 'WARN_ONLY',
             }])
             cfg = create_config_from_defaults(RunProfile.FILE_PAPER)
+            cfg['file_apple_protection'] = False  # Synthetic CSVs have no Apple rows.
             cfg['instrument'].update(symbol='DataFile', instrument_type='NIFTY')
             cfg['data_source']['filepath'] = str(ticks)
             cfg['risk']['first_trade_lots'] = 3 if race else 2

@@ -123,6 +123,7 @@ class RulesSheetTests(unittest.TestCase):
             entry_path.write_text(entry_csv, encoding="utf-8")
             avoid_path.write_text(avoid_csv, encoding="utf-8")
             config = self._current_config()
+            config["file_apple_protection"] = False  # Synthetic CSVs have no Apple rows.
             epe = config["empirical_entry_permission"]
             epe["rules_csv_path"] = str(entry_path)
             epe["avoid_rules_csv_path"] = str(avoid_path)
@@ -133,6 +134,15 @@ class RulesSheetTests(unittest.TestCase):
                 "not enabled in EntryRules.csv",
             ):
                 EmpiricalEntryPermission(frozen)
+
+    def test_rules_worksheet_records_effective_apple_mode(self) -> None:
+        for enabled, label in ((True, "ON - Enforce vetoes"), (False, "OFF - Warn only")):
+            config = self._current_config()
+            config["file_apple_protection"] = enabled
+            snapshot = capture_enabled_rules(validate_and_freeze_config(config))
+            self.assertIs(snapshot["file_apple_protection"], enabled)
+            sheet = append_rules_worksheet(Workbook(), snapshot)
+            self.assertIn(("APPLE 1D + 2C", label), sheet.iter_rows(max_col=2, values_only=True))
 
     def test_rules_worksheet_contains_only_enabled_rows_and_hashes(self) -> None:
         frozen = validate_and_freeze_config(self._current_config())
